@@ -361,6 +361,8 @@ use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_pr
 use super::{parts, ui};
 use crate::accounts::known::Shown as ShownAccounts;
 use crate::accounts::last::Lasts;
+use crate::accounts::launch::OfFile;
+use crate::accounts::raise::raised;
 use crate::accounts::skips::Skips;
 use crate::cli::hook::Dropped;
 use crate::enforce::launch::NoLaunch;
@@ -781,6 +783,8 @@ pub struct Given {
     pub standing: Arc<Declares>,
     /// The person's rules for using their accounts (block B31, `defined.rs`).
     pub using: Using,
+    /// What the accounts file says of a launch on this node (block B31, `defined.rs`).
+    pub of_accounts: OfFile,
 }
 
 /// Where the hub writes (the module doc).
@@ -2108,7 +2112,7 @@ impl<S: Store> Deciding for Decides<'_, S> {
         };
         let mut viewed = lock(self.viewed);
         viewed.catch_up(&*self.on.writer, self.on.view)?;
-        let views = (&viewed.tree, &viewed.told);
+        let views = (&viewed.tree, &viewed.told, &viewed.inbox);
         let laid = self.laid.as_deref();
         let became = spawned.launch(asked, self.rules, laid, views, self.made);
         let mut became = became.map_err(StoreError::new)?;
@@ -2129,11 +2133,19 @@ impl<S: Store> Deciding for Decides<'_, S> {
             entropy,
             sanitizer: sanitizer.as_ref(),
         };
-        let raised = spawned.items(Met::Launch, &viewed.tree, self.on.writer, &words);
-        if raised.is_err() {
+        let reached = spawned.items(Met::Launch, &viewed.tree, self.on.writer, &words);
+        if reached.is_err() {
             spawned.refuses();
         }
-        became.events.extend(raised.map_err(StoreError::new)?);
+        became.events.extend(reached.map_err(StoreError::new)?);
+        // What the order of the accounts asks the person, also where the launch is refused for it.
+        if let Some(item) = became.asks.take() {
+            let asked = raised(item, self.on.writer, &words);
+            if asked.is_err() {
+                spawned.refuses();
+            }
+            became.events.push(asked.map_err(StoreError::new)?);
+        }
         self.place = place;
         Ok(became)
     }
@@ -2906,6 +2918,7 @@ where
             stand_in: given.stand_in,
             routing: Arc::new(Routing {
                 using: given.using,
+                of_accounts: given.of_accounts,
                 ..Routing::new(given.policies.unwrap_or_else(|| Arc::new(NoPolicies)))
             }),
             home: given.home,
@@ -4037,6 +4050,12 @@ where
         Arc::make_mut(&mut self.routing).using = using;
     }
 
+    /// What the accounts file says of a launch from now on, as the registry gives it after a scan that changed a
+    /// definition.
+    pub fn define_accounts(&mut self, accounts: OfFile) {
+        Arc::make_mut(&mut self.routing).of_accounts = accounts;
+    }
+
     /// The person's rules for using their accounts, as they are in force.
     #[cfg(test)]
     pub(crate) fn using(&self) -> &Using {
@@ -4252,6 +4271,7 @@ where
             clock: Arc::clone(&self.clock),
             diagnostics: self.diagnostics.clone(),
             through: through.clone(),
+            routing: Arc::clone(&self.routing),
         };
         Some(Spawned::new(self.placing.clone()?, taken))
     }

@@ -63,17 +63,24 @@ use std::sync::{MutexGuard, PoisonError};
 use hive_adapter::HarnessVersion;
 use hive_api::contract::query::Day;
 use hive_api::server::read::Unmade;
+use hive_claude::adapter::harness;
 use hive_claude::versions::worker;
 use hive_core::account::Account;
 use hive_core::event::ReadEvent;
+use hive_core::event::budget::BoundPlace;
 use hive_core::event::placement::{Decided as Placed, Level};
 use hive_core::id::{AgentId, ExternalId, ProjectId, RunId, SessionId};
 use hive_core::name::RuleName;
+use hive_core::placement::{AccountRef, AccountSource};
+use hive_orch::inbox::record::Inbox;
+use hive_router::accounts::Item;
+use hive_router::enforce::account_of;
 use hive_rules::contract::{Ask, Go, Point, StartsOn};
 use hive_rules::list::asker::Asked;
 use hive_rules::list::record;
 use hive_store::contract::{Blobs, Entry, Scope};
 use hive_store::projections::cost::day::Zone;
+use hive_store::projections::limits::{Known as Listed, Limits};
 use hive_store::projections::tree::places::Place;
 
 use super::turn::Apart;
@@ -82,6 +89,9 @@ use super::{
     Mutex, Named, NodeId, Project, Projected, Reader, Rows, Tested, Timestamp, Tree, Views, World,
     lock, one_of, projected, standing_tree,
 };
+use crate::accounts::known::{Known, Look};
+use crate::accounts::launch::{OfOrder, Unread};
+use crate::accounts::skips::Skips;
 use crate::daemon::inbox::{self as items, Unwritten};
 use crate::daemon::placing::budgets::Told;
 use crate::daemon::placing::came::Came;
@@ -91,7 +101,7 @@ use crate::daemon::placing::item;
 use crate::daemon::placing::kept::{Keeper, Moved};
 use crate::daemon::placing::laid::{Laid, Said};
 use crate::daemon::placing::launch::{
-    self, Became, Kind, NOT_HELD, NOT_KNOWN, NoneListed, ToPlace, unjudged, without_rules,
+    self, Became, Kind, NOT_HELD, NOT_KNOWN, PASSED_OVER, ToPlace, unjudged, without_rules,
 };
 use crate::daemon::placing::learning::{Learning, Unlearned};
 use crate::daemon::placing::line::Lines;
@@ -100,15 +110,68 @@ use crate::daemon::placing::runs::Runs;
 use crate::daemon::placing::step::{self, EndedBy, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
 use crate::daemon::placing::worker::{Around, NoFacts, facts, of_agent, starts_on};
+use crate::daemon::router::Routing;
 use crate::daemon::ruled::NotReached;
 #[cfg(test)]
 use crate::daemon::sources::Hand;
 use crate::daemon::through::JobDoor;
-use crate::enforce::launch::{Left, not_known};
+use crate::enforce::launch::{Left, NoLaunch, not_known};
 use crate::enforce::worker::Record;
 use crate::enforce::{Becomes, Spawn, lost, spawned};
 use crate::rules::daemon::Rules;
 use crate::rules::hook::{Decided, NotRecorded};
+
+/// What became of a launch, by the order of the accounts as well: where no account of the list takes it, the refusal
+/// says so of each account, in the place of that of the router, which knows no rule of the order. Behind it stand the files
+/// that keep an account from the project, as the router names them. Beside it stands what the order asks the person. So it is where the budget of an account refuses the launch, since a budget is no yes to
+/// another subscription: the words of that refusal stay, and behind them stands what the order holds back. A launch that
+/// the budget of a run or a project refuses, or the files of its project, asks nothing.
+fn by_the_order<T>(
+    placed: Result<T, (Kind, NoLaunch)>,
+    facts: Option<&launch::Facts>,
+    order: &OfOrder,
+    now: Timestamp,
+) -> (Result<T, (Kind, NoLaunch)>, Option<Item>) {
+    let is_of_another = |(kind, no): &(Kind, NoLaunch)| match kind {
+        Kind::Router => false,
+        Kind::Budget => !no
+            .record
+            .as_ref()
+            .is_some_and(|refusal| matches!(refusal.bound.place, BoundPlace::Account { .. })),
+        _ => true,
+    };
+    let Some(facts) = facts.filter(|_| !placed.as_ref().err().is_some_and(is_of_another)) else {
+        return (placed, None);
+    };
+    let of_budget = matches!(&placed, Err((Kind::Budget, _)));
+    let says = facts.by_the_accounts(|allowed| {
+        let refuses = if of_budget {
+            order.held_by_a_budget(now, allowed)
+        } else {
+            order.refuses(now, allowed)
+        };
+        (refuses, order.asks(now, allowed))
+    });
+    let Some((refuses, asks)) = says else {
+        return (placed, None);
+    };
+    let placed = match (placed, refuses) {
+        (Err((kind, no)), Some(held)) if of_budget => {
+            let words = format!("{} {held}", no.words);
+            Err((kind, NoLaunch { words, ..no }))
+        }
+        (Err((kind, no)), Some(words)) => {
+            let words = format!("{words}{}", facts.of_the_lists());
+            Err((kind, NoLaunch { words, ..no }))
+        }
+        (Err(no), None) => return (Err(no), None),
+        (placed, _) => placed,
+    };
+    (
+        placed,
+        asks.map(|question| question.item(&|account| order.name(account))),
+    )
+}
 
 /// What the hub keeps for the enforcement of the router.
 #[derive(Clone)]
@@ -293,6 +356,8 @@ pub(super) struct Taken {
     pub(super) diagnostics: Diagnostics,
     /// The door of the job. The rules are asked about the call as it came, so what is said of a worker passes it.
     pub(super) through: JobDoor,
+    /// The person's rules for using their accounts, and what the accounts file says of a launch.
+    pub(super) routing: Arc<Routing>,
 }
 
 impl Taken {
@@ -661,6 +726,30 @@ impl Spawned {
         self.say(lock(&self.placing.unplaced).of_left(work, &left, now));
     }
 
+    /// The order of the person's accounts at `now` for a launch, with the questions of `inbox`, the writer's own
+    /// copy: of two launches behind one another the second finds the question that the first raised.
+    ///
+    /// # Errors
+    ///
+    /// The accounts file does not load.
+    fn order(&self, inbox: &Inbox, now: Timestamp) -> Result<OfOrder, Unread> {
+        let taken = &self.taken;
+        let followers = taken.followers.lock();
+        let listed = Listed {
+            accounts: &taken.world.accounts,
+            profiles: &taken.world.profiles,
+        };
+        let (limits, skips) = (one_of::<Limits>(&followers), one_of::<Skips>(&followers));
+        let look = Look::new(now, &taken.routing.using, listed, limits, skips);
+        let known = Known::at(&look, inbox);
+        OfOrder::new(
+            known,
+            taken.routing.of_accounts.clone(),
+            taken.here,
+            harness(),
+        )
+    }
+
     /// Places the launch `asked` ([`Self::places`]). What the person reads of it names files and folders, so it
     /// passes the door of the job.
     pub(super) fn launch(
@@ -668,10 +757,10 @@ impl Spawned {
         asked: &ToPlace,
         rules: Option<&Rules>,
         laid: Option<&Laid>,
-        (tree, told): (&Tree, &Told),
+        views: (&Tree, &Told, &Inbox),
         made: (&dyn Clock, &dyn Entropy),
     ) -> Result<Became, NotRecorded> {
-        let mut became = self.places(asked, rules, laid, (tree, told), made)?;
+        let mut became = self.places(asked, rules, laid, views, made)?;
         let pass = |words: &mut String, fixed: &str| {
             *words = self.taken.through.of_launch(std::mem::take(words), fixed);
         };
@@ -680,6 +769,16 @@ impl Spawned {
         }
         if let Some(unasked) = &mut became.unasked {
             pass(unasked, NOT_HELD);
+        }
+        if let Some(passes) = &mut became.passes {
+            pass(passes, PASSED_OVER);
+        }
+        // The answer of the API has no place for either, so the log of the daemon says both.
+        let said: Vec<String> = (became.unasked.take().into_iter())
+            .chain(became.passes.take())
+            .collect();
+        became.unasked = (!said.is_empty()).then(|| said.join(" "));
+        if let Some(unasked) = &became.unasked {
             let now = self.taken.clock.now();
             self.say(lock(&self.placing.unplaced).of_launch(unasked, now));
         }
@@ -696,7 +795,7 @@ impl Spawned {
         asked: &ToPlace,
         rules: Option<&Rules>,
         laid: Option<&Laid>,
-        (tree, told): (&Tree, &Told),
+        (tree, told, inbox): (&Tree, &Told, &Inbox),
         made: (&dyn Clock, &dyn Entropy),
     ) -> Result<Became, NotRecorded> {
         let taken = &self.taken;
@@ -732,6 +831,17 @@ impl Spawned {
                 return Ok(Became::refused_as(Kind::Unjudged, no));
             }
         };
+        let instead = files
+            .looked
+            .as_ref()
+            .and_then(|looked| looked.instead.clone());
+        let order = match instead.map_or_else(|| self.order(inbox, now), |words| Err(Unread(words)))
+        {
+            Ok(order) => order,
+            Err(Unread(words)) => {
+                return Ok(Became::refused_as(Kind::Accounts, NoLaunch::saying(words)));
+            }
+        };
         let desk = &self.placing.desk;
         let list = rules.map(|rules| rules.asker().in_force());
         let level = list.map_or(Some(Level::Shadow), |list| {
@@ -751,6 +861,8 @@ impl Spawned {
             run.map(|run| (run.id, run.project))
         };
         let reads = lock(&self.placing.unlearned).reads();
+        let cannot = files.looked.as_ref().map(|looked| looked.cannot.clone());
+        let mut order = order.without(cannot.unwrap_or_default());
         let mut judged = None;
         let placed = self.around((tree, told), of, run, now, |around, cost| {
             let facts = launch::facts(asked, folder, (now, level), &around);
@@ -766,14 +878,32 @@ impl Spawned {
             }
             let placed = desk.launch(
                 (&facts, level),
-                &NoneListed,
+                &mut order,
                 |session, agent| is_done((cost, tree), session, agent),
                 |session| self.is_over(tree, session),
             );
             judged = Some(facts);
             placed.map_err(|no| (Kind::of(&no), no))
         });
-        let placed = placed.map(|(launch, back)| {
+        let on = placed
+            .as_ref()
+            .ok()
+            .and_then(|(launch, _)| match account_of(&launch.placement) {
+                Some(AccountRef::Listed { account }) => Some(*account),
+                _ => None,
+            });
+        let passes = on.zip(judged.as_ref());
+        let passes = passes.and_then(|(on, facts)| {
+            facts.by_the_accounts(|allowed| order.passes_over(on, now, allowed))
+        });
+        let (placed, asks) = by_the_order(placed, judged.as_ref(), &order, now);
+        let placed = placed.map(|(mut launch, back)| {
+            if let Some(decided) = &mut launch.decided
+                && let Some(source @ AccountSource::Priority {}) =
+                    &mut decided.placement.reason.account
+            {
+                *source = order.source();
+            }
             lock(&self.steps).extend(back);
             launch
         });
@@ -801,9 +931,12 @@ impl Spawned {
                 events,
                 unasked: launch.unasked,
                 left: launch.left,
+                asks,
+                passes: passes.flatten(),
             },
             Err((kind, no)) => Became {
                 events,
+                asks,
                 ..Became::refused_as(kind, no)
             },
         })

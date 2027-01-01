@@ -4,12 +4,15 @@ use hive_core::event::budget::{BoundPlace, BudgetPlace};
 use hive_core::event::{EventFields, EventId, Source, workspace};
 use hive_core::id::RANDOM_BYTES;
 use hive_core::place::System;
+use hive_orch::inbox::record::Inbox;
 use hive_registry::file::{Disk, Files};
+use hive_registry::kinds::accounts::Using;
 use hive_registry::kinds::project::{self, ProjectPath};
 use hive_router::budget::{Budget, Spending};
 use hive_router::enforce::account_of;
 use hive_router::rules::stood::Stood;
 use hive_router::rules::ways::Why;
+use hive_store::projections::limits::{self, Limits as Readings};
 use hive_store::projections::tree::Tree;
 
 use super::super::budgets::Told;
@@ -19,6 +22,9 @@ use super::super::world::{
     World, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
 };
 use super::*;
+use crate::accounts::known::Look;
+use crate::accounts::launch::OfFile;
+use crate::accounts::skips::Skips;
 use crate::daemon::stamp::StampClock;
 
 /// Where the rules are stated.
@@ -96,6 +102,20 @@ fn known_at(
     world.asks(|around| facts(asked, &world.place(), at, around))
 }
 
+/// The order of a person who lists no account.
+fn none_listed() -> OfOrder {
+    let (using, limits, skips) = (Using::default(), Readings::default(), Skips::default());
+    let listed = limits::Known {
+        accounts: &[],
+        profiles: &[],
+    };
+    let look = Look::new(at(0), &using, listed, &limits, &skips);
+    let known = crate::accounts::known::Known::at(&look, &Inbox::new());
+    let harness = hive_claude::adapter::harness();
+    let order = OfOrder::new(known, OfFile::default(), node(), harness);
+    order.unwrap_or_else(|_| panic!("the file loads"))
+}
+
 /// What becomes of the launch on the desk, where nothing that is held is done, and what takes it back.
 fn placed(
     desk: &Desk,
@@ -104,7 +124,7 @@ fn placed(
     minutes: i64,
 ) -> Result<(Launch, Option<Back>), NoLaunch> {
     let facts = known(world, asked, minutes);
-    desk.launch((&facts, level), &NoneListed, |_, _| false, |_| false)
+    desk.launch((&facts, level), &mut none_listed(), |_, _| false, |_| false)
 }
 
 /// What becomes of the launch, with nothing else held.
@@ -480,7 +500,7 @@ fn what_is_held_for_a_launch_ends_with_its_first_request_and_with_its_end() {
         let desk = Desk::default();
         placed(&desk, &world, (&launch(1), Level::Enforce), 10).expect("it is placed");
         let facts = known(&world, &launch(2), 11);
-        desk.launch((&facts, Level::Enforce), &NoneListed, done, over)
+        desk.launch((&facts, Level::Enforce), &mut none_listed(), done, over)
             .is_ok()
     };
     assert!(!next(&|_, _| false, &|_| false), "{RULES}");

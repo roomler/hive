@@ -105,11 +105,12 @@ use hive_router::enforce::account_of;
 use hive_rules::contract::{Ask, Rule, SaidBy, StartsOn};
 
 use super::item::Estimated;
-use super::launch::{self, Listed};
+use super::launch;
 use super::lost::{Lost, Questions, Waits};
 use super::runs::Runs;
 use super::spent::{Holder, Holds};
 use super::worker::Facts;
+use crate::accounts::launch::OfOrder;
 use crate::enforce::launch::{Launch, NoLaunch};
 use crate::enforce::worker::{Outcome, Record};
 use crate::enforce::{Becomes, Spawn, Spawns};
@@ -426,8 +427,8 @@ impl Desk {
     }
 
     /// Places the launch of `facts` at `level` and takes what is held for it, in one step, with what takes that
-    /// back. The holds that are over are let go first. `listed` are the person's accounts, and `done` and
-    /// `is_over` are those of [`Self::open`].
+    /// back. The holds that are over are let go first. `order` is the one of the person's accounts, and knows
+    /// afterwards which of them their own budget left out. `done` and `is_over` are those of [`Self::open`].
     ///
     /// # Errors
     ///
@@ -435,7 +436,7 @@ impl Desk {
     pub fn launch(
         &self,
         (facts, level): (&launch::Facts, Level),
-        listed: &dyn Listed,
+        order: &mut OfOrder,
         done: impl Fn(SessionId, AgentId) -> bool,
         is_over: impl Fn(SessionId) -> bool,
     ) -> Result<(Launch, Option<Back>), NoLaunch> {
@@ -444,7 +445,7 @@ impl Desk {
         state.holds.settle(now, |session, agent| {
             is_over(session) || done(session, agent)
         });
-        let launch = facts.outcome(level, listed, &state.holds)?;
+        let launch = facts.by_the_order(level, order, &state.holds)?;
         let back = launch.hold.map(|price| {
             let (session, agent) = (facts.asked().session, facts.asked().agent);
             let call = state.unnamed(now);

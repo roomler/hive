@@ -222,11 +222,26 @@ impl Placing for ByTheRouter {
     }
 }
 
+/// Why nobody knows which accounts are listed, where a folder stands in the place of the accounts file. The registry reads
+/// files alone and says nothing of it, so the list would count as an empty one.
+pub fn instead_of_the_accounts(files: &OfFiles, snapshot: &Snapshot) -> Option<String> {
+    let file = files.home().join(accounts::ACCOUNTS_FILE);
+    (accounts::of(snapshot).is_none() && file.is_dir()).then(|| {
+        format!(
+            "Hive launches nothing here yet: a folder stands in the place of the accounts file {}, so nobody knows on which account this session may start. Once it is moved away you can launch this again.",
+            file.display()
+        )
+    })
+}
+
 /// The program of the harness that was found on this node, where Hive can start it by itself: a script of
 /// `npm`, which needs a shell, is none ([`native`]). A launch is then refused before it is recorded.
 fn startable(found: Option<PathBuf>) -> Option<PathBuf> {
     found.filter(|program| native(program).is_ok())
 }
+
+/// Why no session starts on an account that pays by a key, behind its name.
+const BY_KEY: &str = "pays by an API key, and Hive gives no session a key yet";
 
 /// Why a launch is refused of which the look before its job says nothing.
 const NOT_IN_TIME: &str = "Hive launched nothing: it did not look in time at what the folder and the profile of this session bring, or the files that name them changed meanwhile. Launch again.";
@@ -394,6 +409,7 @@ impl Looks for First {
         };
         let mut looked = Looked {
             named: self.files.named(&snapshot),
+            instead: instead_of_the_accounts(&self.files, &snapshot),
             files,
             ..Looked::nothing_in(workspace)
         };
@@ -416,8 +432,13 @@ impl Looks for First {
             .into_iter()
             .flat_map(|file| &file.listed);
         // No session starts on an account that pays by a key ([`Logins::stands`]).
-        let listed = listed.filter(|one| one.account.kind == AccountKind::Subscription);
-        let listed = listed.map(|one| AccountRef::Listed {
+        let (listed, by_key): (Vec<_>, Vec<_>) =
+            listed.partition(|one| one.account.kind == AccountKind::Subscription);
+        let by_key = by_key
+            .into_iter()
+            .map(|one| (one.account.id, BY_KEY.to_owned()));
+        looked.cannot.extend(by_key);
+        let listed = listed.into_iter().map(|one| AccountRef::Listed {
             account: one.account.id,
         });
         for account in iter::once(None).chain(listed.map(Some)) {
@@ -429,6 +450,22 @@ impl Looks for First {
             };
             // An account without a profile here is refused by the job, in words of its own.
             let profile = self.profile_of(&snapshot, account.as_ref(), stands);
+            let of = match &account {
+                Some(AccountRef::Listed { account }) => Some(*account),
+                _ => None,
+            };
+            let cannot = match (&gone, &profile) {
+                (Some(folder), _) => Some(format!(
+                    "has its profile in {}, which is not there",
+                    folder.display()
+                )),
+                (None, Ok(profile)) if !keeps(self.files.home(), profile) => Some(format!(
+                    "has a profile that Hive did not set up, in {}, so nothing would report the session: run hive setup claude with that --config-dir first",
+                    profile.display()
+                )),
+                _ => None,
+            };
+            looked.cannot.extend(of.zip(cannot));
             looked.gone.extend(gone);
             if let Ok(profile) = profile {
                 (looked.on)

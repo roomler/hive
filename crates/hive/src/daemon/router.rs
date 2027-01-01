@@ -89,6 +89,7 @@ use hive_store::projections::tree::places::Place;
 
 use super::hub::Checkouts;
 use super::placing::came::Came;
+use crate::accounts::launch::OfFile;
 use crate::cli::router::view::{NotDecided, view_of};
 
 /// What the daemon keeps for the list of the router beside its projections: the memory of the
@@ -103,6 +104,8 @@ pub struct Routing {
     /// The person's rules for using their accounts, by which the list of the accounts says how the order
     /// uses each (block B31).
     pub using: Using,
+    /// What the accounts file says of a launch on this node, by which a launch takes the order (block B31).
+    pub of_accounts: OfFile,
 }
 
 impl Routing {
@@ -119,6 +122,7 @@ impl Routing {
             })),
             spellings: files::spellings(),
             using: Using::default(),
+            of_accounts: OfFile::default(),
         }
     }
 }

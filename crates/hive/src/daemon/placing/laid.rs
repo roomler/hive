@@ -67,7 +67,7 @@ use std::thread;
 use std::time::Duration;
 
 use hive_api::contract::inbox::FallingFolder;
-use hive_core::id::{ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
+use hive_core::id::{AccountId, ExternalId, NodeId, ProjectId, RunId, WorkspaceId};
 use hive_core::place::Folder;
 use hive_core::placement::Tier;
 use hive_registry::registry::Snapshot;
@@ -231,6 +231,12 @@ pub struct Looked {
     /// Of each profile, by its folder, why no session may start on it there, in words for the person, or `None`
     /// where one may.
     pub on: BTreeMap<PathBuf, Option<String>>,
+    /// The listed accounts on which no session can start on this node, whatever the person says to it, each with why, in
+    /// words that follow its name. The order passes them over.
+    pub cannot: BTreeMap<AccountId, String>,
+    /// Why nobody knows which accounts are listed, where a folder stands in the place of the accounts file, in words for
+    /// the person.
+    pub instead: Option<String>,
 }
 
 impl Looked {
@@ -243,6 +249,8 @@ impl Looked {
             folder: None,
             gone: BTreeSet::new(),
             on: BTreeMap::new(),
+            cannot: BTreeMap::new(),
+            instead: None,
         }
     }
 }

@@ -143,6 +143,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use hive_api::server::read::World;
+use hive_claude::adapter::harness;
 use hive_core::clock::Clock;
 use hive_core::cost::PriceTable;
 use hive_core::event::run::{self, Definition, DefinitionOrigin};
@@ -180,6 +181,7 @@ use super::placing::files::{self as place_files, Grounds, Not, Stands, Worktrees
 use super::placing::near::Near;
 use super::placing::types::{self, Types};
 use super::router::Policies;
+use crate::accounts::launch::OfFile;
 use crate::doctor::machine::managed_settings;
 use crate::rules::file::{self as rules_file, Unread};
 use crate::rules::making::Definitions as RuleDefinitions;
@@ -214,6 +216,9 @@ pub struct Defined {
     pub sanitizer: InForce,
     /// The person's rules for using their accounts, or those that hold where they wrote none.
     pub using: accounts::Using,
+    /// What the accounts file says of a launch on this node: the accounts with a profile here, and whether one of them
+    /// names the default one (block B31).
+    pub of_accounts: OfFile,
 }
 
 impl Defined {
@@ -267,6 +272,9 @@ impl Defined {
             standing: Arc::new(standing),
             sanitizer: sanitizer::in_force(snapshot),
             using: accounts::of(snapshot).map_or_else(Default::default, |file| file.using.clone()),
+            of_accounts: OfFile::read(snapshot, &harness(), person, &|profile| {
+                of_profile(places, folder, person, profile)
+            }),
         }
     }
 }
@@ -1937,6 +1945,18 @@ impl OfFiles {
         )
     }
 
+    /// What the accounts file of these says of the launches on this node.
+    pub fn of_accounts(&self) -> OfFile {
+        OfFile::read(&self.snapshot(), &harness(), self.person(), &|profile| {
+            of_profile(
+                self.holds.places.as_ref(),
+                &self.home,
+                self.person(),
+                profile,
+            )
+        })
+    }
+
     /// The definitions that stand in `snapshot` for a run of `project`.
     pub fn defined(&self, snapshot: &Snapshot, project: ProjectId) -> run::Defined {
         Definitions::of(snapshot).for_run_of(project)
@@ -3168,6 +3188,45 @@ mod tests {
             .expect("a file with an error is said");
         assert!(said.contains("problems"), "{said}");
         assert!(!said.contains("secret-word"), "{said}");
+    }
+
+    /// The accounts file may name the folder to which the default profile leads by a link. Then a launch may go there, and it
+    /// is no profile that the list leaves out.
+    #[test]
+    fn a_list_that_names_the_default_profile_by_another_path_holds_it() {
+        let (system, home, person, login) = if cfg!(windows) {
+            (System::Windows, r"C:\home\.hive", r"C:\home", r"D:\login")
+        } else {
+            (System::Linux, "/home/dev/.hive", "/home/dev", "/srv/login")
+        };
+        let memory = hive_registry::file::Memory::new();
+        memory.write(
+            &Path::new(home).join("accounts.toml"),
+            format!(
+                "[[account]]\nid = \"{}\"\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n[[account.profile]]\nharness = \"claude-code\"\nconfig_dir = '{login}'\n",
+                project_id(1)
+            )
+            .as_bytes(),
+        );
+        let roots = [Root::Home(PathBuf::from(home))];
+        let snapshot = Arc::new(hive_registry::registry::load(
+            &kinds::every(),
+            &roots,
+            &memory,
+        ));
+        let leaves_out = |links: &[(&'static str, &'static str)]| {
+            let places = Noted::new(system, links);
+            let person = Some(Path::new(person));
+            let defined = Defined::of(&snapshot, ids(), Path::new(home), &places, person);
+            defined.of_accounts.lacks_the_default()
+        };
+        assert!(leaves_out(&[]), "two folders");
+        let default = if cfg!(windows) {
+            r"C:\home\.claude"
+        } else {
+            "/home/dev/.claude"
+        };
+        assert!(!leaves_out(&[(default, login)]), "one folder by a link");
     }
 
     #[test]

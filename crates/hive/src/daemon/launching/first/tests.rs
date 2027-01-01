@@ -765,6 +765,16 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
         |first: &First, account| starts(first, &placed(node(0x11), workspace, Some(account)));
     let given = asked(&first, account_of(BY_LOGIN)).expect("the profile of the account");
     assert_eq!(given, studio);
+    // The look before a launch says of which account no session can start here, and the order passes it over.
+    let cannot = |first: &First| {
+        let mut cannot = first.looks(workspace, None, None).cannot;
+        let mut of = |id: &str| cannot.remove(&id.parse().expect("an account"));
+        (of(BY_LOGIN), of(BY_KEY))
+    };
+    let (of_login, of_key) = cannot(&first);
+    assert_eq!(of_login, None);
+    let of_key = of_key.expect("no session starts on a key");
+    assert!(of_key.starts_with("pays by an API key"), "{of_key}");
     for account in [None, Some(account_of(BY_LOGIN))] {
         Logins::stands(&first, account.as_ref()).expect("a login of its own");
         let login = first.login(account.as_ref()).expect("a login");
@@ -787,6 +797,16 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
         "{by_print}"
     );
     list(&profile("claude-code", "~/.claude-gone"));
+    let of_gone = cannot(&here.first()).0.expect("its folder is gone");
+    assert!(
+        of_gone.contains(".claude-gone, which is not there"),
+        "{of_gone}"
+    );
+    std::fs::create_dir(here.person().join(".claude-bare")).expect("a folder of the test");
+    list(&profile("claude-code", "~/.claude-bare"));
+    let bare = cannot(&here.first()).0.expect("nothing set it up");
+    assert!(bare.contains("hive setup claude"), "{bare}");
+    list(&profile("claude-code", "~/.claude-gone"));
     let gone = words(asked(&here.first(), account_of(BY_LOGIN)));
     assert!(
         gone.contains("for the account studio is not there"),
@@ -798,6 +818,27 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
         none.contains("names no profile of Claude Code for the account studio"),
         "{none}"
     );
+}
+
+/// A folder in the place of the accounts file is not a list of nobody: the look before a launch says that it stands there,
+/// until it is gone.
+#[test]
+fn a_folder_in_the_place_of_the_accounts_file_is_said() {
+    let here = Placed::new("first-instead");
+    let says = || {
+        let first = here.first();
+        let workspace = places(&first)["shop"].workspace;
+        first.looks(workspace, None, None).instead
+    };
+    assert_eq!(says(), None);
+    let folder = here.hive().join("accounts.toml");
+    std::fs::create_dir(&folder).expect("a folder of the test");
+    let words = says().expect("it stands there");
+    let named = format!("the accounts file {}", folder.display());
+    assert!(words.contains(&named), "{words}");
+    std::fs::remove_dir(&folder).expect("it goes");
+    here.write("hive/accounts.toml", "");
+    assert_eq!(says(), None, "an empty list loads");
 }
 
 /// A role is refused before the launch is recorded, and a session without one gets no definition. What the
@@ -951,6 +992,8 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
             events: vec![event.clone()],
             unasked: None,
             left: left.clone(),
+            asks: None,
+            passes: None,
         },
         asked: Vec::new(),
         looked: Some(looked(&default, None)),

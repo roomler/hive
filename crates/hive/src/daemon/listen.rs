@@ -1057,6 +1057,7 @@ fn start_from(
                 policies: Some(defined.policies),
                 standing: defined.standing,
                 using: defined.using,
+                of_accounts: defined.of_accounts,
                 ..beside
             };
             (given, Some(defined.rules))
@@ -4923,6 +4924,7 @@ where
         hub.define_standing(defined.standing);
         hub.define_sanitizer(defined.sanitizer);
         hub.define_using(defined.using);
+        hub.define_accounts(defined.of_accounts);
         rebuild
     })
     .await
@@ -7272,6 +7274,7 @@ mod tests {
     use hive_testkit::runner::home::Home as TestHome;
 
     use super::*;
+    use crate::accounts::launch::OfFile;
     use crate::cli::client::{Client, read_answer};
     use crate::daemon::diagnostics::QUEUE;
     use crate::daemon::holder::Holders;
@@ -7840,6 +7843,7 @@ mod tests {
             launches: None,
             standing: Arc::default(),
             using: Using::default(),
+            of_accounts: OfFile::default(),
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -8805,6 +8809,7 @@ mod tests {
                 standing: Arc::new(standing),
                 sanitizer: InForce::default(),
                 using: taking_work_until_half(),
+                of_accounts: OfFile::default(),
             },
         ));
         let hub = hub
@@ -8849,6 +8854,7 @@ mod tests {
                         ..InForce::default()
                     },
                     using: Using::default(),
+                    of_accounts: OfFile::default(),
                 },
             ));
             assert_eq!(sanitizer.unread(), unread);
@@ -8956,6 +8962,7 @@ mod tests {
                     standing: Arc::default(),
                     sanitizer,
                     using: Using::default(),
+                    of_accounts: OfFile::default(),
                 },
             ));
             let (status, page) = handled(&hub, &token, "/v1/events?kind=secret.allowance_ended");
@@ -8989,6 +8996,7 @@ mod tests {
                 standing: Arc::new(standing),
                 sanitizer: InForce::default(),
                 using: Using::default(),
+                of_accounts: OfFile::default(),
             },
         ));
         let names = |hub: &Arc<Mutex<Hub<MemoryStore>>>| {
@@ -9126,6 +9134,7 @@ mod tests {
                 standing: Arc::default(),
                 sanitizer: InForce::default(),
                 using: Using::default(),
+                of_accounts: OfFile::default(),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");

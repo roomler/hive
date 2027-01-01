@@ -102,7 +102,7 @@ What `hive accounts` shows:
 
 Five things bound what the order can do:
 
-- **A profile must exist.** An account is skipped on a node where the person has not signed it in.
+- **A profile must exist.** An account is skipped on a node where the person has not signed it in. So is one on which no session of a launch can start there: one that pays by a key, since Hive gives no session a key yet, one whose folder is not there, and one whose profile `hive setup claude` did not set up. Of two accounts whose profiles lead to one folder, as by a link, the login there counts for the first, so the second takes no session. Nothing is used up there, so nothing is asked, and the log of the daemon names the account with the reason. Once the accounts file lists an account, the list decides: the default profile of the harness takes a session only where an account of the list names it, and the refusal of a launch gives the lines that name it.
 - **In-session workers share their parent's account.** Only a worker with a session of its own can be placed elsewhere. See [the two ways to host a worker](agent.md#two-ways-to-host-a-worker). A session the person started by hand therefore changes account as a whole, at its rotation.
 - **A reading has an age.** The same account may be in use outside Hive, so headroom can fall without Hive having spent it. That is why the rules are thresholds and not arithmetic. Once the reset in force at the latest reading has passed, the window counts as fresh, with nothing used, until the next reading: the reset that the reading names, or where it names none, the one that the last reading before it in its period named.
 - **A project can narrow the list**, by tag: a client's work on the client's account only. A file in a repository never names a person's accounts. It names a tag. See [Project](project.md).
@@ -139,6 +139,8 @@ The setting can differ per provider. Two steps are never held by it:
 
 - a move to an API account. That is paying, and the [budget](cost.md) governs it;
 - a return to an earlier account after its window has reset, by new sessions or by an agent that rotates for another cause. No used-up account is being left. An agent that leaves its own account at `rotate_at` leaves one, so its step is held also where it leads back to an earlier account.
+
+A budget is no yes to the other subscription. Where the [budget](cost.md) of a subscription account leaves it out of a launch and another subscription account of the provider comes next, the setting holds as it does for a limit: `ask` raises the item, which names the budget and ends with its day, `never` refuses the launch in the words of the budget, and `auto` lets it go. The answer holds for that day, also where a window of the account fills meanwhile. At `advise` a budget that leaves too little and is not reached still lets the work go on there where no other account takes it, so nobody is asked before it is reached. Nobody is asked either where the rest of the budget is held for other work, since that is free again in a while.
 
 Using different accounts for different projects is not such a step either. A project's tags decide that, and nothing is used up.
 

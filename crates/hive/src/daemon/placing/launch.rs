@@ -27,7 +27,10 @@
 //!   is all that it needs.
 //! - **The accounts** are those of the person's order that have a profile ([`Listed`]). While nobody lists
 //!   one ([`NoneListed`]), the session starts on the person's own profile, and the decision names no
-//!   account.
+//!   account. Once the accounts file lists one, the order of the person is given (`crate::accounts::launch`), and
+//!   the default profile takes a session only where an account of the list names it. Where no account takes the
+//!   session, the refusal says why of each, and a question of the order is raised in the inbox beside it
+//!   ([`Became::asks`]). No session starts on the account that the question is about before the answer.
 //! - **The hold** is taken in the step that places the launch (`super::desk::Desk::launch`), in the name of
 //!   its session and its agent. It ends with the first request of them that is counted, with their end, with a
 //!   launch that did not begin, or by its time. It is in memory, so a daemon that starts holds nothing.
@@ -66,10 +69,12 @@ use hive_core::place::Folder as Path;
 use hive_core::placement::{AccountRef, DialSetting, Placement, Tier};
 use hive_core::spine::AgentRole;
 use hive_core::time::Timestamp;
+use hive_registry::problem::printable;
+use hive_router::accounts::Item;
 use hive_router::budget::{Budget, Place, Spending, Work, line};
 use hive_router::contract::{AccountState, For, NodeState, Request, Router, State};
 use hive_router::enforce::accounts::{Line, through};
-use hive_router::enforce::files::steps;
+use hive_router::enforce::files::{of_list, steps};
 use hive_router::enforce::{Limits, pins};
 use hive_router::rules::Rules;
 use hive_router::rules::ways::{Answer, Ways};
@@ -86,6 +91,7 @@ use super::runs::Runs;
 use super::spent::{Holds, Weighed};
 use super::step;
 use super::worker::{Around, NoFacts, Weighing, estimated, places, weighing, without_a_place};
+use crate::accounts::launch::OfOrder;
 use crate::enforce::launch::{Known, Launch, Left, NoLaunch, Uncapped, outcome};
 use crate::enforce::record::ReachedBudget;
 use crate::rules::hook::NotRecorded;
@@ -467,6 +473,48 @@ impl Facts {
         NoLaunch::saying(said.join(" "))
     }
 
+    /// What `asks` says of the accounts, where the files of the project are read, or `None` where they make the launch
+    /// wait or do not read: nobody knows then which accounts the project may use. `asks` is told whether the project
+    /// may use one.
+    pub fn by_the_accounts<T>(
+        &self,
+        asks: impl FnOnce(&dyn Fn(&Account) -> bool) -> T,
+    ) -> Option<T> {
+        let asked = &self.asked;
+        let request = request(asked.project, asked.role.as_ref(), self.folder);
+        let prices = Prices {
+            table: self.prices.as_ref(),
+            at: self.at,
+        };
+        let answer = self.ways.of(&request, &|model| prices.of(model, None));
+        if self.of.unread.is_some() || matches!(answer, Answer::Waits(_)) {
+            return None;
+        }
+        let steps = steps(&self.of.files);
+        Some(asks(&|account| through(Some(account), &steps)))
+    }
+
+    /// The files whose lists keep an account of the person from the project, in a sentence, or nothing where the project may
+    /// use each of them.
+    pub fn of_the_lists(&self) -> String {
+        let mut files: Vec<&str> = Vec::new();
+        for account in &self.accounts {
+            for file in of_list(&self.of.files, Some(account)) {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+        }
+        if files.is_empty() {
+            return String::new();
+        }
+        let files: Vec<_> = files.into_iter().map(printable).collect();
+        format!(
+            " You can change the accounts of the project. The accounts of the project stand in {}.",
+            files.join(" and ")
+        )
+    }
+
     /// The places whose budgets hold the session on `account`.
     pub fn places(&self, account: Option<&AccountRef>) -> Vec<Place> {
         places((&self.runs, &self.of.projects), account, &self.accounts)
@@ -568,6 +616,31 @@ impl Facts {
             ..launch
         })
     }
+
+    /// What becomes of the launch ([`Self::outcome`]) by the person's order, where a budget is no yes to another
+    /// subscription. The first answer says of each account of the list whether its own budget leaves it out, and by the
+    /// `order` that knows all of them the launch is placed.
+    ///
+    /// # Errors
+    ///
+    /// Why it is refused.
+    pub fn by_the_order(
+        &self,
+        level: Level,
+        order: &mut OfOrder,
+        holds: &Holds,
+    ) -> Result<Launch, NoLaunch> {
+        let became = self.outcome(level, order, holds);
+        let by_budget = match &became {
+            Ok(launch) => &launch.by_budget,
+            Err(no) => &no.by_budget,
+        };
+        if by_budget.is_empty() {
+            return became;
+        }
+        *order = order.clone().beside(level, by_budget);
+        self.outcome(level, order, holds)
+    }
 }
 
 /// Which kind of reason refuses a launch. The code knows it, so it is said also where the words of the refusal may
@@ -584,6 +657,8 @@ pub enum Kind {
     Reads,
     /// The file of rules is refused ([`without_rules`]).
     Rules,
+    /// The accounts file does not load (`crate::accounts::launch::OfFile::does_not_load`).
+    Accounts,
     /// Money of a budget is held for other work.
     Held,
     /// A budget is reached, or has too little left.
@@ -623,6 +698,9 @@ impl Kind {
             Self::Rules => {
                 "Hive launched nothing, since its file of rules is refused. The command hive rules says why."
             }
+            Self::Accounts => {
+                "Hive launched nothing, since its accounts file does not load. The command hive check says why."
+            }
             Self::Held => {
                 "Hive launched nothing yet, since money of a budget is held for other work. You can launch this again in a while."
             }
@@ -639,6 +717,10 @@ impl Kind {
 /// The fixed words of a launch that goes and is not held to something ([`Became::unasked`]).
 pub const NOT_HELD: &str =
     "This session may be held by no budget, or not in every way that its budgets ask for.";
+
+/// The fixed words of a launch for which the order passed an account over ([`Became::passes`]).
+pub const PASSED_OVER: &str =
+    "An account that stands before the one of this session in your order was passed over.";
 
 /// The fixed words of a budget of which nobody knows what it has left ([`Left::Unknown`]).
 pub const NOT_KNOWN: &str = "Nobody knows what is left of a budget of this session.";
@@ -659,6 +741,12 @@ pub struct Became {
     pub unasked: Option<String>,
     /// What the budgets leave the session to spend, and `Unheld` where nothing is launched.
     pub left: Left,
+    /// What the order of the accounts asks the person, where this launch is the first that meets the step. The job
+    /// raises it in the inbox, where the setting steer is on.
+    pub asks: Option<Item>,
+    /// The accounts before the one of the launch that the order passed over since no session can start on them here, or
+    /// since their budget leaves them out, in a sentence for whoever launches.
+    pub passes: Option<String>,
 }
 
 impl Became {
@@ -675,6 +763,8 @@ impl Became {
             events: Vec::new(),
             unasked: None,
             left: Left::Unheld,
+            asks: None,
+            passes: None,
         }
     }
 }
