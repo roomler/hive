@@ -11,7 +11,8 @@
 //! at what its budget left it. While the router only watches, nothing is launched under a budget that it would
 //! not hold. With the setting steer off nothing is launched. Where the word of the person that capped the project is
 //! lost with its row of the log, no worker starts without their yes, one yes is enough for the session, and nothing is
-//! launched. A row that only told of the work of an agent holds nothing up.
+//! launched. A row that only told of the work of an agent holds nothing up. Where the person lists two subscriptions
+//! of one provider and the first is used up, no session starts on the second one before their yes.
 //!
 //! The person also talks with such a session: prompts and replies, a permission allowed and refused, a question
 //! answered in words, an interrupt and the stop. They do it with the command line, with the credential of a page
@@ -71,6 +72,9 @@ use serde_json::{Value, json};
 
 /// The most that a test waits for one thing: far past what it takes, which only a failure reaches.
 const WAIT: Duration = Duration::from_secs(90);
+
+/// When the scripts of the sessions start, in milliseconds of Unix time.
+const STARTS_MS: i64 = 1_790_000_000_000;
 
 /// The project of the tests.
 const SHOP: &str = "019af463-8f9b-7001-8203-040506070809";
@@ -198,6 +202,74 @@ impl Whole {
         let settings = std::fs::read(settings).expect("the settings of the profile");
         let settings: Value = serde_json::from_slice(&settings).expect("settings");
         command_of(&settings, STOPPED)
+    }
+
+    /// Has each hook of the harness note the profile that its process got before it asks Hive: what the harness runs
+    /// on, whatever Hive wrote down.
+    fn notes_profiles(&self) {
+        let noting = below(
+            self.root.folder(),
+            if cfg!(windows) {
+                "bin/noting.cmd"
+            } else {
+                "bin/noting"
+            },
+        );
+        let (words, first) = if cfg!(windows) {
+            (
+                "@>>\"%~f0.ran\" echo [%CLAUDE_CONFIG_DIR%]\r\n@%*\r\n",
+                None,
+            )
+        } else {
+            let words = "printf '[%s]\\n' \"$CLAUDE_CONFIG_DIR\" >> \"$0.ran\"\nexec \"$@\"\n";
+            (words, Some("/bin/sh".to_owned()))
+        };
+        std::fs::write(&noting, words).expect("the command that notes the profile");
+        let noting = noting.to_str().expect("a path").to_owned();
+        let hook: Vec<String> = (first.into_iter().chain([noting]).chain(self.hook())).collect();
+        let claude = format!("bin/claude{}", std::env::consts::EXE_SUFFIX);
+        plays(&below(self.root.folder(), &claude), &self.kit, &hook);
+    }
+
+    /// The profiles that the processes of the harness got so far, in the order of their hooks.
+    fn profiles(&self) -> Vec<String> {
+        let noting = if cfg!(windows) {
+            "bin/noting.cmd.ran"
+        } else {
+            "bin/noting.ran"
+        };
+        let noted = std::fs::read_to_string(below(self.root.folder(), noting)).unwrap_or_default();
+        noted
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect()
+    }
+
+    /// Launches a session as [`Self::launch`] does, which has to run in the profile `folder` of the user.
+    fn launch_in(&self, folder: &str, brief: &str, steps: Vec<Step>) -> String {
+        let before = self.profiles().len();
+        let session = self.launch(brief, steps);
+        self.within("a hook notes the profile", || {
+            self.profiles().len() > before
+        });
+        for profile in &self.profiles()[before..] {
+            // The harness takes the default profile where the variable names none.
+            let default = folder == ".claude" && profile == "[]";
+            assert!(
+                default || profile.ends_with(&format!("{folder}]")),
+                "{folder}: {profile}"
+            );
+        }
+        session
+    }
+
+    /// Writes the accounts file, and waits until the daemon knows the account `named`.
+    fn lists(&self, text: &str, named: &str) {
+        std::fs::write(self.home().join("accounts.toml"), text).expect("the accounts file");
+        self.within("the daemon reads the accounts file", || {
+            let page = self.asked("/v1/accounts").unwrap_or_default();
+            page.to_string().contains(named)
+        });
     }
 
     /// The same with the setting steer turned on by the person.
@@ -465,7 +537,7 @@ impl Whole {
                 parent: None,
                 model: "claude-orchard-1".into(),
                 workspace: self.resolved(),
-                start_ms: 1_790_000_000_000,
+                start_ms: STARTS_MS,
                 steps: (all.into_iter().zip(0..))
                     .map(|(step, turn_of)| Timed {
                         at_ms: turn_of * 1000,
@@ -2283,6 +2355,113 @@ fn a_launch_is_the_first_session_in_a_repository() {
     let session = whole.launch("Count the lids.", turn().to_vec());
     assert_ne!(version(&session), first, "the file changed in between");
     whole.ends(&session);
+}
+
+/// Two invented subscriptions of one provider, in the order of the person.
+const FIRST: &str = "019af463-8f9b-7003-8203-040506070811";
+const SECOND: &str = "019af463-8f9b-7003-8203-040506070812";
+
+/// One account of the accounts file, with its one profile.
+fn listed(id: &str, name: &str, kind: &str, folder: &str) -> String {
+    format!(
+        "[[account]]\nid = \"{id}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"{kind}\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"{folder}\"\n\n"
+    )
+}
+
+/// The person lists two subscriptions, each with a profile of its own, and the harness says that the first one is used
+/// up. No session starts on the second one before the person said yes: the command is refused each time, with words
+/// that say why, and the inbox asks once. After the yes the next launch runs there, and so does one of the next daemon.
+#[test]
+fn no_session_starts_on_another_subscription_before_the_person_said_yes() {
+    let mut whole = Whole::steered("launched-order");
+    let second = below(whole.root.folder(), "user/.claude-second");
+    std::fs::create_dir_all(&second).expect("the folder of the second profile");
+    let second = second.to_str().expect("a path").to_owned();
+    whole.done(&["setup", "claude", "--config-dir", &second]);
+    whole.notes_profiles();
+    let orchard = listed(FIRST, "orchard", "subscription", "~/.claude");
+    let meadow = listed(SECOND, "meadow", "subscription", "~/.claude-second");
+    whole.lists(&(orchard + &meadow), "meadow");
+
+    let in_an_hour = SystemClock.now().unix_millis() + 3_600_000 - STARTS_MS;
+    let used_up = Step::Limit {
+        window: "five_hour".into(),
+        used_percent: 98,
+        resets_at_ms: u64::try_from(in_an_hour).expect("the scripts start in the past"),
+    };
+    let mut steps = vec![used_up];
+    steps.extend(turn());
+    let first = whole.launch_in(".claude", "Count the pears.", steps);
+    whole.within("the daemon knows that the first account is used up", || {
+        let page = whole.asked("/v1/accounts").unwrap_or_default();
+        page.to_string().contains("980000")
+    });
+
+    let asks = || {
+        let inbox = whole.asked("/v1/inbox").unwrap_or_default();
+        let items = inbox["items"].as_array().cloned().unwrap_or_default();
+        let of_the_order = |item: &Value| item.to_string().contains(SECOND);
+        (items.into_iter().filter(of_the_order)).collect::<Vec<Value>>()
+    };
+    for brief in ["Count the plums.", "Count the figs."] {
+        let words = whole.refused(brief);
+        for says in [
+            "the account orchard is used up",
+            "without your yes",
+            "hive inbox",
+        ] {
+            assert!(words.contains(says), "{says}: {words}");
+        }
+        assert!(
+            !words.contains("accounts.toml"),
+            "the list names it: {words}"
+        );
+        whole.within("the inbox asks", || !asks().is_empty());
+        assert_eq!(asks().len(), 1, "it asks once: {:?}", asks());
+    }
+
+    let item = asks()[0]["item"]
+        .as_str()
+        .expect("the id of the item")
+        .to_owned();
+    let target = format!("/v1/inbox/{item}/answer");
+    whole.commands(&whole.token(), &target, &json!({ "choice": 0 }));
+    let next = whole.launch_in(".claude-second", "Count the quinces.", turn().to_vec());
+
+    // The next daemon goes by the order from its start, and the yes holds.
+    whole.stops();
+    whole.starts();
+    let last = whole.launch_in(".claude-second", "Count the apples.", turn().to_vec());
+    for session in [first, next, last] {
+        whole.ends(&session);
+    }
+}
+
+/// An account on which no session can start here is passed over, whatever stands in its way, and the session runs in
+/// the profile of the next one. Where the accounts file does not read as the daemon starts, Hive knows no order of the
+/// person, so it launches nothing and names the file, and no session runs on a profile that the list may leave out.
+#[test]
+fn a_launch_passes_over_an_account_that_cannot_start_and_refuses_under_a_list_that_does_not_read() {
+    let mut whole = Whole::steered("launched-passes");
+    std::fs::create_dir_all(below(whole.root.folder(), "user/.claude-second")).expect("a folder");
+    whole.notes_profiles();
+    let orchard = listed(FIRST, "orchard", "subscription", "~/.claude");
+    for (name, kind, folder) in [
+        ("paid", "api", "~/.claude-second"),
+        ("bare", "subscription", "~/.claude-second"),
+        ("gone", "subscription", "~/.claude-gone"),
+    ] {
+        whole.lists(&(listed(SECOND, name, kind, folder) + &orchard), name);
+        let session = whole.launch_in(".claude", &format!("Count the {name}."), turn().to_vec());
+        whole.ends(&session);
+    }
+
+    whole.stops();
+    let file = whole.home().join("accounts.toml");
+    std::fs::write(file, format!("{orchard}\nnonsense = = 1\n")).expect("the accounts file");
+    whole.starts();
+    let words = whole.refused("Count the figs.");
+    assert!(words.contains("accounts.toml"), "{words}");
 }
 
 /// With the setting steer off the daemon launches nothing, and the words name the setting. So a home is
