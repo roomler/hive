@@ -2231,12 +2231,11 @@ fn a_launch_whose_keeper_does_not_answer_ends_with_nothing_that_runs() {
     daemon.within("its run ends", || !run_ends(&daemon).is_empty());
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
     assert_eq!(launched.held(), [], "the session {session} is held");
-    let said = daemon.diagnosed();
     let words = format!(
         "the keeper was ended; the harness that its record names, the process {}, runs no more",
         record.harness
     );
-    assert!(said.contains(&words), "{said}");
+    daemon.within("the log says it", || daemon.diagnosed().contains(&words));
 }
 
 /// The daemon is killed after it ended such a keeper and before the log took the end of the launch. The next start
@@ -2307,11 +2306,9 @@ fn a_launch_whose_profile_changed_since_does_not_begin() {
         ends(&daemon) == ["lost"] && left_launching(home.folder()) == 0
     });
     let says = "look at launch in crates/hive/src/daemon/launched/part.rs";
-    let said = daemon.diagnosed();
-    assert!(
-        said.contains("failed: the profile changed"),
-        "{said}: {says}"
-    );
+    daemon.within(&format!("the log says why: {says}"), || {
+        daemon.diagnosed().contains("failed: the profile changed")
+    });
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted], "{says}");
     assert!(launched.held().is_empty(), "{says}");
     assert!(kept_folders(home.folder()).is_empty(), "{says}");

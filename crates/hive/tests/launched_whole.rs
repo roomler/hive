@@ -1267,6 +1267,13 @@ fn a_launch_that_a_kill_cut_goes_on_where_its_session_works_by_itself() {
             assert!(folder.join(REACH).exists(), "its keeper runs on");
             let goes_on = format!("the session {session}, before the session had its brief, and ");
             whole.ends(&session);
+            // Nothing is said of a session that had its brief. The log is written in order, so it is read once it holds
+            // a later launch.
+            let launches = || whole.said().matches("a session is launched").count();
+            let before = launches();
+            let later = whole.launch("One more.", turn().to_vec());
+            whole.within("the log says the later launch", || launches() > before);
+            whole.ends(&later);
             whole.said().contains(&goes_on)
         });
         assert!(is_cut, "each of {CUTS_MOST} launches had given its brief");
@@ -1934,11 +1941,9 @@ fn past_a_cap_that_the_log_lost_no_worker_starts_without_a_yes_of_the_person() {
         whole.damages(r#""kind":"budget.set""#, damage);
 
         whole.starts();
-        let said = whole.said();
-        assert!(
-            said.contains("what 1 event of the log said is lost"),
-            "{name}: {said}"
-        );
+        whole.within(&format!("{name}: the log says it"), || {
+            (whole.said()).contains("what 1 event of the log said is lost")
+        });
         whole.has_it(&session, "Have it reviewed.", 2);
         let lost = "What one event of Hive's log said is lost";
         assert!(
@@ -2002,8 +2007,9 @@ fn past_a_cap_that_the_log_lost_no_worker_starts_without_a_yes_of_the_person() {
         whole.ends(&session);
         whole.stops();
         whole.starts();
-        let said = whole.said();
-        assert!(said.contains("the person accepted that"), "{name}: {said}");
+        whole.within(&format!("{name}: the log says it"), || {
+            whole.said().contains("the person accepted that")
+        });
         let other = whole.launch("One more.", then_a_worker());
         whole.finishes(&other, 1);
         whole.within("the session waits", || whole.state(&other) == "idle");
@@ -2031,11 +2037,9 @@ fn what_the_log_lost_of_the_work_of_an_agent_holds_nothing_up() {
     whole.stops();
     whole.damages(r#""kind":"turn.started""#, |word| word.fill(0));
     whole.starts();
-    let said = whole.said();
-    assert!(
-        said.contains("what 1 event of the log said of the work of an agent is lost"),
-        "{said}"
-    );
+    whole.within("the log says it", || {
+        (whole.said()).contains("what 1 event of the log said of the work of an agent is lost")
+    });
     whole.has_it(&session, "Have it reviewed.", 2);
     assert!(
         whole.streams(&session, &["the worker of call-1 ran"]),
