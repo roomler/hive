@@ -252,6 +252,41 @@ fn a_launch_that_runs_on_what_the_question_said_names_no_other_model() {
     assert!(!ran.output.contains(LOWERED), "{}", ran.output);
 }
 
+/// The question names several profiles where several accounts are listed, so the account that the order gave is said
+/// after the yes, once, by its name. One that no list holds is not named, nor is one where the decision names none.
+#[test]
+fn the_account_on_which_the_session_runs_is_said_after_the_yes() {
+    const SECOND: &str = "019af463-8f9b-7003-8203-040506070802";
+    let at = At::new("steer-launch-account");
+    let list = [
+        super::account(1, "home", "subscription", ".claude"),
+        super::account(2, "studio", "subscription", ".claude-studio"),
+    ];
+    at.write("hive/accounts.toml", &list.concat());
+    at.set_up(".claude-studio");
+    let on = |account: &str| {
+        let (kind, mut of) = decided("enforce", DEEP, None);
+        of["placement"]["account"] = json!({"kind": "listed", "account": account});
+        of["placement"]["reason"]["account"] = json!({"kind": "priority"});
+        (kind, of)
+    };
+    let recorded = page(&[on(SECOND), launched()]);
+    let runs = page(&[on(SECOND), launched(), started()]);
+    let (ran, _) = launches(&at, vec![Some(recorded), Some(runs)]);
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    let says = format!("\nIt runs on the account studio.\n{STARTED}");
+    assert!(ran.output.ends_with(&says), "{}", ran.output);
+    assert_eq!(ran.output.matches("on the account").count(), 1);
+    for decision in [
+        on("019af463-8f9b-7003-8203-040506070809"),
+        decided("enforce", DEEP, None),
+    ] {
+        let now = [decision, launched(), started()];
+        let (ran, _) = launches(&at, vec![Some(page(&now))]);
+        assert!(!ran.output.contains("on the account"), "{}", ran.output);
+    }
+}
+
 /// The command looks again until the session started, and says the lowered tier once.
 #[test]
 fn a_session_that_takes_a_moment_to_start_is_waited_for() {

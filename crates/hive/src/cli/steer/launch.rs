@@ -17,8 +17,8 @@
 //!    profile brings hooks, servers or the like that the person did not say yes to yet, they are listed, and
 //!    the yes counts for them too (`brought.rs`). `--yes` gives the answer for a script, and none to that
 //!    list: where the list needs a yes, a launch with `--yes`, or one whose question no terminal shows and
-//!    answers, says the list whole and starts nothing. Where the default profile was not set up, its settings
-//!    or those of the folder let no launch start, or something that is brought there does not read, the daemon
+//!    answers, says the list whole and starts nothing. Where no profile is left that was set up, the settings
+//!    of each or those of the folder let no launch start, or something that is brought there does not read, the daemon
 //!    starts nothing. Then the command says what to mend and asks nothing, whether steer is on or off.
 //!    While the log of the daemon holds events that are not known (`daemon/placing/lost.rs`), the question says how
 //!    many, and which of them are not lost, and the yes counts for them too, for this launch alone.
@@ -66,6 +66,7 @@ use hive_core::id::{ProjectId, SessionId, WorkspaceId};
 use hive_core::place::{Spelling, System};
 use hive_core::placement::Tier;
 use hive_registry::file::{Disk as FilesOnDisk, Files, Root};
+use hive_registry::kinds::accounts;
 use hive_registry::problem::{Problem, Severity};
 use hive_registry::registry::Snapshot;
 use hive_router::contract::{For, Request};
@@ -267,7 +268,7 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
         if let Some(events) = &of_events {
             let _ = writeln!(last, "{events} Your yes counts for this launch alone.");
         }
-        let question = question(&at, tier, &brief, &beside, &last, here);
+        let question = question(&at, tier, &brief, &beside, &last, here, &brought);
         if !confirmed(call, &question) {
             let words = if brought.needs_a_yes() || unknown.is_some() {
                 NOT_SAID
@@ -338,7 +339,14 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     if let Some(session) = follows
         && code == Code::Done
     {
-        return follow(call, &look, session, shown.as_deref(), here.pause);
+        let listed = accounts::accounts(&at.snapshot);
+        return follow(
+            call,
+            &look,
+            session,
+            (shown.as_deref(), &listed),
+            here.pause,
+        );
     }
     if finds_no_yes {
         return said(call, ANOTHER_BUILD, code);
@@ -601,6 +609,7 @@ fn question(
     beside: &[SessionId],
     list: &str,
     here: &Here<'_>,
+    brought: &Brought,
 ) -> String {
     let mut words = String::from("A new session of Claude Code, which Hive starts:\n");
     let mut row = |name: &str, says: &str| {
@@ -609,7 +618,7 @@ fn question(
     row("project", &printable(&at.project));
     row("folder", &printable(at.place.folder.as_str()));
     row("runs on", &runs_on(at, tier));
-    row("profile", &profile(here));
+    row("profile", &profile(here, brought));
     if !beside.is_empty() {
         let first: Vec<String> = beside
             .iter()
@@ -696,9 +705,14 @@ fn given(at: &Where, tier: Option<Tier>) -> Result<Given, String> {
     Ok(Given { tier, by, dial })
 }
 
-/// The profile on whose login the session runs: the default one, as the daemon chooses it
-/// (`daemon/launching/first.rs`), whatever the shell names.
-fn profile(here: &Here<'_>) -> String {
+/// The profile on whose login the session runs, whatever the shell names: the default one where no account is listed,
+/// and else that of the account which the order gives as the daemon places the launch (`daemon/launching/first.rs`).
+fn profile(here: &Here<'_>, brought: &Brought) -> String {
+    if let Some(names) = brought.of_the_list() {
+        return format!(
+            "that of the first account in your order that takes a session then, of: {names}"
+        );
+    }
     let default = here.person.as_ref().map(|person| person.join(".claude"));
     let named = (here.env)(CONFIG_DIR).map(PathBuf::from);
     let other = named.is_some_and(|named| !named.as_os_str().is_empty() && Some(named) != default);

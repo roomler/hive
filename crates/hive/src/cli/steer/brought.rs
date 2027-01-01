@@ -2,16 +2,17 @@
 //! hooks that are not Hive's, servers, plugins and the like ([`hive_claude::launch::brings`]).
 //!
 //! The command does not know on which account the daemon places the session, so it looks at each profile on
-//! which it may run: the default one, and the one of each account of the accounts file that has a login of its
-//! own. A profile with several names is one entry with all of them. The command looks by the function by which the
+//! which it may run: the one of each account of the accounts file that has a login of its own, and the default one
+//! where no account is listed or where one of the list names it. A profile with several names is one entry with all of them. The command looks by the function by which the
 //! daemon does (`said::look`), so one folder has one print.
 //!
 //! **What refuses a start.** The same function refuses the settings with which no launch may start, and gives
 //! the file and the name of what stands in it, and no value. So does the daemon where `hive setup` did not set
 //! the profile up for this home, or where its folder is gone. The command says that before it asks
 //! ([`Brought::refusals`]), so a try shows it also while steer is off. Of a profile that was not set up it says
-//! beside it what else refuses, as far as the function comes to that. The profile of an account that was not set
-//! up is passed over. Where the daemon starts nothing the command asks nothing and sends nothing
+//! beside it what else refuses, as far as the function comes to that. An account on which no session can start here
+//! is named with the reason, and its profile is not looked at: the daemon passes it over as well
+//! (`daemon/launching/first.rs`). Where the daemon starts nothing the command asks nothing and sends nothing
 //! ([`Brought::starts_nowhere`]).
 //!
 //! What was said yes to before and did not change is not shown again (`daemon/launched/said.rs`). The list has
@@ -49,6 +50,7 @@ use hive_registry::kinds::accounts;
 use hive_registry::registry::Snapshot;
 
 use super::launch::Here;
+use crate::accounts::launch::UNLISTED;
 use crate::cli::out::text::printable;
 use crate::daemon::defined::OfFiles;
 use crate::daemon::launched::{conversation, said};
@@ -74,10 +76,14 @@ pub(super) const SET_UP_FIRST: &str = "Hive did not set up the profile of Claude
 pub(super) struct Brought {
     home: PathBuf,
     workspace: PathBuf,
-    /// The default profile, where the folder of the person is known.
-    default: Option<PathBuf>,
     on: Vec<On>,
     refused: Vec<No>,
+    /// Whether the accounts file lists an account, so that the list decides where a launch runs.
+    lists: bool,
+    /// Whether none of them names the default profile.
+    lacks_the_default: bool,
+    /// The accounts of the list on which no session can start here, by their names, each with why.
+    passed: Vec<(String, String)>,
 }
 
 /// A profile on which no launch may start.
@@ -122,19 +128,22 @@ impl Brought {
         here: &Here<'_>,
     ) -> Self {
         let default = files.person().map(|person| person.join(DEFAULT_PROFILE));
-        let first = (default.clone()).map(|folder| ("the default profile".to_owned(), folder));
-        let listed = accounts::of(snapshot)
-            .into_iter()
-            .flat_map(|file| &file.listed)
-            .filter(|listed| listed.account.kind == AccountKind::Subscription);
-        let listed = listed.filter_map(|listed| {
-            let profile = (listed.profiles.iter()).find(|one| one.harness == harness())?;
-            files.profile(&profile.config_dir)?;
-            let folder = profile.config_dir.folder(files.person())?;
-            let name = printable(listed.account.name.as_str()).into_owned();
-            let name = format!("the profile of the account {name}");
-            Some((name, PathBuf::from(folder.as_str())))
-        });
+        let file = accounts::of(snapshot).filter(|file| !file.listed.is_empty());
+        let mut passed = Vec::new();
+        let mut listed: Vec<(String, PathBuf)> = Vec::new();
+        for one in file.into_iter().flat_map(|file| &file.listed) {
+            let name = format!("the account {}", printable(one.account.name.as_str()));
+            match profile_of(files, one, default.as_deref()) {
+                Ok(folder) => listed.push((format!("the profile of {name}"), folder)),
+                Err(why) => passed.push((name, why)),
+            }
+        }
+        // Once accounts are listed the default profile takes a launch only where one of them names it.
+        let may_run =
+            |folder: &PathBuf| file.is_none() || listed.iter().any(|(_, of)| of == folder);
+        let first = (default.clone().filter(may_run))
+            .map(|folder| ("the default profile".to_owned(), folder));
+        let first: Vec<(String, PathBuf)> = first.into_iter().collect();
         let mut on: Vec<On> = Vec::new();
         let mut refused: Vec<No> = Vec::new();
         for (name, profile) in first.into_iter().chain(listed) {
@@ -147,9 +156,6 @@ impl Brought {
                 continue;
             }
             let is_set_up = keeps(files.home(), &profile);
-            if !is_set_up && default.as_ref() != Some(&profile) {
-                continue;
-            }
             let policy = (here.policy)();
             let looked = said::look(files.home(), &profile, workspace, &here.managed, policy);
             let names = vec![name];
@@ -171,9 +177,11 @@ impl Brought {
         Self {
             home: files.home().to_owned(),
             workspace: workspace.to_owned(),
-            default,
             on,
             refused,
+            lists: file.is_some(),
+            lacks_the_default: files.of_accounts().lacks_the_default(),
+            passed,
         }
     }
 
@@ -190,41 +198,62 @@ impl Brought {
 
     /// Why the daemon starts no session here, or `None` where it may start one.
     ///
-    /// It places each launch on the default profile, whatever accounts are listed, as long as the hub gives the
-    /// router none of them (`NoneListed`, `daemon/hub/spawned.rs`). So that profile alone decides here, and this
-    /// is the one place that says so. Once accounts are placed, a launch ends here where no profile is left.
+    /// Without a list of accounts it places each launch on the default profile. With one it goes by the order of the
+    /// person (`crate::accounts::launch`), and which account that gives only the daemon knows. So a launch ends here
+    /// where no profile is left on which it may run, and where none of those that are left reads.
     pub(super) fn starts_nowhere(&self) -> Option<Nowhere> {
-        let default = self.default.as_ref()?;
-        if self.refused.iter().any(|no| no.profile == *default) {
-            return Some(Nowhere::Refused);
+        if self.on.is_empty() {
+            return (self.lists || !self.refused.is_empty()).then_some(Nowhere::Refused);
         }
-        self.places_on()?.is_unread().then_some(Nowhere::Unread)
+        (self.on.iter().all(On::is_unread)).then_some(Nowhere::Unread)
     }
 
-    /// What the launch brings on the profile on which the daemon places it ([`Brought::starts_nowhere`]).
-    fn places_on(&self) -> Option<&On> {
-        let default = self.default.as_ref()?;
-        self.on.iter().find(|on| on.profile == *default)
+    /// The profiles of the listed accounts on which the launch may run, by their names, or `None` where no account is
+    /// listed.
+    pub(super) fn of_the_list(&self) -> Option<String> {
+        let names = self.on.iter().map(|on| on.names.join(", which is "));
+        self.lists.then(|| names.collect::<Vec<_>>().join("; "))
     }
 
-    /// The line that says that Hive will show no reply of this session, and why, where its daemon would not read
-    /// the conversation.
+    /// The lines that say that Hive will show no reply of this session, and why, for each profile on which it may run
+    /// and whose conversations the daemon would not read.
     pub(super) fn unseen(&self) -> Option<String> {
-        let on = self.places_on()?;
-        let why = conversation::refused(&on.profile)?;
-        Some(format!(
-            "Hive will show no reply of this session and count none of its requests: it does not read the conversations in {}, since {}. It reads them once that folder and each one above it are yours and no other user may write into them, but may pass over what was written there before, also of the sessions that you started yourself. The session works all the same.\n",
-            printable(&conversation::transcripts(&on.profile).to_string_lossy()),
-            printable(&why.to_string())
-        ))
+        let one = |on: &On| {
+            let why = conversation::refused(&on.profile)?;
+            let of = if self.on.len() == 1 {
+                "Hive will show no reply of this session and count none of its requests".to_owned()
+            } else {
+                format!(
+                    "Where this session runs on {}, Hive will show no reply of it and count none of its requests",
+                    on.names.join(", which is ")
+                )
+            };
+            Some(format!(
+                "{of}: it does not read the conversations in {}, since {}. It reads them once that folder and each one above it are yours and no other user may write into them, but may pass over what was written there before, also of the sessions that you started yourself. The session works all the same.\n",
+                printable(&conversation::transcripts(&on.profile).to_string_lossy()),
+                printable(&why.to_string())
+            ))
+        };
+        let said: String = self.on.iter().filter_map(one).collect();
+        (!said.is_empty()).then_some(said)
     }
 
     /// The lines of the profiles on which no launch may start, in the words of the daemon: that Hive did not set
     /// the profile up, and the file and the name of what refuses in the settings.
     pub(super) fn refusals(&self) -> String {
         let mut words = String::new();
+        for (name, why) in &self.passed {
+            let _ = writeln!(words, "Hive starts no session on {name}: {why}.");
+        }
         for no in &self.refused {
-            if !no.is_set_up {
+            // Where the order leaves another profile the session runs on that one, and is reported.
+            if !no.is_set_up && self.lists && !self.on.is_empty() {
+                let _ = writeln!(
+                    words,
+                    "Hive starts no session on {}: Hive did not set it up, so nothing would report the session: run hive setup claude first.",
+                    no.names.join(", which is ")
+                );
+            } else if !no.is_set_up {
                 let _ = writeln!(words, "{SET_UP_FIRST}");
             }
             if let Some(why) = &no.why {
@@ -234,6 +263,15 @@ impl Brought {
                     no.names.join(", which is "),
                     printable(&why.to_string())
                 );
+            }
+        }
+        if self.lists && self.on.is_empty() {
+            let _ = writeln!(
+                words,
+                "No account of your list has a profile of Claude Code here on which Hive may start a session: run hive setup claude with the --config-dir of one of them."
+            );
+            if self.lacks_the_default {
+                let _ = writeln!(words, "{UNLISTED}");
             }
         }
         words
@@ -277,6 +315,34 @@ impl Brought {
         }
         Ok(kept)
     }
+}
+
+/// The folder of the profile on which a session of the account `listed` runs here, or why none can start on it. The
+/// `default` profile is looked at all the same where nothing set it up, and what refuses is said of it.
+pub(in crate::cli) fn profile_of(
+    files: &OfFiles,
+    listed: &accounts::Listed,
+    default: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if listed.account.kind != AccountKind::Subscription {
+        return Err("it pays by an API key, and Hive gives no session a key yet".to_owned());
+    }
+    let profile = (listed.profiles.iter()).find(|one| one.harness == harness());
+    let folder = profile.and_then(|one| Some((one, one.config_dir.folder(files.person())?)));
+    let Some((profile, folder)) = folder else {
+        return Err("it has no profile of Claude Code on this node".to_owned());
+    };
+    let shown = printable(folder.as_str()).into_owned();
+    if files.profile(&profile.config_dir).is_none() {
+        return Err(format!("its profile is in {shown}, which is not there"));
+    }
+    let folder = PathBuf::from(folder.as_str());
+    if !keeps(files.home(), &folder) && default != Some(&folder) {
+        return Err(format!(
+            "Hive did not set up its profile in {shown}, so nothing would report the session: run hive setup claude with that --config-dir first"
+        ));
+    }
+    Ok(folder)
 }
 
 /// The yeses that were kept for one launch, by their names.

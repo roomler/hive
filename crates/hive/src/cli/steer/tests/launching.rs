@@ -25,6 +25,7 @@ use super::super::launch::{
 };
 use super::super::session::Daemon;
 use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing, problem};
+use crate::accounts::launch::UNLISTED;
 use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
@@ -994,6 +995,44 @@ fn a_launch_whose_replies_hive_would_not_show_says_so_before_it_asks() {
     others_may_write(&transcripts, false);
 }
 
+/// Where the order may give one of several accounts, the line is said for the profile whose replies would not be shown,
+/// wherever it stands in the order, and for no other one.
+#[test]
+fn a_profile_of_the_list_whose_replies_hive_would_not_show_is_named() {
+    let at = At::new("steer-launch-unseen-of-two");
+    let accounts = [
+        account(1, "home", "subscription", ".claude"),
+        account(2, "studio", "subscription", ".claude-studio"),
+    ];
+    at.write("hive/accounts.toml", &accounts.concat());
+    at.set_up(".claude-studio");
+    let shop = at.folder("shop");
+    let names = [
+        (
+            ".claude",
+            "the default profile, which is the profile of the account home",
+        ),
+        (".claude-studio", "the profile of the account studio"),
+    ];
+    for (profile, name) in names {
+        let transcripts = at
+            .home
+            .folder()
+            .join("person")
+            .join(profile)
+            .join("projects");
+        std::fs::create_dir_all(&transcripts).expect("the folder of the transcripts");
+        others_may_write(&transcripts, true);
+        let ran = at.launch(&takes(), &shop, &["--brief", "Go on."], b"yes\n");
+        others_may_write(&transcripts, false);
+        assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+        let says = "Hive will show no reply of it";
+        assert_eq!(ran.errors.matches(says).count(), 1, "{}", ran.errors);
+        let line = format!("Where this session runs on {name}, {says}");
+        assert!(ran.errors.contains(&line), "{line}: {}", ran.errors);
+    }
+}
+
 /// The yes to the list is typed at a terminal: neither `--yes` nor a pipe gives it. Both say the whole list and
 /// launch nothing, and both go on where nothing is brought, and where the yes stands.
 #[test]
@@ -1204,7 +1243,8 @@ fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
 
 /// The daemon may place the session on an account of the accounts file, so what the profile of each one brings is
 /// listed once, under all of its names. An account that pays by a key gets no launch, and neither does a profile
-/// that was set up for another home, so nothing is said of either.
+/// that was set up for another home or whose folder is gone, so nothing of what they bring is listed, and the question
+/// says of each that no session starts on it, and why.
 #[test]
 fn each_profile_that_the_launch_may_run_on_is_listed_once() {
     let at = At::not_set_up("steer-launch-accounts");
@@ -1213,6 +1253,7 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
         account(2, "studio", "subscription", ".claude-studio"),
         account(3, "paid", "api", ".claude-paid"),
         account(4, "other", "subscription", ".claude-other"),
+        account(5, "gone", "subscription", ".claude-gone"),
     ];
     at.write("hive/accounts.toml", &accounts.concat());
     for profile in [".claude", ".claude-studio", ".claude-paid", ".claude-other"] {
@@ -1250,6 +1291,20 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
         "{}",
         ran.errors
     );
+    assert!(
+        ran.errors.contains("  profile  that of the first account in your order that takes a session then, of: the default profile, which is the profile of the account home; the profile of the account studio\n"),
+        "{}",
+        ran.errors
+    );
+    for says in [
+        "Hive starts no session on the account paid: it pays by an API key",
+        "Hive starts no session on the account other: Hive did not set up its profile in ",
+        "Hive starts no session on the account gone: its profile is in ",
+    ] {
+        let asks = ran.errors.find("Type yes");
+        let said = ran.errors.find(says);
+        assert!(said.is_some() && said < asks, "{says}: {}", ran.errors);
+    }
     assert!(at.said().contains(".claude-studio"), "{}", at.said());
     for passed in [".claude-paid", ".claude-other"] {
         assert!(!at.said().contains(passed), "{}", at.said());
@@ -1328,11 +1383,11 @@ const WAYS: [&[&str]; 2] = [&["--brief", "Go on."], &["--brief", "Go on.", "--ye
 /// The settings of a profile with which no launch may start.
 const REFUSES: &str = r#"{"disableAllHooks": true}"#;
 
-/// Where the settings of the profile of an account refuse and the default one is left, the refusal is said, before
-/// the question too, and the launch goes on. Where the default one refuses, the command ends there, whatever
-/// other one is left, since the daemon places each launch on it.
+/// Where the settings of the profile of one account refuse and that of another one is left, the refusal is said,
+/// before the question too, and the launch goes on: the daemon places it by the order of the list, and the default
+/// profile is one of the list as any other. Where none is left that reads, the command ends there.
 #[test]
-fn the_default_profile_decides_and_the_refusal_of_another_is_said() {
+fn a_launch_goes_on_where_the_profile_of_one_account_is_left() {
     let at = At::new("steer-launch-refused-one");
     let accounts = [
         account(1, "home", "subscription", ".claude"),
@@ -1349,45 +1404,111 @@ fn the_default_profile_decides_and_the_refusal_of_another_is_said() {
         let sent = stub.commands.borrow().len();
         (ran, says, sent)
     };
-    at.write("person/.claude-studio/remote-settings.json", REFUSES);
-    for words in WAYS {
-        let (ran, says, sent) = launch(words, "the profile of the account studio");
-        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
-        if let Some(asks) = ran.errors.find("Type yes") {
-            assert!(ran.errors.find(&says) < Some(asks), "{}", ran.errors);
-        }
-    }
-    at.write("person/.claude-studio/remote-settings.json", "{}");
-    at.write("person/.claude/remote-settings.json", REFUSES);
     let names = "the default profile, which is the profile of the account home";
-    // The other profile is one that does not read the second time.
-    for odd in ["", &" ".repeat(2 * 1024 * 1024)] {
-        at.write("person/.claude-studio/agents/odd.md", odd);
+    for (refuses, names, left) in [
+        (
+            ".claude-studio",
+            "the profile of the account studio",
+            ".claude",
+        ),
+        (".claude", names, ".claude-studio"),
+    ] {
+        let settings = format!("person/{refuses}/remote-settings.json");
+        at.write(&settings, REFUSES);
         for words in WAYS {
-            let (ran, _, sent) = launch(words, names);
-            assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
-            assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
-            let ends = format!("hive steer launch: {NOT_STARTED}\n");
-            assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+            let (ran, says, sent) = launch(words, names);
+            assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+            if let Some(asks) = ran.errors.find("Type yes") {
+                assert!(ran.errors.find(&says) < Some(asks), "{}", ran.errors);
+            }
+        }
+        // The one that is left does not read, and then refuses as well.
+        let (odd, other) = (
+            format!("person/{left}/agents/odd.md"),
+            format!("person/{left}/remote-settings.json"),
+        );
+        for (file, text, last) in [
+            (&odd, " ".repeat(2 * 1024 * 1024), NOT_READ),
+            (&other, REFUSES.to_owned(), NOT_STARTED),
+        ] {
+            at.write(file, &text);
+            for words in WAYS {
+                let (ran, _, sent) = launch(words, names);
+                assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
+                assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
+                let ends = format!("hive steer launch: {last}\n");
+                assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+            }
+        }
+        for (file, text) in [(&settings, "{}"), (&odd, ""), (&other, "{}")] {
+            at.write(file, text);
         }
     }
-    // The default one does not read, and the other one refuses.
-    at.write("person/.claude/remote-settings.json", "{}");
-    at.write("person/.claude-studio/remote-settings.json", REFUSES);
-    let odd = " ".repeat(2 * 1024 * 1024);
-    at.write("person/.claude/agents/odd.md", &odd);
+}
+
+/// Once accounts are listed the default profile is asked about only where one of them names it: one that was never set
+/// up holds no launch up, and nothing is said of it. Where the list leaves no profile, the command ends there with the
+/// lines that bring the default one in.
+#[test]
+fn a_default_profile_that_no_account_names_counts_for_nothing() {
+    let at = At::not_set_up("steer-launch-unlisted");
+    at.write(
+        "hive/accounts.toml",
+        &account(2, "studio", "subscription", ".claude-studio"),
+    );
+    let shop = at.folder("shop");
     for words in WAYS {
-        let (ran, _, sent) = launch(words, "the profile of the account studio");
-        assert_eq!((ran.code, sent), (Code::Failed, 0), "{}", ran.errors);
-        assert!(!ran.errors.contains("Type yes"), "{}", ran.errors);
-        let ends = format!("hive steer launch: {NOT_READ}\n");
-        assert!(ran.errors.ends_with(&ends), "{}", ran.errors);
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert!(stub.commands.borrow().is_empty(), "{}", ran.errors);
+        for says in ["No account of your list", UNLISTED, NOT_STARTED] {
+            assert_eq!(
+                ran.errors.matches(says).count(),
+                1,
+                "{says}: {}",
+                ran.errors
+            );
+        }
+    }
+    at.set_up(".claude-studio");
+    for words in WAYS {
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        let sent = stub.commands.borrow().len();
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+        assert!(!ran.errors.contains("default profile"), "{}", ran.errors);
+    }
+}
+
+/// Where the first account names a default profile that Hive did not set up, or not any more, the launch goes on the second
+/// one. So the command says of the first that no session starts there, by its name, and not that nothing would report this
+/// one. Without the second account it says that, and launches nothing.
+#[test]
+fn a_default_profile_of_the_list_that_was_not_set_up_is_said_by_its_name() {
+    let at = At::not_set_up("steer-launch-taken-back");
+    let default = at.home.folder().join("person").join(".claude");
+    std::fs::create_dir_all(default).expect("the folder of the default profile");
+    at.set_up(".claude-studio");
+    let own = account(1, "own", "subscription", ".claude");
+    let studio = account(2, "studio", "subscription", ".claude-studio");
+    let shop = at.folder("shop");
+    let says = "Hive starts no session on the default profile, which is the profile of the account own: Hive did not set it up, so nothing would report the session: run hive setup claude first.\n";
+    for (list, goes) in [(format!("{own}{studio}"), true), (own.clone(), false)] {
+        at.write("hive/accounts.toml", &list);
+        for words in WAYS {
+            let stub = takes();
+            let ran = at.launch(&stub, &shop, words, b"yes\n");
+            let sent = stub.commands.borrow().len();
+            assert_eq!(sent, usize::from(goes), "{}", ran.errors);
+            assert_eq!(ran.errors.contains(says), goes, "{}", ran.errors);
+            assert_eq!(ran.errors.contains(SET_UP_FIRST), !goes, "{}", ran.errors);
+        }
     }
 }
 
 /// A default profile that was never set up, that was set up for another home or whose folder is gone is said, with
-/// the command that sets it up. Nothing is asked and nothing is sent, also where the profile of an account is
-/// left. What the folder sets is said beside it where the look comes to that.
+/// the command that sets it up. Nothing is asked and nothing is sent. What the folder sets is said beside it where the look comes to that.
 #[test]
 fn a_default_profile_that_was_not_set_up_is_said_and_nothing_is_asked() {
     for (what, names_the_folder) in [("never", false), ("for another", true), ("gone", false)] {
@@ -1401,11 +1522,6 @@ fn a_default_profile_that_was_not_set_up_is_said_and_nothing_is_asked() {
             }
             _ => {}
         }
-        at.write(
-            "hive/accounts.toml",
-            &account(2, "studio", "subscription", ".claude-studio"),
-        );
-        at.set_up(".claude-studio");
         at.write(
             "work/shop/.claude/settings.local.json",
             r#"{"env": {"ANTHROPIC_MODEL": "plum-jam"}}"#,
@@ -1441,10 +1557,11 @@ fn a_default_profile_that_was_not_set_up_is_said_and_nothing_is_asked() {
 #[test]
 fn where_nobody_knows_what_is_brought_nothing_is_asked() {
     let at = At::new("steer-launch-unread");
-    at.write(
-        "hive/accounts.toml",
-        &account(2, "studio", "subscription", ".claude-studio"),
-    );
+    let accounts = [
+        account(1, "home", "subscription", ".claude"),
+        account(2, "studio", "subscription", ".claude-studio"),
+    ];
+    at.write("hive/accounts.toml", &accounts.concat());
     at.set_up(".claude-studio");
     let shop = at.folder("shop");
     let too_long = " ".repeat(2 * 1024 * 1024);

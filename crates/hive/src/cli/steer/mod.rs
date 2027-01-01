@@ -34,7 +34,7 @@
 //! proposals `hive proposals` (B37): each is the command of the block that builds what it does.
 
 pub mod all;
-mod brought;
+pub(super) mod brought;
 pub mod budget;
 pub mod launch;
 pub mod over;

@@ -11,7 +11,8 @@
 //!    the question waited: the daemon reads the files anew, and nothing says it then. A decision in shadow comes
 //!    later and changes nothing, so it is not read. One line says what the session runs on where a decision gives
 //!    it another than the question showed. It names the whole id of the session: `hive why` finds a session by the
-//!    end of its id only once that has started, and the start may fail.
+//!    end of its id only once that has started, and the start may fail. Where accounts are listed the decision names
+//!    the one that the order gave, which the question cannot know, so a line of its own says it.
 //! 2. **Whether it starts.** `session.started` says that it did. An end of the session before any start says that
 //!    it did not. The daemon's log says why, or in which file the harness said it, and the words name both files.
 //!
@@ -28,9 +29,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use hive_api::contract::live::EventPage;
+use hive_core::account::Account;
 use hive_core::event::placement::Chosen;
 use hive_core::id::SessionId;
-use hive_core::placement::DialSetting;
+use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::EndCause;
 use hive_tui::actions::start::became::{self, KINDS, STOPPED, Stands, not_told};
 
@@ -83,13 +85,24 @@ fn differs(session: SessionId, chosen: &Chosen, shown: Option<&str>) -> Option<S
         .then(|| format!("It runs on {runs}{not}. hive why {session} says why.\n"))
 }
 
+/// The line that names the account on which the session runs, by the name that `accounts` gives it, or `None` where
+/// the decision names none of the list.
+fn runs_on(chosen: &Chosen, accounts: &[Account]) -> Option<String> {
+    let Some(AccountRef::Listed { account }) = &chosen.account else {
+        return None;
+    };
+    let listed = accounts.iter().find(|one| one.id == *account)?;
+    let name = printable(listed.name.as_str());
+    Some(format!("It runs on the account {name}.\n"))
+}
+
 /// Follows the launch of `session` until it started or did not, and says what came of it. `shown` is the model with
-/// the effort that the files gave before the launch, where they gave one.
+/// the effort that the files gave before the launch, where they gave one, and `accounts` are those of the person's list.
 pub fn follow(
     call: &mut Call<'_, '_>,
     look: &Look<'_>,
     session: SessionId,
-    shown: Option<&str>,
+    (shown, accounts): (Option<&str>, &[Account]),
     pause: &dyn Fn(Duration),
 ) -> Code {
     let mut is_told = false;
@@ -107,8 +120,10 @@ pub fn follow(
         };
         if !is_told && (now.launched || now.decided.is_some()) {
             is_told = true;
-            let line = now.decided.as_ref();
-            if let Some(line) = line.and_then(|chosen| differs(session, chosen, shown)) {
+            let chosen = now.decided.as_ref();
+            let model = chosen.and_then(|chosen| differs(session, chosen, shown));
+            let account = chosen.and_then(|chosen| runs_on(chosen, accounts));
+            for line in model.into_iter().chain(account) {
                 let shown = call.show(&serde_json::Value::Null, |_| line);
                 if shown != Code::Done {
                     return shown;
