@@ -869,7 +869,7 @@ impl Tree {
         online: Online,
     ) -> Option<StateAt> {
         let record = self.sessions.get(&session)?;
-        let last = self.states(session, activity).last().copied()?;
+        let last = self.last_state(record, activity)?;
         if record.end.is_some() {
             return Some(last);
         }
@@ -896,44 +896,65 @@ impl Tree {
         };
         let standing = self.standing_end(session);
         let mut states = activity.steps(session, Ends::Tree(standing.as_ref().map(|end| end.0)));
+        states.extend(self.beyond(record, standing, states.last().copied()));
+        for step in &mut states {
+            *step = self.waits_as(record, *step);
+        }
+        states.dedup();
+        states
+    }
+
+    /// The last of the states of a session ([`Tree::states`]), read from the one that the activity
+    /// keeps of its moves, and not from all of them ([`Activity::last_step`]).
+    fn last_state(&self, record: &Session, activity: &Activity) -> Option<StateAt> {
+        let standing = self.standing_end(record.id);
+        let ends = Ends::Tree(standing.as_ref().map(|end| end.0));
+        let last = activity.last_step(record.id, ends);
+        let last = self.beyond(record, standing, last).or(last)?;
+        Some(self.waits_as(record, last))
+    }
+
+    /// The state that the tree adds after `last`, the last one that the moves of a session give, where
+    /// it adds one: the end that stands, where the activity has not read it yet, the state after an
+    /// end that an event took back which moves no state, and the start where no move gives a state.
+    fn beyond(
+        &self,
+        record: &Session,
+        standing: Option<(Said, SessionEnd)>,
+        last: Option<StateAt>,
+    ) -> Option<StateAt> {
         let ended = standing.map(|(_, end)| StateAt {
             state: State::Ended,
             since: end.at,
         });
-        match (ended, states.last()) {
-            // The end that stands, where the activity has not read it yet.
-            (Some(ended), last) if last != Some(&ended) => states.push(ended),
-            // An end taken back by an event that moves no state: idle for nothing known since the
-            // session last went on, as after a resume.
+        match (ended, last) {
+            (Some(ended), last) => (last != Some(ended)).then_some(ended),
+            // Idle for nothing known since the session last went on, as after a resume.
             (None, Some(last)) if last.state == State::Ended => {
-                if let Some(went_on) = self.last_on(session) {
-                    states.push(StateAt {
-                        state: State::Idle(Idle::Unknown),
-                        since: went_on,
-                    });
-                }
+                self.last_on(record.id).map(|went_on| StateAt {
+                    state: State::Idle(Idle::Unknown),
+                    since: went_on,
+                })
             }
-            _ => {}
-        }
-        if states.is_empty() {
-            states.push(StateAt {
+            (None, Some(_)) => None,
+            (None, None) => Some(StateAt {
                 state: State::Starting,
                 since: record.started_at,
-            });
+            }),
         }
-        let worker = self
-            .agents
-            .get(&record.agent)
-            .is_some_and(|node| node.agent.parent.is_some());
-        if worker {
-            for step in &mut states {
-                if step.state == State::Idle(Idle::Person) {
-                    step.state = State::Idle(Idle::Unknown);
-                }
-            }
-            states.dedup();
+    }
+
+    /// A state of a session as the tree shows it: a finished turn of a worker waits for nothing known.
+    fn waits_as(&self, record: &Session, step: StateAt) -> StateAt {
+        let is_worker =
+            || (self.agents.get(&record.agent)).is_some_and(|node| node.agent.parent.is_some());
+        match step.state {
+            State::Idle(Idle::Person) if is_worker() => StateAt {
+                state: State::Idle(Idle::Unknown),
+                ..step
+            },
+            _ => step,
         }
-        states
     }
 
     /// The run that a run stands as: itself, or the run that absorbed it, followed to a run that
@@ -3030,6 +3051,7 @@ mod tests {
     use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up};
 
     mod fold;
+    mod kept;
     mod lost;
     mod waits;
 

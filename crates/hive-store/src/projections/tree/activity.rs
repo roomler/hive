@@ -76,6 +76,21 @@
 //!   last report of the node and the time that a node counts as online after it, or since the
 //!   start of the session where the node never reported.
 //!
+//! # The state that is kept
+//!
+//! An answer asks for the last state of a session and for none before it, again and again, and the
+//! fold of its moves takes as long as the session is. So the last state that they gave is kept beside
+//! them for each session that was asked for ([`Activity::last_step`]). It is dropped as soon as what
+//! it is made of changes: a move of the session that comes or goes, whatever its time, and any
+//! question or answer, which can move a session that its own event does not name. The ends as the tree
+//! has them are no part of the activity, so the state is kept with the ends that it was made by, and
+//! made again by others.
+//!
+//! One move leaves it as it is: a decision, or what ends a call, an agent or an item, that is later than
+//! every move before it, where the session does not wait. Such a move closes what is open and starts
+//! nothing, and no request that came before it reads it. A session at work ends a call every few
+//! seconds, and its state would else be made anew each time.
+//!
 //! `compacting` comes from no event, since no kind says that a compaction began, and no session
 //! is idle for its workers, since no event says that an agent waits for them.
 //!
@@ -97,6 +112,7 @@
 
 use core::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 
 use hive_core::event::rule::{Asked, By, Done};
 use hive_core::event::{Data, Event, ReadEvent, Source};
@@ -308,6 +324,13 @@ fn what(data: &Data) -> Option<What> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a last state was made of all the moves of a session on this thread
+    /// ([`Activity::last_step`]), which a test counts.
+    pub(super) static MADE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// How many of the last reports of a node are kept. The end of a turn that the transcript gives
 /// again moves its last events back by some seconds, all at once, and where every report that is
 /// kept went so, only the whole log says which was the last.
@@ -339,6 +362,87 @@ pub struct Activity {
     named: BTreeSet<SessionId>,
     /// The sessions whose start the log holds.
     started: BTreeSet<SessionId>,
+    /// The last states that the moves gave (the module doc, The state that is kept).
+    kept: Kept,
+}
+
+/// The last state that the moves of a session gave.
+#[derive(Clone, Copy)]
+struct Last {
+    /// The ends that it was made by.
+    ends: Ends,
+    /// The state, or `None` where no move gave one.
+    step: Option<StateAt>,
+    /// The time of the latest move that it was made of.
+    to: Option<Timestamp>,
+}
+
+/// The last state of each session that was asked for since its moves last changed. It says nothing
+/// that the moves do not say, so it is no part of what the activity is: two that hold the same moves
+/// are equal, and a copy begins with none.
+#[derive(Default)]
+struct Kept(Mutex<BTreeMap<SessionId, Last>>);
+
+impl Clone for Kept {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Kept {}
+
+impl core::fmt::Debug for Kept {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("Kept")
+    }
+}
+
+impl Kept {
+    /// What is kept of a session, where it was made by `ends`.
+    fn get(&self, session: SessionId, ends: Ends) -> Option<Last> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.get(&session).copied().filter(|last| last.ends == ends)
+    }
+
+    fn put(&self, session: SessionId, last: Last) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.insert(session, last);
+    }
+
+    fn all(&mut self) -> &mut BTreeMap<SessionId, Last> {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops what is kept of a session that `moved` comes to, but where that leaves its state as it is.
+    fn comes(&mut self, session: SessionId, moved: &Move) {
+        let kept = self.all();
+        let Some(last) = kept.get_mut(&session) else {
+            return;
+        };
+        let closes = matches!(moved.what, What::Decided | What::Over);
+        let waits = last.step.is_some_and(|step| step.state == State::Waiting);
+        if closes && !waits && last.to.is_some_and(|to| to < moved.at) {
+            last.to = Some(moved.at);
+        } else {
+            kept.remove(&session);
+        }
+    }
+
+    /// Drops what is kept of a session.
+    fn drop_of(&mut self, session: SessionId) {
+        self.all().remove(&session);
+    }
+
+    /// Drops all of it, as a question or an answer changed: which sessions it moves is what those say.
+    fn drop_all(&mut self) {
+        self.all().clear();
+    }
 }
 
 /// An event that raised an item as a question or for a permission: its time, its id, its session, and the
@@ -580,24 +684,39 @@ impl Activity {
         }) || self.answered.contains_key(&Part::Session(session))
     }
 
+    /// The last of the states that the moves of a session give ([`Activity::steps`]), with the ends as
+    /// `ends` says: the one that is kept where nothing changed that it is made of, and made of all
+    /// its moves otherwise.
+    pub(super) fn last_step(&self, session: SessionId, ends: Ends) -> Option<StateAt> {
+        if let Some(last) = self.kept.get(session, ends) {
+            debug_assert_eq!(
+                last.step,
+                self.steps(session, ends).last().copied(),
+                "the state that is kept of a session is the one that its moves give"
+            );
+            return last.step;
+        }
+        #[cfg(test)]
+        MADE.with(|made| made.set(made.get() + 1));
+        let step = self.steps(session, ends).last().copied();
+        let to = self.moves_of(session).map(|moved| moved.at).max();
+        self.kept.put(session, Last { ends, step, to });
+        step
+    }
+
+    /// What moves a session: its moves, and the answers to the questions that were asked in it.
+    fn moves_of(&self, session: SessionId) -> impl Iterator<Item = &Move> {
+        let answers = (self.asked.get(&session).into_iter().flatten())
+            .filter_map(|item| self.answers.get(item))
+            .flatten();
+        (self.moves.get(&session).into_iter().flatten()).chain(answers)
+    }
+
     /// The states that the moves of a session give, one after another, in the order of the module
     /// doc: each move that changes the state, or since when it holds, gives the next, with the
     /// ends as `ends` says.
     pub(super) fn steps(&self, session: SessionId, ends: Ends) -> Vec<StateAt> {
-        let answers = self
-            .asked
-            .get(&session)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| self.answers.get(item))
-            .flatten();
-        let moves: Vec<&Move> = self
-            .moves
-            .get(&session)
-            .into_iter()
-            .flatten()
-            .chain(answers)
-            .collect();
+        let moves: Vec<&Move> = self.moves_of(session).collect();
         let mut steps: Vec<StateAt> = Vec::new();
         let mut open = Open::of(&moves);
         let refused = refused(&moves);
@@ -692,6 +811,7 @@ impl Activity {
     /// each node is the world, and stays.
     pub(super) fn forget_session(&mut self, session: SessionId) {
         self.moves.remove(&session);
+        self.kept.drop_of(session);
         for item in self.asked.remove(&session).into_iter().flatten() {
             if self.asked_in(item) == Some(session) {
                 self.questions.remove(&item);
@@ -706,7 +826,7 @@ impl Activity {
     /// Forgets the answers whose envelope names a session or a run of a group that folds.
     pub(super) fn forget_answers(&mut self, part: Part) {
         for (item, moved) in self.answered.remove(&part).into_iter().flatten() {
-            drop_from(&mut self.answers, item, &moved);
+            self.answer_goes(item, &moved);
         }
     }
 
@@ -741,6 +861,12 @@ impl Activity {
         self.answered.contains_key(&Part::Run(run))
     }
 
+    /// Takes a move of a session.
+    fn moved_by(&mut self, session: SessionId, moved: Move) {
+        self.kept.comes(session, &moved);
+        self.moves.entry(session).or_default().insert(moved);
+    }
+
     /// Takes an answer or an expiry of an item, by the item and by what its envelope names.
     fn answer(&mut self, item: NeedsYouId, moved: Move, event: &Event) {
         let part = (event.session.map(Part::Session)).or(event.run.map(Part::Run));
@@ -750,7 +876,19 @@ impl Activity {
         } else {
             self.loose.entry(item).or_default().insert(moved.clone());
         }
+        self.answer_comes(item, moved);
+    }
+
+    /// Adds an answer to those of an item, which moves the session that the item asks in.
+    fn answer_comes(&mut self, item: NeedsYouId, moved: Move) {
+        self.kept.drop_all();
         self.answers.entry(item).or_default().insert(moved);
+    }
+
+    /// Takes an answer out of those of an item, which then moves no session.
+    fn answer_goes(&mut self, item: NeedsYouId, moved: &Move) {
+        self.kept.drop_all();
+        drop_from(&mut self.answers, item, moved);
     }
 
     /// Takes the report of a node by one event: the newest time stands. An event from `hive`, and
@@ -790,6 +928,7 @@ impl Activity {
 
     /// Takes an event that raised an item in a session: the earliest stands.
     fn ask(&mut self, item: NeedsYouId, raised: Raised) {
+        self.kept.drop_all();
         let before = self.asked_in(item);
         let asks = self.questions.entry(item).or_default();
         asks.take(Reverse(raised), raised.1);
@@ -858,6 +997,7 @@ impl Activity {
             return false;
         };
         let is_back = move_back(moves, near, id);
+        self.kept.drop_of(session);
         if moves.is_empty() {
             self.moves.remove(&session);
         }
@@ -884,6 +1024,7 @@ impl Activity {
             .map(|(item, _)| *item)
             .collect();
         for item in raised {
+            self.kept.drop_all();
             let before = self.asked_in(item);
             if let Some(asks) = self.questions.get_mut(&item) {
                 asks.take_back(id);
@@ -915,7 +1056,7 @@ impl Activity {
             }
         }
         for (item, moved) in back {
-            drop_from(&mut self.answers, item, &moved);
+            self.answer_goes(item, &moved);
         }
     }
 
@@ -958,7 +1099,7 @@ impl Activity {
             self.ask(item, raised);
         }
         for (item, moved) in others.answers {
-            self.answers.entry(item).or_default().insert(moved);
+            self.answer_comes(item, moved);
         }
         self.loose.extend(others.loose);
     }
@@ -1013,11 +1154,11 @@ impl Projection for Activity {
             }
             (Data::NeedsYouRaised(item), Some(session)) => {
                 self.ask(item.id, (event.at, id, session, None));
-                self.moves.entry(session).or_default().insert(moved);
+                self.moved_by(session, moved);
             }
             _ => {
                 if let Some(session) = moves_in(event) {
-                    self.moves.entry(session).or_default().insert(moved);
+                    self.moved_by(session, moved);
                 }
             }
         }
@@ -2056,5 +2197,44 @@ mod tests {
             log.hook(4, one, requested_call(Some("b")));
             assert_eq!(log.leaves(one), at(4, State::Waiting), "{FOLD}");
         }
+    }
+
+    /// The last state of a session is made of all its moves once, and again only where a move can
+    /// change it: the ends of calls in a turn leave it, one that comes late does not, nor does the end
+    /// of the turn. A session that is forgotten leaves nothing.
+    #[test]
+    fn the_ends_of_calls_in_a_turn_leave_the_state_that_is_kept() {
+        let one = session_id(1);
+        let mut log = Log::new();
+        let mut follower = Follower::new();
+        log.hook(0, one, started());
+        log.hook(1, one, turn::Started { harness_id: None }.into());
+        let mut taken = 0;
+        let mut asked = |log: &Log, follower: &mut Follower| {
+            follower.take(&log.texts[taken..]);
+            taken = log.texts.len();
+            let before = MADE.with(core::cell::Cell::get);
+            let state = follower.activity.last_step(one, Ends::All);
+            let again = follower.activity.last_step(one, Ends::All);
+            assert_eq!(state, again, "asked twice");
+            (state, MADE.with(core::cell::Cell::get) - before)
+        };
+        assert_eq!(asked(&log, &mut follower), (at(1, State::Running), 1));
+        for call in 0..50 {
+            log.hook(10 + call, one, finished_call(&format!("call-{call}")));
+            assert_eq!(
+                asked(&log, &mut follower),
+                (at(1, State::Running), 0),
+                "the end of the call {call}"
+            );
+        }
+        log.hook(5, one, finished_call("late"));
+        assert_eq!(asked(&log, &mut follower), (at(1, State::Running), 1));
+        log.hook(70, one, turn_ended(TurnEndCause::Finished {}));
+        let idle = at(70, State::Idle(Idle::Person));
+        assert_eq!(asked(&log, &mut follower), (idle, 1));
+        let mut activity = follower.activity;
+        activity.forget_session(one);
+        assert!(activity.kept.all().is_empty(), "nothing is kept of it");
     }
 }

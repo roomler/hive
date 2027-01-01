@@ -67,7 +67,7 @@ fn random(of: u8, number: u8) -> [u8; RANDOM_BYTES] {
 }
 
 /// The harness's id of the worker.
-fn worker() -> ExternalId {
+pub(super) fn worker() -> ExternalId {
     ExternalId::from_reported("a worker").expect("an id of a worker")
 }
 
@@ -79,11 +79,11 @@ fn body() -> BodyRef {
     BodyRef::try_from(format!("sha256:{}", "ef".repeat(32))).expect("a body")
 }
 
-fn turn_started() -> Data {
+pub(super) fn turn_started() -> Data {
     turn::Started { harness_id: None }.into()
 }
 
-fn turn_finished() -> Data {
+pub(super) fn turn_finished() -> Data {
     turn::Ended::of(TurnEndCause::Finished {}).into()
 }
 
@@ -117,7 +117,7 @@ fn ended() -> Data {
     .into()
 }
 
-fn resumed() -> Data {
+pub(super) fn resumed() -> Data {
     session::Resumed {
         rotation: None,
         placement: None,
@@ -141,7 +141,7 @@ pub(super) fn refused(done: rule::Done, by_shim: bool) -> Data {
 
 /// What happens next in a session that asks for the permission of five calls, one of them of a worker, and asks
 /// five questions, as the number `draw` says: the events, each with whether the worker is their agent.
-fn happens(draw: u8, session: SessionId) -> Vec<(Data, bool)> {
+pub(super) fn happens(draw: u8, session: SessionId) -> Vec<(Data, bool)> {
     let calls = ["call-a", "call-b", "call-c", "call-d", "call-e"];
     let (what, which) = (draw / 5, usize::from(draw % 5));
     let call = ExternalId::from_reported(calls[which]).expect("an id of a call");
