@@ -166,6 +166,7 @@ use uuid::Uuid;
 
 use super::activity::{Activity, Part};
 use super::decisions::Decisions;
+use super::last::Last;
 use super::{Dirty, KINDS, Sort, Tree, agent, drop_from, places, session, visited, workspace};
 use crate::contract::{StoreError, Stored};
 use crate::log::fold::{Before, Group, Key, Parted};
@@ -183,6 +184,7 @@ impl Tree {
             map.values().map(BTreeSet::len).sum::<usize>() + map.len()
         }
         let harness: usize = self.by_harness.0.values().map(sets).sum();
+        let marks: usize = self.last.0.values().map(Last::held).sum();
         let reports: usize = self.reports.0.values().map(BTreeMap::len).sum();
         let placed: usize = self.placed.0.values().map(BTreeMap::len).sum();
         let run_ends: usize = self.run_ends.0.values().map(BTreeMap::len).sum();
@@ -196,6 +198,7 @@ impl Tree {
             + reports
             + placed
             + self.resumed.len()
+            + marks
             + self.went_on.len()
             + self.unseen.len()
             + sets(&self.named_in)
@@ -1196,6 +1199,7 @@ impl Tree {
         }
         self.reports.remove(&session);
         self.resumed.remove(&session);
+        self.last.remove(&session);
         self.went_on.remove(&session);
         self.unseen.remove(&session);
         let around = RunId::derived(session);
@@ -1644,6 +1648,7 @@ impl Parted for Tree {
                     || self.reports.contains_key(session)
                     || self.placed.contains_key(session)
                     || self.resumed.contains_key(session)
+                    || self.last.contains_key(session)
                     || self.went_on.contains_key(session)
                     || self.unseen.contains_key(session)
                     || self.stands.contains_key(session)
