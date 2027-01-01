@@ -36,6 +36,10 @@
 //! prompts logged, so the receiver of telemetry is given the value as well. The export of
 //! telemetry runs to a collector of the test on the loopback address.
 //!
+//! The workspace becomes a repository whose instruction file holds a value (`Place::repository`). The optimizer
+//! reads that file and proposes a change of it, so its events, the routes of the proposals and
+//! `hive proposals` are searched as well.
+//!
 //! The daemon keeps the input of a hook that ended a turn until its session ends (`ends.rs`), and
 //! says of some words of a sender that it does not know them (`skips.rs`). So the last words of the
 //! model in the second session hold its value, and the record of the ends is searched while that
@@ -227,6 +231,9 @@ const WITHOUT_GRANT: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e02";
 /// The harness's id of a session that runs after the telemetry is posted, with no value.
 const AFTER_TELEMETRY: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e03";
 
+/// The harness's id of the session that starts in the workspace once it is a repository, with no value.
+const IN_A_REPOSITORY: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e05";
+
 /// The harness's id of the session that asks the person for a call that holds a value.
 const ASKS: &str = "019af463-8f9b-7005-8203-0a0b0c0d0e04";
 
@@ -244,9 +251,6 @@ const UNSERVED: &[(&str, &str)] = &[
         "project-moves.list",
         "the daemon of this build keeps no place of a project",
     ),
-    ("proposals.list", NO_PROPOSAL),
-    ("proposals.sets", NO_PROPOSAL),
-    ("proposals.get", NO_PROPOSAL),
     (
         "rotations.get",
         "the daemon of this build says nothing of a rotation",
@@ -264,9 +268,6 @@ const UNSERVED: &[(&str, &str)] = &[
         "the daemon of this build lists no lost event",
     ),
 ];
-
-/// Why no proposal is searched.
-const NO_PROPOSAL: &str = "the daemon of this build makes no proposal";
 
 /// The routes whose list may hold no item, by their ids, each with the reason. Every other list that
 /// is served holds one, but for those of [`UNSERVED`].
@@ -336,19 +337,10 @@ const FORMS: &[(&str, Asks)] = &[
     ),
     (
         "proposals list",
-        Asks::Once(
-            Resource::Proposals,
-            &["proposals list", "proposals list --all"],
-        ),
+        Asks::With(&["proposals list", "proposals list --all"]),
     ),
-    (
-        "proposals show",
-        Asks::Once(Resource::Proposals, &["proposals show {proposal}"]),
-    ),
-    (
-        "proposals sets",
-        Asks::Once(Resource::Proposals, &["proposals sets"]),
-    ),
+    ("proposals show", Asks::With(&["proposals show {proposal}"])),
+    ("proposals sets", Asks::With(&["proposals sets"])),
     (
         "proposals accept",
         Asks::Left("it makes a commit, once the person says so"),
@@ -614,6 +606,52 @@ impl Place {
             // The path may hold the value, so no failure shows it.
             fs::write(&path, text).unwrap_or_else(|why| panic!("a file of {kind}: {why}"));
         }
+    }
+
+    /// Makes the workspace a repository whose instruction file names a file that was renamed, for the pass of the
+    /// optimizer. It holds `value` as well, too far from that line for a diff to show it, and so does a line
+    /// that names another renamed file, of which nothing is proposed.
+    fn repository(&self, value: &str) {
+        let write = |path: &str, text: &str| {
+            let path = self.work.join(path);
+            fs::create_dir_all(path.parent().expect("a folder"))
+                .unwrap_or_else(|why| panic!("a folder is made: {why}"));
+            fs::write(path, text).unwrap_or_else(|why| panic!("a file of the workspace: {why}"));
+        };
+        let git = |words: &[&str]| {
+            let mut git = Command::new("git");
+            shield(&mut git, &self.root);
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                    git.env_remove(name);
+                }
+            }
+            let ran = git.args(words).current_dir(&self.work).output();
+            let ran = ran.unwrap_or_else(|why| panic!("git starts: {why}"));
+            assert!(ran.status.success(), "git {}", words[0]);
+        };
+        write(
+            ".hive/project.toml",
+            "id = \"019af463-8f9b-7001-8203-0a0b0c0d0e0f\"\nname = \"shop\"\n",
+        );
+        write("src/list.rs", "pub fn sort() {}\n");
+        write("src/till.rs", "pub fn open() {}\n");
+        let more = "- Say what you ran.\n- Say what you left.\n- Ask before you push.\n- Test before you ask.\n";
+        write(
+            "AGENTS.md",
+            &format!(
+                "# Shop\n\n- Read `src/list.rs` before you sort the items.\n{more}- The key of the till is {value}.\n- Read `src/till.rs` before you open the till.\n"
+            ),
+        );
+        git(&["init", "-q", "-b", "main"]);
+        // The repository says who makes its commits: nothing is proposed that git could not commit.
+        git(&["config", "user.name", "Ada"]);
+        git(&["config", "user.email", "ada@example.com"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "The shop"]);
+        git(&["mv", "src/list.rs", "src/items.rs"]);
+        git(&["mv", "src/till.rs", "src/drawer.rs"]);
+        git(&["commit", "-q", "-m", "Other names"]);
     }
 
     /// The folder of the configuration of the harness for the session `id`.
@@ -974,14 +1012,10 @@ impl Ids {
         } else {
             BTreeSet::new()
         };
-        let proposals = if serves.contains(&Resource::Proposals) {
-            let proposals = told("/v1/proposals?limit=100");
-            let items = proposals["items"].as_array().expect("the proposals");
-            let id = |item: &Value| item["proposal"].as_str().map(str::to_owned);
-            items.iter().filter_map(id).collect()
-        } else {
-            BTreeSet::new()
-        };
+        let proposals = told("/v1/proposals?limit=100");
+        let proposals = proposals["items"].as_array().expect("the proposals");
+        let proposal = |item: &Value| item["proposal"].as_str().map(str::to_owned);
+        let proposals = proposals.iter().filter_map(proposal).collect();
         let archive = |kind: &str| [place.archive(kind).display().to_string()].into();
         // A file of an archive that holds the value.
         let brief = place
@@ -1005,12 +1039,11 @@ impl Ids {
         Self { serves, of }
     }
 
-    /// Every value of `name`, of which the suite has one at least. A proposal alone may be missing: the daemon of
-    /// this build makes none, and one that serves them has none to show then ([`NO_PROPOSAL`]).
+    /// Every value of `name`, of which the suite has one at least.
     fn named(&self, name: &str) -> &BTreeSet<String> {
         self.of
             .get(name)
-            .filter(|values| !values.is_empty() || name == "proposal")
+            .filter(|values| !values.is_empty())
             .unwrap_or_else(|| panic!("the suite has a value for {{{name}}}"))
     }
 
@@ -2295,6 +2328,22 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     drop(after_telemetry.end());
     until_logged(&place.home, "session.ended", 3);
 
+    // The optimizer reads the instruction file of a repository in which a session started, and proposes a change
+    // of it in the log.
+    place.repository(&pasted);
+    drop(Session::new(&place, IN_A_REPOSITORY, &[]).end());
+    until_logged(&place.home, "session.ended", 4);
+    let jobs = place.home.join("jobs.toml");
+    fs::write(jobs, "[proposals]\non = true\n")
+        .unwrap_or_else(|why| panic!("jobs.toml is written: {why}"));
+    let started = place.run(&["jobs", "run", "proposals"], b"", &[]);
+    assert!(
+        started.status.success(),
+        "hive jobs run: {}",
+        shown(&started.stderr)
+    );
+    until_logged(&place.home, "analysis.proposal_made", 1);
+
     // The live stream gives what the log holds after its first event, and then each event as it
     // comes: those of a session that asks the person for a call which writes the value.
     let (status, first_event) = ask(&place.home, "GET", "/v1/events?limit=1", b"");
@@ -2354,7 +2403,7 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     drop(asks.end());
     // The daemon gives a conversation to no process of a session that runs, and the test is one while
     // it plays a session.
-    until_logged(&place.home, "session.ended", 4);
+    until_logged(&place.home, "session.ended", 5);
     search.conversations(&place, &ids, &format!("TRACKER_API_KEY={PASTED}"));
 
     // The export sends the runs of the log to the collector.
