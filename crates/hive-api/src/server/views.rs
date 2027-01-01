@@ -36,6 +36,7 @@ use hive_core::name::HarnessName;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{Agent, AgentFields, Project, Run, Session, current_session};
 use hive_core::time::{Duration, Timestamp};
+use hive_store::log::fold::Group;
 use hive_store::projections::cache::context::ContextState;
 use hive_store::projections::cache::view::CacheState;
 use hive_store::projections::cost::amounts::{Amounts, Tokens};
@@ -93,8 +94,20 @@ impl<'a> Reading<'a> {
         Self::summed(spine, lines)
     }
 
+    /// The reading of the group of the run `run` (`Tree::group`), which holds every run, agent
+    /// and session that an event names with one of its own: what it says of a run, an agent or a
+    /// session of that group is what [`Reading::of`] says of it, at the cost of the group and not
+    /// of memory. It is what the answer about one run or one agent reads, which holds the hub while
+    /// a hook waits for it.
+    fn of_group(state: &Projected<'a>, run: RunId) -> Self {
+        let group = state.tree.group(run).unwrap_or_else(|| Group::of(run));
+        Self::of_runs(state, &group.runs, &group.sessions)
+    }
+
     /// The reading of `lines` over `spine`, with their sums by run and by agent.
     fn summed(spine: Spine<'a>, lines: Vec<Line>) -> Self {
+        #[cfg(test)]
+        READ.with(|read| read.set(read.get() + lines.len()));
         let mut runs: BTreeMap<RunId, Amounts> = BTreeMap::new();
         let mut agents: BTreeMap<AgentId, Amounts> = BTreeMap::new();
         for line in &lines {
@@ -161,7 +174,7 @@ pub(crate) fn run_records<'t>(
 /// run stands in the run that absorbed it, under that run's id.
 pub fn run(state: &Projected<'_>, run: RunId) -> Option<RunView> {
     let record = state.tree.run(run).filter(|record| record.id == run)?;
-    Some(run_view(state, &Reading::of(state), record))
+    Some(run_view(state, &Reading::of_group(state, run), record))
 }
 
 /// The place of a run in the list of the runs.
@@ -178,7 +191,7 @@ fn is_after(after: Option<Place>, order: Order, place: Place) -> bool {
 /// the tree, and their sessions by agent in that order and then by generation.
 pub fn run_tree(state: &Projected<'_>, run: RunId) -> Option<RunTree> {
     state.tree.run(run)?;
-    run_tree_with(state, &Reading::of(state), run)
+    run_tree_with(state, &Reading::of_group(state, run), run)
 }
 
 /// [`run_tree`], with what the answer read of cost.
@@ -264,7 +277,12 @@ pub(crate) fn listed_agent<'t>(
 /// One agent of the list of the agents, or `None` where the list holds none of this id.
 pub fn agent(state: &Projected<'_>, agent: AgentId) -> Option<AgentView> {
     let (run, node) = listed_agent(state, agent)?;
-    Some(agent_view(state, &Reading::of(state), run, node))
+    Some(agent_view(
+        state,
+        &Reading::of_group(state, run.id),
+        run,
+        node,
+    ))
 }
 
 /// Every agent of every run, by their starts: the earliest first, an agent without a start last,
@@ -861,6 +879,8 @@ thread_local! {
     pub(crate) static BUILT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// The lines of cost mapped into an answer on this thread, which a test counts.
     pub(crate) static MAPPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The lines of cost read for an answer on this thread ([`Reading`]), which a test counts.
+    static READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Counts a view built, in a test.
@@ -1769,6 +1789,211 @@ mod tests {
         MAPPED.with(|mapped| mapped.set(0));
         assert_eq!(cost_lines_within(&state, None, None), every, "no window");
         assert_eq!(MAPPED.with(core::cell::Cell::get), every.len());
+    }
+
+    /// What `state` says of each run and each agent read by its id is what a reading of everything
+    /// in memory says of it: the run, its tree and the agent.
+    fn one_as_in_the_whole(state: &Projected<'_>, log: &str) {
+        let whole = Reading::of(state);
+        for record in state.tree.runs() {
+            assert_eq!(
+                run(state, record.id),
+                Some(run_view(state, &whole, record)),
+                "the run {} of {log}",
+                record.id
+            );
+            assert_eq!(
+                run_tree(state, record.id),
+                run_tree_with(state, &whole, record.id),
+                "the tree of the run {} of {log}",
+                record.id
+            );
+            for node in state.tree.agents(record.id) {
+                assert_eq!(
+                    agent(state, node.agent.id),
+                    Some(agent_view(state, &whole, record, node)),
+                    "the agent {} of {log}",
+                    node.agent.id
+                );
+            }
+        }
+    }
+
+    /// One run, its tree and one agent read the group of the run alone and say what a reading of
+    /// everything in memory says of them, over each golden log of the kit and over all of them in
+    /// one store.
+    #[test]
+    fn one_run_and_one_agent_are_as_a_reading_of_everything_has_them() {
+        use hive_store::contract::{MemoryStore, Writer as _};
+
+        let logs = crate::export::spans::sample::golden_logs();
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let mut all = MemoryStore::new(crate::server::read::fixture::store_id());
+        for (name, texts) in &logs {
+            let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+            for text in texts {
+                store
+                    .append(vec![text.clone()])
+                    .expect("the store takes a line");
+                all.append(vec![text.clone()])
+                    .expect("the store takes a line");
+            }
+            let (tree, unfollowed) = rebuilt(&store);
+            one_as_in_the_whole(&views(&tree, &unfollowed, &world, None, at), name);
+        }
+        let (tree, unfollowed) = rebuilt(&all);
+        one_as_in_the_whole(&views(&tree, &unfollowed, &world, None, at), "all of them");
+    }
+
+    /// The runs of a lead and of a worker, with the agent of each.
+    struct Pair {
+        lead: (RunId, AgentId),
+        worker: (RunId, AgentId),
+    }
+
+    /// Adds to `store` a run whose lead works in a session of its own, and a run whose worker the lead
+    /// started in that session, with one request of each. Its ids are those of the pair `number`.
+    fn a_lead_and_its_worker(store: &mut hive_store::contract::MemoryStore, number: u32) -> Pair {
+        use hive_core::id::{PersonId, TurnId, WorkspaceId};
+        use hive_store::contract::Writer as _;
+        use serde_json::{Value, json};
+
+        let base = number * 0x100;
+        let session = id::<SessionId>(base + 1);
+        let pair = Pair {
+            lead: (id(base + 2), id(base + 3)),
+            worker: (id(base + 4), id(base + 5)),
+        };
+        let ((lead_run, lead), (worker_run, worker)) = (pair.lead, pair.worker);
+        let starts = |name: &str| {
+            json!({
+                "project": id::<ProjectId>(0xf01), "name": name, "trigger": "person", "parent": null,
+                "step": null, "loop": null, "shape": null, "ticket": null,
+                "owner": id::<PersonId>(0xf02),
+            })
+        };
+        let agent_starts = |name: &str, hosting: &str, parent: Option<AgentId>, worker: Value| {
+            json!({
+                "parent": parent, "step": null, "template": null, "name": name, "role": null,
+                "hosting": hosting, "brief": null, "worker": worker,
+            })
+        };
+        let session_starts = json!({
+            "harness": "hive-fake", "workspace": id::<WorkspaceId>(0xf03),
+            "harness_id": format!("s-{number}"),
+        });
+        let request = |harness_id: &str| {
+            json!({
+                "harness_id": harness_id, "model": "fake-model",
+                "tokens": {"input": 10, "output": 1, "cache_read": 0, "cache_write": []},
+                "billing": {"conditions": [], "uses": []},
+            })
+        };
+        let hosted = json!({"session": session, "harness_id": "w"});
+        let lines = [
+            ("run.started", lead_run, None, None, starts("lead")),
+            (
+                "agent.started",
+                lead_run,
+                Some(lead),
+                None,
+                agent_starts("lead", "own_session", None, Value::Null),
+            ),
+            (
+                "session.started",
+                lead_run,
+                Some(lead),
+                Some(session),
+                session_starts,
+            ),
+            ("run.started", worker_run, None, None, starts("worker")),
+            (
+                "agent.started",
+                worker_run,
+                Some(worker),
+                None,
+                agent_starts("worker", "in_session", Some(lead), hosted),
+            ),
+            (
+                "model_request.completed",
+                lead_run,
+                Some(lead),
+                Some(session),
+                request("r1"),
+            ),
+            (
+                "model_request.completed",
+                worker_run,
+                Some(worker),
+                Some(session),
+                request("r2"),
+            ),
+        ];
+        for (second, (kind, run, agent, session, data)) in (0_u32..).zip(lines) {
+            let is_request = kind == "model_request.completed";
+            let is_run = kind == "run.started";
+            let person = json!({"kind": "person", "person": id::<PersonId>(0xf02)});
+            let text = json!({
+                "id": id::<EventId>(base + 0x10 + second),
+                "at": format!("2030-01-07T08:00:{second:02}.000Z"),
+                "node": id::<NodeId>(0xf04),
+                "source": if session.is_some() { "hook" } else { "hive" },
+                "run": run, "agent": agent, "session": session,
+                "turn": is_request.then(|| id::<TurnId>(0xf05)),
+                "actor": is_run.then_some(person),
+                "kind": kind, "version": 1, "data": data,
+            });
+            store
+                .append(vec![text.to_string()])
+                .expect("the store takes a line");
+        }
+        pair
+    }
+
+    /// Over a log of some groups, one run, its tree and one agent read the lines of cost of their own
+    /// group and of no other, where a page of the runs reads those of all.
+    #[test]
+    fn one_run_and_one_agent_read_the_lines_of_their_group_alone() {
+        use hive_store::contract::MemoryStore;
+
+        let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+        let pairs: Vec<Pair> = (1..=5)
+            .map(|number| a_lead_and_its_worker(&mut store, number))
+            .collect();
+        let (tree, unfollowed) = rebuilt(&store);
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let state = views(&tree, &unfollowed, &world, None, at);
+        let read = |ask: &dyn Fn()| {
+            READ.with(|read| read.set(0));
+            ask();
+            READ.with(core::cell::Cell::get)
+        };
+        assert_eq!(read(&|| drop(every_run(&state))), 10, "every run");
+        for (one, node) in [pairs[2].lead, pairs[2].worker] {
+            assert_eq!(read(&|| drop(run(&state, one))), 2, "one run");
+            assert_eq!(read(&|| drop(run_tree(&state, one))), 2, "its tree");
+            assert_eq!(read(&|| drop(agent(&state, node))), 2, "an agent of it");
+        }
+    }
+
+    /// A worker in a run of its own that works in the session of the agent that started it: what its
+    /// requests cost counts in its run, though the session stands under an agent of the other run.
+    /// The answers about either run hold it as a reading of everything in memory does.
+    #[test]
+    fn the_cost_of_a_worker_in_the_session_of_another_run_counts_in_its_own() {
+        use hive_store::contract::MemoryStore;
+
+        let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+        let pair = a_lead_and_its_worker(&mut store, 1);
+        let (tree, unfollowed) = rebuilt(&store);
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let state = views(&tree, &unfollowed, &world, None, at);
+        let requests = |of: RunId| run(&state, of).expect("the run").requests.get();
+        assert_eq!((requests(pair.lead.0), requests(pair.worker.0)), (1, 1));
+        one_as_in_the_whole(&state, "a worker in the session of another run");
     }
 
     /// Over a log whose lines of cost lie on three days, each window of those days, open at
