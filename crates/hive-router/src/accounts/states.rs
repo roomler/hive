@@ -13,7 +13,7 @@ use hive_core::id::{AccountId, NodeId};
 use hive_core::name::HarnessName;
 use hive_core::time::Timestamp;
 
-use super::{Held, Judged, Order, UsedUp, Why};
+use super::{Held, Judged, Order, Step, UsedUp, Why};
 use crate::contract::{AccountState, Headroom, Share};
 
 /// The accounts for a launch at a time, each with its profiles.
@@ -32,10 +32,11 @@ use crate::contract::{AccountState, Headroom, Share};
 /// no account. To the router and to enforcement an empty list says that no order is known, and they
 /// would place the work on whatever login the harness has.
 ///
-/// A budget is none of the rules here. Where it leaves out the account that
-/// [`choose`](super::choose) named, enforcement goes on along the list, and nobody is asked about a step
-/// that waits behind that account. The caller asks [`choose`](super::choose) again without the account,
-/// and raises what that asks.
+/// A budget is none of the rules here, and an account that its budget leaves out keeps its headroom, so that
+/// enforcement leaves it out by the budget and says so. Where the step to it is not free it has nothing left all the
+/// same, since a budget that is not reached may let the work go on there. The caller names each account that its budget
+/// leaves out ([`Candidate::spent`](super::Candidate::spent)), so the accounts behind a step that waits for the person
+/// have nothing left, whatever moved the work.
 ///
 /// The router records [`AccountSource::Priority`](hive_core::placement::AccountSource::Priority) for
 /// any account of a list. The caller takes the source of the placement from
@@ -61,6 +62,16 @@ pub fn states(
         };
         match order.judge(at, None, now) {
             Judged::Takes => listed.push((at, room(order, at, now))),
+            // Enforcement leaves it out by its budget, and says so.
+            Judged::Passed(Why::UsedUp(past)) if past.window.is_none() => {
+                let is_free = matches!(order.step(at, None, now), Step::Free);
+                let left = if is_free {
+                    room(order, at, now)
+                } else {
+                    nothing()
+                };
+                listed.push((at, left));
+            }
             Judged::Passed(Why::UsedUp(past)) => listed.push((at, used_up(&past))),
             Judged::Passed(Why::NotAllowed) => listed.push((at, room(order, at, now))),
             Judged::Passed(_) => listed.push((at, nothing())),

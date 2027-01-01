@@ -22,7 +22,9 @@ use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::item::{Entry, Given, State};
 use hive_orch::inbox::record::Inbox;
 use hive_registry::kinds::accounts::{BetweenSubscriptions, Using, WhenAllUsed};
-use hive_router::accounts::{self, Answer, Asked, Candidate, Order, Question, Skip, Use, uses};
+use hive_router::accounts::{
+    self, Answer, Asked, Candidate, Order, Question, Skip, Spent, Use, uses,
+};
 use hive_store::projections::cost::Point;
 use hive_store::projections::limits::burn::{self, Sample};
 use hive_store::projections::limits::{self, Limits, Reading};
@@ -176,14 +178,17 @@ impl<'a> Look<'a> {
         if !asks {
             return true;
         }
+        let Some(window) = about.window else {
+            return false;
+        };
         let (at, below) = (entry.raised_at, self.below());
-        let readings = self.readings(about.used_up, about.window);
+        let readings = self.readings(about.used_up, window);
         let (before, later) =
             readings.split_at(readings.partition_point(|((read, _), _)| *read <= at));
         let sources: BTreeSet<_> = before.iter().map(|(_, reading)| &reading.source).collect();
         let had_room = |source: &&Source| {
             let samples = samples_of(before, source);
-            let used = burn::used_now(&samples, limits::length(about.window), at);
+            let used = burn::used_now(&samples, limits::length(window), at);
             used.is_some_and(|used| used < below)
         };
         !before.is_empty()
@@ -375,7 +380,9 @@ impl Known {
                 Use::Held => AccountState::Held {},
                 Use::Skipped { until } => AccountState::Skipped { until },
                 Use::UsedUp(past) => {
-                    let (window, resets_at) = (past.window, past.resets);
+                    let (Some(window), resets_at) = (past.window, past.resets) else {
+                        return (account, AccountState::Held {});
+                    };
                     if live(account) {
                         AccountState::Draining { window, resets_at }
                     } else {
@@ -428,6 +435,17 @@ impl Known {
         allowed: &dyn Fn(&Account) -> bool,
         ask: impl FnOnce(&Order<'_>) -> T,
     ) -> T {
+        self.order_beside(&|_| None, profiled, allowed, ask)
+    }
+
+    /// The same, where `spent` gives the budget of an account that leaves it out.
+    pub fn order_beside<T>(
+        &self,
+        spent: &dyn Fn(AccountId) -> Option<Spent>,
+        profiled: &dyn Fn(AccountId) -> bool,
+        allowed: &dyn Fn(&Account) -> bool,
+        ask: impl FnOnce(&Order<'_>) -> T,
+    ) -> T {
         let accounts: Vec<Candidate<'_>> = self
             .accounts
             .iter()
@@ -436,6 +454,7 @@ impl Known {
                 windows: &one.windows,
                 profiled: profiled(one.account.id),
                 skip: one.skip,
+                spent: spent(one.account.id),
             })
             .collect();
         ask(&Order {
@@ -507,8 +526,8 @@ pub fn over(look: &Look<'_>, inbox: &Inbox) -> Vec<Over> {
 struct About<'a> {
     /// The account that is used up.
     used_up: AccountId,
-    /// The window of it.
-    window: &'a LimitWindow,
+    /// The window of it, or `None` for an item about its budget.
+    window: Option<&'a LimitWindow>,
     /// The account that the work would move to, or `None` for an item about the whole order.
     move_to: Option<AccountId>,
 }
@@ -519,11 +538,14 @@ impl<'a> About<'a> {
         let NeedsYouKind::Limit {
             used_up: Some(AccountRef::Listed { account: used_up }),
             move_to,
-            window: Some(window),
+            window,
         } = kind
         else {
             return None;
         };
+        if window.is_none() && move_to.is_none() {
+            return None;
+        }
         let move_to = match move_to {
             None => None,
             Some(AccountRef::Listed { account }) => Some(*account),
@@ -531,7 +553,7 @@ impl<'a> About<'a> {
         };
         Some(Self {
             used_up: *used_up,
-            window,
+            window: window.as_ref(),
             move_to,
         })
     }
@@ -545,7 +567,10 @@ impl<'a> About<'a> {
 /// period, also where the reading came after the one that was named.
 fn until(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Timestamp> {
     let (at, named) = (entry.raised_at, entry.raised.deadline);
-    let readings = look.readings(about.used_up, about.window);
+    let Some(window) = about.window else {
+        return named;
+    };
+    let readings = look.readings(about.used_up, window);
     let later = || {
         (readings.iter())
             .filter(|((read, _), _)| *read > at)
@@ -584,16 +609,25 @@ fn until(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Timestamp>
 /// person did, since its answer to wait holds each step away from the account that is used up. One about the whole
 /// order is over once a subscription can be used again ([`Look::returned`]).
 ///
+/// An item about the budget of an account is over with the day of that budget, with the accounts that it names, and
+/// where the file answers it. That the person changed the budget is not seen here: the item stays until the day ends
+/// then, and an answer to it holds while a window of the account is used up.
+///
 /// One that nobody answered is over once the person's file answers it ([`Look::settles`]). An answer that was
 /// given, by the person or by a rule of theirs whose item still waits, holds for the rest of the window, and the
 /// order says what it does under the setting of now: `auto` takes the step after the answer to wait, and `never` ends a yes. Who said to wait
 /// pays for no work elsewhere by changing a rule.
 fn ended(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Ended> {
     let (at, named) = (entry.raised_at, entry.raised.deadline);
+    // The day of a budget ends when the item says, and no reading moves that.
+    if about.window.is_none() && named.is_none_or(|end| end <= look.now) {
+        return Some(Ended::Time);
+    }
     let waits = entry.state().waits();
     // The clock of a provider may stand a little ahead, so the reset that the item named is of its period.
     let by_reset = named.and_then(|named| named.checked_add(moment()));
-    let by_length = limits::length(about.window).and_then(|length| at.checked_add(length));
+    let by_length =
+        (about.window.and_then(limits::length)).and_then(|length| at.checked_add(length));
     let end = by_length.max(by_reset);
     let given = said(entry);
     let unanswered = given.is_none();
@@ -623,7 +657,10 @@ fn ended(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Ended> {
             .is_some_and(|(end, reset)| reset > end);
         further || (named.is_none() && limit.used < look.below())
     };
-    let readings = look.readings(about.used_up, about.window);
+    let readings = about
+        .window
+        .map(|window| look.readings(about.used_up, window));
+    let readings = readings.as_deref().unwrap_or_default();
     let mut later = (readings.iter()).filter(|reading| look.follows(reading, at));
     if let Some((point, _)) = later.find(anew) {
         return Some(Ended::Cause(event_of(point).unwrap_or(entry.raised_by)));
