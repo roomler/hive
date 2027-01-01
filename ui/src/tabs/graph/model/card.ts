@@ -10,7 +10,7 @@
 // | placement | on two lines: the harness, or `in-session`, and the tier, or the model where the placement was observed; the account and the node, each by its name |
 // | session | `g10`; `warm 38m` or `cold`, or nothing where no request wrote a cache; `ctx 41%`, or nothing where the window is not known |
 // | work | the state: `done`, `running`, `WAITING 12m`, `no session`; the tasks `4/6`; `own session` |
-// | totals | the time, `2h31m`, and its parts `model 1h12m`, `tools 22m`, `waiting 57m`; `141 req`; the cost |
+// | totals | the time, `2h31m`, and its parts `model 1h12m`, `tools 22m`, `waiting 57m`, or where the time of the tools is not known `tools not known` and `other 1h19m`; `141 req`; the cost |
 // | in all | where it has agents under it, what it and they add up to: `8 agents in all`, itself among them, their cost, `$54.49`, or `$54.49+` where requests of unknown cost are among them, and the most urgent state: `1 needs you`, `running` or `all ended` |
 //
 // The run card says the run's name, its project, its trigger, its shape and its ticket, its state,
@@ -110,7 +110,7 @@ export interface AgentCardWords {
   /** `4/6`, or nothing. */
   tasks: string;
   duration: string;
-  /** `model 1h12m`, `tools 22m`, `waiting 57m`. */
+  /** `model 1h12m`, `tools 22m`, `waiting 57m`, or `tools not known` and `other 57m`. */
   model: string;
   tools: string;
   waiting: string;
@@ -202,8 +202,9 @@ export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, name
     tasks: view.tasks == null ? "" : `${view.tasks.done}/${view.tasks.of}`,
     duration: span(view.time.total),
     model: `model ${span(view.time.model)}`,
-    tools: `tools ${span(view.time.tools)}`,
-    waiting: `waiting ${span(view.time.waiting)}`,
+    // Where the time of its tools is not known, what is left is neither tools nor waiting.
+    tools: view.time.tools_unknown === true ? "tools not known" : `tools ${span(view.time.tools)}`,
+    waiting: `${view.time.tools_unknown === true ? "other" : "waiting"} ${span(view.time.waiting)}`,
     requests: `${view.requests} req`,
     cost: money(view.cost),
     orphan: node.orphan ? "started by an agent that is not in this answer" : null,

@@ -39,6 +39,7 @@ const lists = computed(() =>
     props.loaded.at,
     zone.value,
     generations.value,
+    props.view.time.tools_unknown === true,
   ),
 );
 /** Whose conversation the card opens: that of the agent's last session, or an in-session worker's own. */
