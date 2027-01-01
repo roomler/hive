@@ -37,7 +37,10 @@
 //! keys that the adapter reads of an end and no other ([`needed`]): the point, the ids of the
 //! session, the prompt and the worker, the folder and the name of an error, each of which the
 //! first take of the end gave to the log; that the person interrupted, and that the reason is the
-//! one of a refused question. A folder or an error that the adapter does not give to the log, as the
+//! one of a refused question; and, where the turn finished, how much goes on in the session and how
+//! much waits there. Of each piece of work in the background it keeps the kind, where that is a plain
+//! word, of each prompt that waits for its time that there is one, and of neither anything else. A
+//! folder or an error that the adapter does not give to the log, as the
 //! error of a turn that did not fail, is not kept. What the adapter makes of the rest is what it
 //! made of the whole.
 //!
@@ -81,6 +84,7 @@ use hive_core::event::workspace::Folder;
 use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
 use hive_core::time::Timestamp;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 
 use super::home::{create_own, make_own_folder, read_own};
 use super::stamp::Stamp;
@@ -117,7 +121,8 @@ pub struct KeptEnd {
 /// What the record keeps of `input`, an input of a hook of `harness` that ended a turn: the keys
 /// that the adapter reads of an end, where it gives what stands in them to the log, and of
 /// `source` and `reason` the one word that it tells from the others (the module doc, What it keeps
-/// of an input). `None` for a harness whose keys the daemon does not know, and for an input that is
+/// of an input). Of the two lists of a turn that finished it keeps each entry, cut to its kind
+/// ([`entries`]). `None` for a harness whose keys the daemon does not know, and for an input that is
 /// no object. What stands in every other key is walked past and not read, as the adapter does, so
 /// that no text of the harness in a key that nobody reads takes the end from the record.
 pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
@@ -126,13 +131,15 @@ pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
     }
     let keys: BTreeMap<String, &RawValue> = serde_json::from_slice(input).ok()?;
     let text = |value: &RawValue| serde_json::from_str::<String>(value.get()).ok();
-    let failed = keys
-        .get("hook_event_name")
-        .and_then(|point| text(point))
-        .is_some_and(|point| point == HookPoint::StopFailure.name());
-    let kept: BTreeMap<&str, String> = keys
+    let point = keys.get("hook_event_name").and_then(|point| text(point));
+    let is = |one: HookPoint| point.as_deref() == Some(one.name());
+    let (finished, failed) = (is(HookPoint::Stop), is(HookPoint::StopFailure));
+    let kept: BTreeMap<&str, Value> = keys
         .iter()
         .filter_map(|(key, value)| {
+            if finished && LISTS.contains(&key.as_str()) {
+                return Some((key.as_str(), entries(value)?));
+            }
             let said = text(value)?;
             let keeps = match key.as_str() {
                 "hook_event_name" | "session_id" | "prompt_id" | "agent_id" => true,
@@ -142,10 +149,33 @@ pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
                 "reason" => said == PERMISSION_DENIED,
                 _ => false,
             };
-            keeps.then_some((key.as_str(), said))
+            keeps.then(|| (key.as_str(), said.into()))
         })
         .collect();
     serde_json::to_vec(&kept).ok()
+}
+
+/// The lists of an input of `Stop` that say what goes on in the session and what waits there.
+const LISTS: [&str; 2] = ["background_tasks", "session_crons"];
+
+/// How long a word may be that names a kind of work.
+const WORD_MOST: usize = 32;
+
+/// The entries of a list, each cut to its `type`, where that is a plain word: letters, and spaces between
+/// them. `None` for what is no list.
+fn entries(list: &RawValue) -> Option<Value> {
+    let entries: Vec<&RawValue> = serde_json::from_str(list.get()).ok()?;
+    let cut = |entry: &&RawValue| {
+        let keys: BTreeMap<String, &RawValue> = serde_json::from_str(entry.get()).ok()?;
+        let word: String = serde_json::from_str(keys.get("type")?.get()).ok()?;
+        let plain = word.len() <= WORD_MOST
+            && (word.chars()).all(|one| one.is_ascii_alphabetic() || one == ' ');
+        plain.then(|| json!({ "type": word }))
+    };
+    let cut = entries
+        .iter()
+        .map(|entry| cut(entry).unwrap_or_else(|| json!({})));
+    Some(cut.collect())
 }
 
 /// The inputs of the ends of the turns of each session that stands (the module doc).
@@ -511,7 +541,7 @@ mod tests {
     fn inputs(text: &str) -> Vec<String> {
         let common = r#""session_id":"s1","prompt_id":"p1","cwd":"/work/shop","agent_id":"a1""#;
         let said = format!(
-            r#""last_assistant_message":"{text}","transcript_path":"/work/{text}","background_tasks":[{{"command":"{text}"}}],"later":{{"{text}":"{text}"}}"#
+            r#""last_assistant_message":"{text}","transcript_path":"/work/{text}","background_tasks":[{{"id":"{text}","type":"shell","status":"running","description":"{text}","command":"{text}"}},{{"type":"{text}"}},"{text}"],"session_crons":[{{"id":"{text}","schedule":"{text}","recurring":true,"prompt":"{text}"}}],"later":{{"{text}":"{text}"}}"#
         );
         [
             r#""hook_event_name":"Stop""#.to_owned(),
@@ -649,6 +679,41 @@ mod tests {
         for folder in [r#""""#, r#""/work/\u0000/said""#, "7"] {
             let cut = kept(&format!(r#""hook_event_name":"Stop","cwd":{folder}"#));
             assert!(!cut.contains("cwd"), "{cut}");
+        }
+    }
+
+    /// Of what goes on in a session after its turn the record keeps the kinds and how many there are, and of
+    /// an input that ends no finished turn, or that holds no list, nothing. An empty list is kept as one: it
+    /// says that nothing goes on.
+    #[test]
+    fn what_goes_on_in_a_session_is_kept_by_its_kind_alone() {
+        let kept = |point: &str, own: &str| {
+            let input = format!(r#"{{"hook_event_name":"{point}","session_id":"s1",{own}}}"#);
+            let cut = needed(HARNESS, input.as_bytes()).expect("the input reads");
+            let cut: Value = serde_json::from_slice(&cut).expect("the cut input is JSON");
+            LISTS.map(|list| cut.get(list).cloned())
+        };
+        let own = r#""background_tasks":[{"type":"shell","command":"make"},{"type":"cloud session","id":"7"},{"type":"/srv/shop"},{"type":7},{"id":"8"},"what was said"],"session_crons":[{"id":"1","prompt":"look again"},{"type":"daily"}]"#;
+        let work = json!([{ "type": "shell" }, { "type": "cloud session" }, {}, {}, {}, {}]);
+        assert_eq!(
+            kept("Stop", own),
+            [Some(work), Some(json!([{}, { "type": "daily" }]))]
+        );
+        let long = format!(
+            r#""background_tasks":[{{"type":"{}"}}]"#,
+            "a".repeat(WORD_MOST + 1)
+        );
+        assert_eq!(kept("Stop", &long), [Some(json!([{}])), None]);
+        assert_eq!(
+            kept("Stop", r#""background_tasks":[],"session_crons":[]"#),
+            [Some(json!([])), Some(json!([]))]
+        );
+        assert_eq!(
+            kept("Stop", r#""background_tasks":null,"session_crons":{"n":1}"#),
+            [None, None]
+        );
+        for point in ["StopFailure", "Interrupt"] {
+            assert_eq!(kept(point, own), [None, None], "{point}");
         }
     }
 
