@@ -33,19 +33,24 @@ pub(super) fn as_all_moves_give(tree: &Tree, activity: &Activity, when: &dyn Fn(
     }
 }
 
-/// A turn, an end or a resume by itself, or a call, which moves no state and takes an end back, as the
-/// number `draw` says.
+/// A turn, an end, a resume or a compaction by itself, or a call, which moves no state and takes an end
+/// back, as the number `draw` says.
 fn moves_on(draw: u8) -> Data {
     let ended = |cause| session::Ended {
         cause,
         harness_id: None,
     };
-    match draw % 8 {
+    match draw % 9 {
         0 | 1 => waits::turn_started(),
         2 | 3 => waits::turn_finished(),
         4 => ended(EndCause::Closed {}).into(),
         5 => ended(EndCause::Lost {}).into(),
         6 => waits::resumed(),
+        7 => session::Compacted {
+            context_before: None,
+            context_after: None,
+        }
+        .into(),
         _ => tool::Called {
             harness_id: None,
             tool: ExternalId::from_reported("Bash").expect("an id"),
@@ -55,8 +60,8 @@ fn moves_on(draw: u8) -> Data {
     }
 }
 
-/// Requests, decisions, ends of calls, questions, turns, ends and resumes of one session come in an
-/// order that has nothing to do with their times, some of them at one time. After each, or after a
+/// Requests, decisions, ends of calls, questions, turns, ends, resumes and compactions of one session come
+/// in an order that has nothing to do with their times, some of them at one time. After each, or after a
 /// few, the state by what is kept is the one that all the moves give, and often it outlasted what
 /// came.
 #[test]
