@@ -3,33 +3,51 @@
 //! and the answers as events, and a simulated week. Nothing here calls a model or reads a login: a
 //! reading is an event, as the status line of a harness gives it.
 
+use std::io;
+use std::path::{Path, PathBuf};
+
+use hive::accounts::command::{Asks, Job, Work, set, skip};
+use hive::accounts::file::{self, Unwritten};
 use hive::accounts::known::{Known, Look, ReadsOfLook, over};
+use hive::accounts::last::Lasts;
 use hive::accounts::raise::{closed, raised};
+use hive::accounts::skips::Skips;
 use hive::daemon::inbox::Around;
+use hive::daemon::served::{Decided as Done, OverStore};
+use hive::setup::claude::files::{Files, Held, NotHeld, OsFiles, Rights};
+use hive_api::contract::account_order::{OrderBody, SkipBody};
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::views::AccountState;
+use hive_api::server::problem;
 use hive_core::account::{Limit, LimitReading, LimitWindow, Share};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock as _, Draw, SeededEntropy, SimulatedClock};
+use hive_core::event::account::{Reordered, SkipSet};
 use hive_core::event::needs::{Answered, Expired};
+use hive_core::event::placement::Decided;
 use hive_core::event::session::StatusRead;
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::id::{
-    AccountId, AgentId, ExternalId, NodeId, PersonId, ProfileKey, RunId, SessionId,
+    AccountId, AgentId, ExternalId, NodeId, PersonId, ProfileKey, ProjectId, RunId, SessionId,
 };
-use hive_core::name::HarnessName;
+use hive_core::name::{HarnessName, RunName};
 use hive_core::needs::NeedsYouKind;
 use hive_core::place::Folder;
 use hive_core::placement::AccountRef;
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::due::{Due, due};
 use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
 use hive_registry::file::{Disk, Root};
+use hive_registry::kinds::accounts::NotReordered;
 use hive_registry::kinds::{accounts, every};
 use hive_registry::registry::{Snapshot, load};
 use hive_router::accounts::{Choice, Moving, choose, moving};
 use hive_store::blobs::clean::Clean;
+use hive_store::contract::suite::check_order_of_arrival;
 use hive_store::contract::{
-    Appended, Blobs as _, MemoryStore, Store as _, StoreId, Writer as _, rebuild,
+    Appended, Blobs as _, Claim, MemoryStore, Projection, Reads, Store as _, StoreError, StoreId,
+    Stored, Writer, rebuild,
 };
 use hive_store::projections::limits::{self, Limits};
 use hive_testkit::runner::home::Home;
@@ -68,6 +86,8 @@ struct World {
     clock: SimulatedClock,
     entropy: SeededEntropy,
     last: Option<EventId>,
+    /// The texts of the events that the test wrote.
+    log: Vec<String>,
 }
 
 impl World {
@@ -97,6 +117,7 @@ impl World {
             clock: SimulatedClock::new(at(0)),
             entropy: SeededEntropy::new(31),
             last: None,
+            log: Vec::new(),
         }
     }
 
@@ -149,12 +170,19 @@ impl World {
 
     /// The person writes other words into the file, each in every place of the ones before.
     fn edits(&mut self, changes: &[(&str, &str)]) {
+        self.rewrites(&|text| {
+            changes.iter().fold(text.to_owned(), |text, (from, to)| {
+                assert!(text.contains(from), "{from}");
+                text.replace(from, to)
+            })
+        });
+    }
+
+    /// The person writes the accounts file anew, and it is read again.
+    fn rewrites(&mut self, change: &dyn Fn(&str) -> String) {
         let file = self.home.folder().join("accounts.toml");
-        let mut text = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{error}"));
-        for (from, to) in changes {
-            assert!(text.contains(from), "{from}");
-            text = text.replace(from, to);
-        }
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{error}"));
+        let text = change(&text);
         std::fs::write(&file, text).unwrap_or_else(|error| panic!("{error}"));
         let root = Root::Home(self.home.folder().to_owned());
         self.snapshot = load(&every(), &[root], &Disk);
@@ -187,6 +215,7 @@ impl World {
 
     fn keeps(&mut self, event: &Event) {
         let text = serde_json::to_string(event).unwrap_or_else(|error| panic!("{error}"));
+        self.log.push(text.clone());
         let taken = self.store.append(vec![text]);
         let taken = taken.unwrap_or_else(|error| panic!("{error}"));
         assert!(matches!(taken[..], [Appended::New { .. }]), "{taken:?}");
@@ -297,14 +326,15 @@ impl World {
 
     /// What one look finds at the time of the clock.
     fn looks<T>(&self, find: impl FnOnce(&Look<'_>, &Inbox) -> T) -> T {
-        let read = self.read();
+        let read = self.projected::<Limits>();
         let file = accounts::of(&self.snapshot).unwrap_or_else(|| panic!("the file"));
         let list = accounts::accounts(&self.snapshot);
         let listed = limits::Known {
             accounts: &list,
             profiles: &self.profiles,
         };
-        let look = Look::new(self.clock.now(), &file.using, listed, &read);
+        let skips = self.projected::<Skips>();
+        let look = Look::new(self.clock.now(), &file.using, listed, &read, &skips);
         find(&look, &self.inbox())
     }
 
@@ -312,6 +342,53 @@ impl World {
         let mut inbox = Inbox::new();
         rebuild(&mut inbox, &self.store.reader()).unwrap_or_else(|error| panic!("{error}"));
         inbox
+    }
+
+    /// A projection of the log.
+    fn projected<P: Projection + Default>(&self) -> P {
+        let mut projection = P::default();
+        rebuild(&mut projection, &self.store.reader()).unwrap_or_else(|error| panic!("{error}"));
+        projection
+    }
+
+    /// The person leaves an account out until a time, or takes that back.
+    fn skips(&mut self, of: &str, skipped: bool, until: Option<i64>) {
+        let set = SkipSet {
+            account: account(of),
+            skipped,
+            until: until.map(at),
+        };
+        self.writes(Source::Hive, Some(person()), Data::AccountSkipSet(set));
+    }
+
+    /// The router places a session on an account.
+    fn decides(&mut self, of: &str, minutes: i64, session: SessionId) {
+        self.now(minutes);
+        let text = DECIDED.replace("ACCOUNT", of).replace("ID", NODE);
+        let data: Decided = serde_json::from_str(&text).unwrap_or_else(|why| panic!("{why}"));
+        let draw = hive_core::clock::draw(&self.clock, &self.entropy);
+        let event = Event::new(EventFields {
+            id: draw.unwrap_or_else(|_| panic!("entropy")).id(EventId::new),
+            at: self.clock.now(),
+            node: node(),
+            source: Source::Hive,
+            run: Some(NODE.parse().unwrap_or_else(|_| panic!("a run"))),
+            agent: Some(NODE.parse().unwrap_or_else(|_| panic!("an agent"))),
+            session: Some(session),
+            turn: None,
+            actor: None,
+            data: Data::PlacementDecided(data),
+        });
+        self.keeps(&event.unwrap_or_else(|error| panic!("{error}")));
+    }
+
+    /// What the list of the accounts says of each now, where a session runs on those of `live`.
+    fn states(&self, live: &[&str]) -> Vec<AccountState> {
+        let runs = |id| live.iter().any(|one| account(one) == id);
+        let states = self.known().states(&runs, self.clock.now());
+        let listed: Vec<AccountId> = states.iter().map(|(id, _)| *id).collect();
+        assert_eq!(listed, [account(FIRST), account(SECOND), account(PAID)]);
+        states.into_iter().map(|(_, state)| state).collect()
     }
 
     /// What is known now, and what the order says of it.
@@ -325,8 +402,13 @@ impl World {
         profiled: &dyn Fn(AccountId) -> bool,
         ask: impl FnOnce(&hive_router::accounts::Order<'_>, Timestamp) -> T,
     ) -> T {
-        let known = self.looks(Known::at);
-        known.order(profiled, &|_| true, |order| ask(order, self.clock.now()))
+        let now = self.clock.now();
+        self.known()
+            .order(profiled, &|_| true, |order| ask(order, now))
+    }
+
+    fn known(&self) -> Known {
+        self.looks(Known::at)
     }
 
     /// Starts a session, as the daemon does: the question is raised where the order asks one, and the
@@ -371,12 +453,6 @@ impl World {
         gone.len()
     }
 
-    fn read(&self) -> Limits {
-        let mut read = Limits::default();
-        rebuild(&mut read, &self.store.reader()).unwrap_or_else(|error| panic!("{error}"));
-        read
-    }
-
     fn raises(&mut self, question: &hive_router::accounts::Question) {
         let list = accounts::accounts(&self.snapshot);
         let item = question.item(&|id| {
@@ -401,12 +477,8 @@ impl World {
         };
         let words = choice.is_none().then(|| item.raised.question.clone());
         let answered = Answered::new(item.raised.id, choice, words);
-        let person: PersonId = PERSON.parse().unwrap_or_else(|_| panic!("a person"));
-        self.writes(
-            Source::Hive,
-            Some(Actor::Person { person }),
-            Data::NeedsYouAnswered(answered),
-        );
+        let answered = Data::NeedsYouAnswered(answered);
+        self.writes(Source::Hive, Some(person()), answered);
     }
 
     /// A standing rule of the installation answers the one item that waits, by its option at this place.
@@ -434,6 +506,11 @@ impl World {
     fn items(&self) -> usize {
         self.inbox().entries().len()
     }
+}
+
+fn person() -> Actor {
+    let person: PersonId = PERSON.parse().unwrap_or_else(|_| panic!("a person"));
+    Actor::Person { person }
 }
 
 fn node() -> NodeId {
@@ -1666,6 +1743,8 @@ struct Drawn {
     between: &'static str,
     /// Whether the file lists the first account and the next one.
     listed: [bool; 2],
+    /// The skip of the next account that stands, with its end where it has one.
+    skip: Option<Option<i64>>,
     /// The window of the first account, and its length where Hive knows one.
     window: LimitWindow,
     length: Option<i64>,
@@ -1704,6 +1783,13 @@ const STEPS: &[Step] = &[
     ("the next account comes back", |drawn| drawn.lists(1, true)),
     ("the first account leaves", |drawn| drawn.lists(0, false)),
     ("the first account comes back", |drawn| drawn.lists(0, true)),
+    ("the next account is skipped", |drawn| drawn.skips(None)),
+    ("the next account is skipped for half an hour", |drawn| {
+        drawn.skips(Some(30))
+    }),
+    ("the next account is skipped no more", |drawn| {
+        drawn.takes_back()
+    }),
     ("the next account is used up", |drawn| {
         drawn.reads(1, 97, Some(drawn.now + 290))
     }),
@@ -1752,6 +1838,8 @@ const TELLING: &[&str] = &[
 /// The orders of changes that had work paid for without a word of the person, before the daemon held them.
 const FOUND: &[&[&str]] = &[
     &["the next account leaves"],
+    &["the next account is skipped"],
+    &["the next account is skipped for half an hour"],
     &[
         "the next account is used up",
         "the clock is set back by an hour",
@@ -1810,6 +1898,7 @@ impl Drawn {
             written: [0].into(),
             between: "ask",
             listed: [true; 2],
+            skip: None,
             window: window.clone(),
             length,
             third,
@@ -1884,6 +1973,24 @@ impl Drawn {
         std::mem::replace(&mut self.listed[of], listed) != listed && self.files()
     }
 
+    /// The person skips the next account, for good or for so many minutes.
+    fn skips(&mut self, minutes: Option<i64>) -> bool {
+        self.says();
+        let until = minutes.map(|minutes| self.now + minutes);
+        self.world.skips(SECOND, true, until);
+        self.skip = Some(until);
+        true
+    }
+
+    fn takes_back(&mut self) -> bool {
+        if self.skip.take().is_none() {
+            return false;
+        }
+        self.says();
+        self.world.skips(SECOND, false, None);
+        true
+    }
+
     /// The person writes their file as it is to stand.
     fn files(&mut self) -> bool {
         let file = self.world.home.folder().join("accounts.toml");
@@ -1949,7 +2056,8 @@ impl Drawn {
 
     /// Whether the work could go to the next account at all, by what the person set.
     fn usable(&self) -> bool {
-        self.listed[1]
+        let skips = |until: Option<i64>| until.is_none_or(|until| self.now < until);
+        self.listed[1] && !self.skip.is_some_and(skips)
     }
 
     /// When the period of the window ends that the newest item asked about: with the reset in force, or with the
@@ -2313,4 +2421,951 @@ fn a_look_reads_each_window_once_whatever_the_inbox_holds() {
         look.reads()
     });
     assert_eq!(of_items, ReadsOfLook::default());
+}
+
+/// The person leaves an account out until a time, or until they take it back, and no reading changes that.
+/// The last word holds.
+#[test]
+fn a_skipped_account_takes_no_work_until_its_end_or_until_it_is_taken_back() {
+    let mut world = World::new("orders-skip", "");
+    world.skips(FIRST, true, Some(60));
+    assert_eq!(world.starts(), Some(account(SECOND)));
+    assert_eq!(world.items(), 0, "the person's own word asks nothing");
+    let [first, second, _] = &world.states(&[])[..] else {
+        panic!("three accounts");
+    };
+    assert_eq!(
+        (first, second),
+        (
+            &AccountState::Skipped {
+                until: Some(at(60))
+            },
+            &AccountState::InUse {}
+        )
+    );
+    world.now(59);
+    assert_eq!(world.starts(), Some(account(SECOND)));
+    world.now(60);
+    assert_eq!(world.starts(), Some(account(FIRST)));
+
+    world.skips(FIRST, true, None);
+    world.now(40_000);
+    assert_eq!(world.starts(), Some(account(SECOND)));
+    world.now(40_001).skips(FIRST, false, None);
+    assert_eq!(world.starts(), Some(account(FIRST)));
+
+    // The last word is the one of the latest time, wherever it stands in the log.
+    world.now(40_003).skips(FIRST, true, None);
+    world.now(40_002).skips(FIRST, false, None);
+    world.now(40_004);
+    assert_eq!(world.starts(), Some(account(SECOND)));
+}
+
+/// An item that waits goes once the person skips the account that the work would move to, and the order asks
+/// about the one that is next now. One about the whole order goes once a skip that left no account ends, by the
+/// person's word or by its own time.
+#[test]
+fn an_item_goes_with_a_skip_and_with_the_end_of_one() {
+    let mut world = World::new("orders-skip-next", "");
+    world.reads(FIRST, FIVE, 97, 240);
+    assert_eq!(world.starts(), None);
+    world.now(5).skips(PAID, true, None);
+    assert_eq!(world.withdraws(), 0, "the item names another account");
+    world.now(10).skips(SECOND, true, Some(20));
+    let skipped = world.last();
+    assert_eq!(world.withdraws(), 1);
+    assert_eq!(world.cause(0), skipped);
+    // Once the skip is over, the same step is asked about anew, and an ended skip closes nothing.
+    world.now(20);
+    assert_eq!(world.starts(), None);
+    assert_eq!(world.items(), 2);
+    assert_eq!(world.withdraws(), 0);
+    // An answer is no item that waits. The one to wait is about the account that is left, so it holds the work
+    // back from the account that would pay as well.
+    world.answers(WAIT);
+    world.now(25).skips(SECOND, true, None);
+    world.skips(PAID, false, None);
+    assert_eq!(world.withdraws(), 0);
+    let asks = world.asks(choose);
+    assert!(matches!(asks, Choice::Hold { .. }), "{asks:?}");
+
+    // One that expired before its window holds the work no longer either.
+    let mut world = World::new("orders-skip-expired", "");
+    world.reads(FIRST, FIVE, 97, 240);
+    assert_eq!(world.starts(), None);
+    world.now(100).reads(FIRST, FIVE, 98, 290);
+    world.reads(SECOND, FIVE, 97, 300);
+    world.now(240);
+    assert_eq!(world.expires(), 1);
+    world.now(250);
+    assert_eq!(world.starts(), None);
+    world.skips(SECOND, true, None);
+    assert_eq!(world.starts(), Some(account(PAID)));
+
+    // The answer to wait that a standing rule gave holds as well, and its item goes with the window.
+    let mut world = World::new("orders-skip-rule", "");
+    world.reads(FIRST, FIVE, 97, 240);
+    assert_eq!(world.starts(), None);
+    world.rules(WAIT);
+    world.now(5).skips(SECOND, true, None);
+    assert_eq!(world.withdraws(), 0);
+    assert_eq!((world.starts(), world.items()), (None, 1));
+    world.now(246);
+    assert_eq!(world.withdraws(), 1);
+    assert_eq!(world.starts(), Some(account(FIRST)));
+
+    for until in [None, Some(30)] {
+        let mut world = World::new("orders-skip-whole", "when_all_used = \"ask\"");
+        world.now(-10).skips(SECOND, true, until);
+        world.now(0).reads(FIRST, FIVE, 97, 240);
+        let unpaid = |world: &World| world.asked_by(&|id| id != account(PAID), choose);
+        let asks = unpaid(&world);
+        let Choice::Ask {
+            question,
+            raise: true,
+            ..
+        } = &asks
+        else {
+            panic!("{asks:?}");
+        };
+        assert_eq!(question.move_to, None);
+        world.raises(question);
+        world.now(29);
+        assert_eq!(world.withdraws(), 0, "{until:?}");
+        world.now(30);
+        if until.is_none() {
+            // The same word once more changes nothing.
+            world.skips(SECOND, true, None);
+            assert_eq!(world.withdraws(), 0);
+            world.now(31).skips(SECOND, false, None);
+        }
+        let word = world.last();
+        assert_eq!(world.withdraws(), 1, "{until:?}");
+        if until.is_none() {
+            assert_eq!(world.cause(0), word);
+        } else {
+            let state = world.inbox().entries()[0].state();
+            assert!(matches!(state, State::Expired { .. }), "{state:?}");
+        }
+        // The step to that account is asked about now, by the one item that waits.
+        assert_eq!(world.starts(), None);
+        assert_eq!(world.inbox().waiting().len(), 1);
+    }
+}
+
+/// A word on a skip that was given before the clock was set back has a later time than an item that came after it.
+/// The item about the whole order goes all the same with the end of that skip. An account that was skipped only
+/// after the item brings nothing back.
+#[test]
+fn an_item_goes_with_the_end_of_a_skip_of_before_the_clock_was_set_back() {
+    let me = person();
+    for (skipped, until) in [(60, None), (60, Some(20)), (2, None)] {
+        let case = format!("skipped at {skipped}, until {until:?}");
+        let mut world = World::new("orders-skip-set-back", "when_all_used = \"ask\"");
+        let was_before = skipped == 60;
+        if was_before {
+            world.now(skipped).skips(SECOND, true, until);
+        }
+        world.now(1).reads(FIRST, FIVE, 97, 240);
+        let profiled = |id| id == account(FIRST) || (was_before && id == account(SECOND));
+        let Choice::Ask { question, .. } = world.asked_by(&profiled, choose) else {
+            panic!("the work has no account");
+        };
+        assert_eq!(question.move_to, None, "{case}");
+        world.raises(&question);
+        if !was_before {
+            world.now(skipped).skips(SECOND, true, until);
+        }
+        world.now(10);
+        assert_eq!(world.withdraws(), 0, "{case}");
+        world.now(20);
+        if until.is_none() {
+            let body = SkipBody {
+                account: account(SECOND),
+                skipped: false,
+                until: None,
+            };
+            let job = world.asks_to_skip(body, Some(&me));
+            assert_eq!(world.runs(job), Ok(()));
+        }
+        assert_eq!(world.withdraws(), usize::from(was_before), "{case}");
+    }
+}
+
+/// Only an account that was skipped as the item was raised comes back by the end of a skip: one whose skip was
+/// taken back before that had headroom all the time, and the work could not use it.
+#[test]
+fn an_item_stays_where_a_skip_had_ended_before_it() {
+    let mut world = World::new("orders-skip-before", "when_all_used = \"ask\"");
+    world.now(-10).skips(SECOND, true, None);
+    world.now(-5).skips(SECOND, false, None);
+    world.now(0).reads(FIRST, FIVE, 97, 240);
+    let Choice::Ask { question, .. } = world.asked_by(&|id| id == account(FIRST), choose) else {
+        panic!("the work has no account");
+    };
+    assert_eq!(question.move_to, None);
+    world.raises(&question);
+    world.now(5);
+    assert_eq!(world.withdraws(), 0);
+}
+
+/// The text of an event with another value in one of its fields: the event that comes again under its id.
+fn again(text: &str, change: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut event = serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}"));
+    change(&mut event);
+    event.to_string()
+}
+
+/// What the two projections say depends on the events alone, in whatever order they come and also where one
+/// comes again with another text.
+#[test]
+fn the_skips_and_the_newest_decisions_depend_on_no_order_of_arrival() {
+    let store = || MemoryStore::new(StoreId::new(Draw::given(at(0), [5; 10])));
+    let mut world = World::new("orders-arrival-skips", "");
+    world.skips(FIRST, true, None);
+    world.now(1).skips(FIRST, false, None);
+    world.now(1).skips(SECOND, true, Some(60));
+    let mut log = world.log.clone();
+    log.push(again(&log[1], |event| {
+        event["data"]["skipped"] = true.into()
+    }));
+    let says = |skips: &Skips| [FIRST, SECOND].map(|of| (skips.of(account(of)), skips.clone()));
+    check_order_of_arrival(store, Skips::default, says, &log);
+    // A word counts by its own time, and not by its place or by when its id was made.
+    let earlier = again(&log[1], |event| event["at"] = serde_json::json!(at(-5)));
+    let mut kept = store();
+    let taken = kept.append(vec![log[0].clone(), earlier]);
+    assert!(taken.is_ok_and(|taken| taken.len() == 2));
+    let mut skips = Skips::default();
+    rebuild(&mut skips, &kept.reader()).unwrap_or_else(|error| panic!("{error}"));
+    let skip = skips.of(account(FIRST));
+    assert!(
+        skip.is_some(),
+        "the word that took it back is the earlier one"
+    );
+
+    let mut world = World::new("orders-arrival-last", "");
+    world.decides(FIRST, 20, session('1'));
+    world.decides(FIRST, 10, session('2'));
+    world.decides(SECOND, 30, session('3'));
+    let earlier = serde_json::json!(at(5));
+    for change in ["account", "time"] {
+        let mut log = world.log.clone();
+        log.push(again(&log[0], |event| {
+            if change == "time" {
+                event["at"] = earlier.clone();
+            } else {
+                let placement = &mut event["data"]["placement"];
+                placement["account"]["account"] = SECOND.into();
+            }
+        }));
+        check_order_of_arrival(store, Lasts::default, Lasts::clone, &log);
+    }
+}
+
+/// What the list says of each account while its window fills: the question before and after it has its
+/// item, the sessions that end on the account, the account that is used up once none runs there, and those
+/// that are held.
+#[test]
+fn the_list_says_what_each_account_is_used_for() {
+    let mut world = World::new("orders-states", "");
+    assert_eq!(
+        world.states(&[]),
+        [
+            AccountState::InUse {},
+            AccountState::Fallback {},
+            AccountState::Fallback {}
+        ]
+    );
+    world.reads(FIRST, FIVE, 97, 240);
+    // The step is asked about before anybody raised its question. What stands behind it is held.
+    assert_eq!(
+        world.states(&[])[1..],
+        [AccountState::Asking { item: None }, AccountState::Held {}]
+    );
+    assert_eq!(world.starts(), None);
+    let [item] = &world.inbox().waiting()[..] else {
+        panic!("one item waits");
+    };
+    let item = Some(item.raised.id);
+    let (window, resets_at) = (FIVE, Some(at(240)));
+    assert_eq!(
+        world.states(&[FIRST])[..2],
+        [
+            AccountState::Draining {
+                window: window.clone(),
+                resets_at
+            },
+            AccountState::Asking { item }
+        ]
+    );
+    world.now(5).answers(CONTINUE);
+    assert_eq!(
+        world.states(&[SECOND])[..2],
+        [
+            AccountState::UsedUp { window, resets_at },
+            AccountState::InUse {}
+        ]
+    );
+
+    // The next period asks about the same step anew: the account names that item, not the answered one.
+    world.now(300).reads(FIRST, FIVE, 97, 540);
+    assert_eq!(world.starts(), None);
+    let [again] = &world.inbox().waiting()[..] else {
+        panic!("one item waits");
+    };
+    let again = Some(again.raised.id);
+    assert_ne!(again, item);
+    assert_eq!(world.states(&[])[1], AccountState::Asking { item: again });
+    // The person waits: nobody is asked any more, and no other account takes the work.
+    world.now(305).answers(WAIT);
+    let held = [AccountState::Held {}, AccountState::Held {}];
+    assert_eq!(world.states(&[])[1..], held);
+
+    // The account that the item asks about is used up as well while it waits. The step to the one behind it is
+    // asked about by an item of its own, and not by the one about the step before.
+    let mut behind = World::new("orders-states-behind", "");
+    behind.rewrites(&|text| text.replace("kind = \"api\"", "kind = \"subscription\""));
+    behind.reads(FIRST, FIVE, 97, 240);
+    assert_eq!(behind.starts(), None);
+    behind.now(5).reads(SECOND, FIVE, 97, 240);
+    assert_eq!(behind.inbox().waiting().len(), 1);
+    assert_eq!(behind.states(&[])[2], AccountState::Asking { item: None });
+
+    let mut never = World::new("orders-states-never", "between_subscriptions = \"never\"");
+    never.reads(FIRST, FIVE, 97, 240);
+    assert_eq!(
+        never.states(&[])[1..],
+        [AccountState::Held {}, AccountState::InUse {}]
+    );
+}
+
+/// The newest decision on an account, by its time and not by its place in the log, and none for an account
+/// that the router never chose.
+#[test]
+fn the_newest_decision_on_an_account_is_kept_with_its_reason() {
+    let mut world = World::new("orders-last", "");
+    world.decides(FIRST, 20, session('1'));
+    world.decides(FIRST, 10, session('2'));
+    world.decides(SECOND, 30, session('3'));
+    let lasts: Lasts = world.projected();
+    let last = |of: &str| lasts.of(account(of)).map(|last| (last.at, last.session));
+    assert_eq!(last(FIRST), Some((at(20), session('1'))));
+    assert_eq!(last(SECOND), Some((at(30), session('3'))));
+    assert_eq!(last(PAID), None);
+    let of = lasts.of(account(FIRST)).map(|last| &last.decided.placement);
+    let named = of.and_then(|placement| placement.account.clone());
+    let listed = AccountRef::Listed {
+        account: account(FIRST),
+    };
+    assert_eq!(named, Some(listed));
+
+    // The list of the accounts says both, each at its own account.
+    let ordered = world.known().ordered(&lasts, &|_| false, world.clock.now());
+    let said: Vec<_> = ordered
+        .into_iter()
+        .map(|one| (one.account, one.state, one.last.map(|last| last.session)))
+        .collect();
+    let fallback = || Some(AccountState::Fallback {});
+    assert_eq!(
+        said,
+        [
+            (
+                account(FIRST),
+                Some(AccountState::InUse {}),
+                Some(session('1'))
+            ),
+            (account(SECOND), fallback(), Some(session('3'))),
+            (account(PAID), fallback(), None)
+        ]
+    );
+}
+
+fn session(last: char) -> SessionId {
+    let id = format!("019af463-8f9b-7007-8203-04050607080{last}");
+    id.parse().unwrap_or_else(|_| panic!("a session"))
+}
+
+const DECIDED: &str = r#"{"placement":{"harness":"claude-code","node":"ID","workspace":"ID","tier":"deep","model":"model-a","effort":null,"account":{"kind":"listed","account":"ACCOUNT"},"reason":{"harness":{"kind":"rule","rule":"every","project":null},"tier":{"kind":"rule","rule":"every","project":null},"downgraded_from":null,"account":{"kind":"person","person":"ID"},"node":{"kind":"person","person":"ID"},"workspace":{"kind":"kept"}}},"level":"enforce"}"#;
+
+/// The files of the system, but for a hand that changes the accounts file right after Hive wrote its new
+/// text beside it.
+enum Odd {
+    Meddled,
+    /// The disk is full, which leaves half a file.
+    Full,
+}
+
+/// Writes a new order into the file of a home by a command that is taken.
+fn written(
+    files: &dyn Files,
+    home: &Path,
+    order: &[AccountId],
+    seen: &[AccountId],
+) -> Result<Vec<AccountId>, Unwritten> {
+    file::write(files, home, order, seen, &|| true)
+}
+
+impl Files for Odd {
+    fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        OsFiles.read(path)
+    }
+    fn link(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        OsFiles.link(path)
+    }
+    fn create(&self, _: &Path, _: &[u8], _: Option<&Path>) -> io::Result<()> {
+        panic!("the new file is its owner's alone at first")
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        OsFiles.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsFiles.remove(path)
+    }
+    fn folder(&self, _: &Path) -> io::Result<()> {
+        panic!("no folder is made")
+    }
+    fn remove_folder(&self, _: &Path) -> io::Result<()> {
+        panic!("no folder is removed")
+    }
+    fn resolve(&self, _: &Path) -> Option<PathBuf> {
+        panic!("no folder is resolved")
+    }
+    fn is_file(&self, _: &Path) -> bool {
+        panic!("no other file is looked for")
+    }
+    fn rights(&self, path: &Path) -> io::Result<Option<Rights>> {
+        OsFiles.rights(path)
+    }
+    fn create_own(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if matches!(self, Self::Full) {
+            OsFiles.create_own(path, &bytes[..bytes.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        OsFiles.create_own(path, bytes)?;
+        let file = path.with_file_name("accounts.toml");
+        let mut text = std::fs::read(&file)?;
+        text.extend_from_slice(b"# the person's\n");
+        std::fs::write(&file, text)
+    }
+    fn put_rights(&self, path: &Path, rights: &Rights) -> io::Result<()> {
+        OsFiles.put_rights(path, rights)
+    }
+    fn folders(&self, _: &Path) -> io::Result<Vec<String>> {
+        panic!("no folder is listed")
+    }
+    fn hold(&self, _: &Path) -> Result<Box<dyn Held + '_>, NotHeld> {
+        panic!("no lock is taken")
+    }
+}
+
+/// A new order holds for the next session and changes the one key of the file. A file that is a link, that
+/// does not read, that somebody changed or that is not there stays as it is.
+#[test]
+fn a_new_order_is_written_into_the_file_of_the_person_and_nothing_else_is() {
+    let mut world = World::new("orders-file", "rotate_at = \"96%\" # mine");
+    let home = world.home.folder().to_owned();
+    let path = home.join("accounts.toml");
+    let text = || std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    let was = text();
+    let [first, second, paid] = [FIRST, SECOND, PAID].map(account);
+    let seen = [first, second, paid];
+    let new = [second, paid, first];
+
+    let left = |why: Result<Vec<AccountId>, Unwritten>, expect| {
+        assert_eq!(why, Err(expect));
+        assert_eq!(text(), was, "{expect:?}");
+        let beside = path.with_file_name("accounts.toml.hive-new");
+        assert!(!beside.exists(), "{expect:?}");
+    };
+    left(
+        written(&OsFiles, &home, &new, &new),
+        Unwritten::Order(NotReordered::Changed),
+    );
+    left(
+        written(&OsFiles, &home, &seen, &seen),
+        Unwritten::Order(NotReordered::Same),
+    );
+    left(written(&Odd::Full, &home, &new, &seen), Unwritten::System);
+    left(
+        file::write(&OsFiles, &home, &new, &seen, &|| false),
+        Unwritten::Refused,
+    );
+    assert_eq!(
+        written(&Odd::Meddled, &home, &new, &seen),
+        Err(Unwritten::Changed)
+    );
+    assert_eq!(text(), format!("{was}# the person's\n"));
+    std::fs::write(&path, &was).unwrap_or_else(|error| panic!("{error}"));
+
+    assert_eq!(written(&OsFiles, &home, &new, &seen), Ok(seen.to_vec()));
+    let old = "order = [\"first-max\", \"second-max\", \"metered\"]";
+    let line = "order = [\"second-max\", \"metered\", \"first-max\"]";
+    assert_eq!(text(), was.replace(old, line));
+    world.snapshot = load(&every(), &[Root::Home(home.clone())], &Disk);
+    assert_eq!(world.snapshot.problems(), []);
+    assert_eq!(world.starts(), Some(second));
+    // Of two new orders that saw the same one the second is refused.
+    assert_eq!(
+        written(&OsFiles, &home, &[paid, first, second], &seen),
+        Err(Unwritten::Order(NotReordered::Changed))
+    );
+
+    // A file that parses and that the registry refuses keeps its last good order in a daemon, so a new one
+    // written into it would not hold.
+    for mistake in ["rotate_at = \"120%\"", "[use.provider.nobody]"] {
+        let wrong = text().replace("rotate_at = \"96%\"", mistake);
+        assert_ne!(wrong, text());
+        let good = text();
+        std::fs::write(&path, &wrong).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            written(&OsFiles, &home, &seen, &new),
+            Err(Unwritten::Order(NotReordered::Unread)),
+            "{mistake}"
+        );
+        assert_eq!(text(), wrong);
+        std::fs::write(&path, good).unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    std::fs::remove_file(&path).unwrap_or_else(|error| panic!("{error}"));
+    // Every account is gone then, so what was seen is no longer the list.
+    assert_eq!(
+        written(&OsFiles, &home, &new, &seen),
+        Err(Unwritten::Order(NotReordered::Changed))
+    );
+    assert_eq!(written(&OsFiles, &home, &[], &[]), Err(Unwritten::None));
+    #[cfg(unix)]
+    {
+        let own = home.join("own.toml");
+        std::fs::write(&own, &was).unwrap_or_else(|error| panic!("{error}"));
+        std::os::unix::fs::symlink(&own, &path).unwrap_or_else(|error| panic!("{error}"));
+        left(written(&OsFiles, &home, &new, &seen), Unwritten::Link);
+    }
+}
+
+/// The daemon that is asked whose the command is takes a moment, and the person may write the file in it: it is
+/// read after that, so what they saved stays. What a daemon that was killed left beside the file goes with the
+/// next new order.
+#[test]
+fn a_new_order_keeps_what_the_person_does_while_the_daemon_judges() {
+    let world = World::new("orders-while-judged", "");
+    let home = world.home.folder();
+    let path = home.join("accounts.toml");
+    let beside = path.with_file_name("accounts.toml.hive-new");
+    let text = || std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    let puts = |path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap_or_else(|error| panic!("{error}"));
+    };
+    let was = text();
+    let seen = [FIRST, SECOND, PAID].map(account);
+    let new = [SECOND, PAID, FIRST].map(account);
+
+    puts(&beside, "half a fi");
+    assert_eq!(written(&OsFiles, home, &new, &seen), Ok(seen.to_vec()));
+    assert_ne!(text(), was);
+    assert!(!beside.exists());
+    puts(&path, &was);
+
+    let saved = format!("{was}# saved meanwhile\n");
+    let saves = || {
+        assert_ne!(text(), saved, "it is asked once");
+        puts(&path, &saved);
+        true
+    };
+    let refused = file::write(&OsFiles, home, &new, &seen, &saves);
+    assert_eq!(refused, Err(Unwritten::Changed));
+    assert_eq!(text(), saved);
+    assert!(!beside.exists());
+
+    #[cfg(unix)]
+    {
+        // The text is the same, so only the look at the link tells it.
+        let own = home.join("own.toml");
+        let links = || {
+            std::fs::rename(&path, &own).unwrap_or_else(|error| panic!("{error}"));
+            std::os::unix::fs::symlink(&own, &path).unwrap_or_else(|error| panic!("{error}"));
+            true
+        };
+        let refused = file::write(&OsFiles, home, &new, &seen, &links);
+        assert_eq!(refused, Err(Unwritten::Link));
+        assert!(path.is_symlink());
+        assert_eq!(text(), saved);
+        assert!(!beside.exists());
+    }
+}
+
+/// The file has the rights after a new order that it had before, also where its folder or the process would give a
+/// new file others.
+#[test]
+fn a_new_order_leaves_the_rights_of_the_file_as_they_are() {
+    let world = World::new("orders-rights", "");
+    let home = world.home.folder();
+    let path = home.join("accounts.toml");
+    let was = std::fs::read(&path).unwrap_or_else(|error| panic!("{error}"));
+    let seen = [FIRST, SECOND, PAID].map(account);
+    let new = [SECOND, PAID, FIRST].map(account);
+    // Windows may note of a list whose entries came from the folder that it follows the folder, which gives nobody
+    // anything.
+    let rights = || match OsFiles.rights(&path) {
+        Ok(Some(Rights::Descriptor(text))) => {
+            Some(Rights::Descriptor(text.replacen("AI(", "(", 1)))
+        }
+        Ok(rights) => rights,
+        Err(why) => panic!("{why}"),
+    };
+    let holds = |case: &str| {
+        let before = rights();
+        assert!(before.is_some(), "{case}");
+        assert_eq!(written(&OsFiles, home, &new, &seen), Ok(seen.to_vec()));
+        assert_eq!(rights(), before, "{case}");
+        assert_eq!(written(&OsFiles, home, &seen, &new), Ok(new.to_vec()));
+        assert_eq!(rights(), before, "{case}, again");
+    };
+    holds("as its folder gives them");
+    std::fs::remove_file(&path).unwrap_or_else(|error| panic!("{error}"));
+    OsFiles
+        .create_own(&path, &was)
+        .unwrap_or_else(|error| panic!("{error}"));
+    holds("its owner's alone");
+    #[cfg(unix)]
+    for mode in [0o664, 0o400] {
+        OsFiles
+            .put_rights(&path, &Rights::Mode(mode))
+            .unwrap_or_else(|error| panic!("{error}"));
+        holds(&format!("{mode:o}"));
+    }
+}
+
+impl World {
+    /// Asks for a skip as an actor.
+    fn asks_to_skip(&self, body: SkipBody, actor: Option<&Actor>) -> Result<Job, Problem> {
+        let listed = accounts::accounts(&self.snapshot);
+        let listed: Vec<AccountId> = listed.iter().map(|one| one.id).collect();
+        skip(body, &listed, self.by(actor))
+    }
+
+    /// Asks for a new order as an actor.
+    fn asks_to_set(
+        &self,
+        order: &[AccountId],
+        seen: &[AccountId],
+        actor: Option<&Actor>,
+    ) -> Result<Work, Problem> {
+        let body = OrderBody {
+            order: order.to_vec(),
+            seen: seen.to_vec(),
+        };
+        let home = self.home.folder().to_owned();
+        set(body, home, OsFiles, self.by(actor))
+    }
+
+    fn by<'a>(&'a self, actor: Option<&'a Actor>) -> Asks<'a> {
+        Asks {
+            actor,
+            node: node(),
+            clock: &self.clock,
+            entropy: &self.entropy,
+        }
+    }
+
+    /// Runs the job of a command on the store: whether it was recorded, or the status of its refusal.
+    fn runs(&mut self, job: Result<Job, Problem>) -> Result<(), u16> {
+        let job = job.unwrap_or_else(|why| panic!("{why:?}"));
+        let reader = self.store.reader();
+        match job(&mut OverStore::new(&mut self.store, reader)) {
+            Ok(Done::Recorded { .. }) => Ok(()),
+            Ok(Done::Refused(answer)) => Err(answer.status),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Does the work of a new order and runs its job, as [`World::runs`] does.
+    fn works(&mut self, work: Result<Work, Problem>) -> Result<(), u16> {
+        let work = work.unwrap_or_else(|why| panic!("{why:?}"));
+        match work(&|| Ok(())) {
+            Ok(job) => self.runs(Ok(job)),
+            Err(answer) => Err(answer.status),
+        }
+    }
+
+    /// What the commands wrote, each with who asked for it.
+    fn events(&self) -> Vec<(Option<Actor>, Data)> {
+        self.projected::<Commands>().0
+    }
+}
+
+/// The events of the two kinds of the commands.
+#[derive(Default)]
+struct Commands(Vec<(Option<Actor>, Data)>);
+
+impl Projection for Commands {
+    fn name(&self) -> &'static str {
+        "commands"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn reads(&self) -> Reads {
+        Reads::Kinds(&["account.skip_set", "account.reordered"])
+    }
+    fn apply(&mut self, stored: &Stored) {
+        let ReadEvent::Read(event) = &stored.event else {
+            panic!("an event of this build");
+        };
+        self.0.push((event.actor.clone(), event.data.clone()));
+    }
+    fn reset(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// A skip is recorded as the person's, and each that the contract refuses writes nothing.
+#[test]
+fn the_person_skips_an_account_by_a_command_and_no_one_else_does() {
+    let mut world = World::new("orders-command-skip", "");
+    let me = person();
+    let body = |of: &str, skipped, until: Option<i64>| SkipBody {
+        account: account(of),
+        skipped,
+        until: until.map(at),
+    };
+    let refused = |job: Result<Job, Problem>| job.err().map(|why| why.error);
+    let no = Some(ErrorCode::CommandRefused);
+    world.now(10);
+    for (body, by, why) in [
+        (body(FIRST, true, None), None, no),
+        (body(FIRST, true, Some(10)), Some(&me), no),
+        (body(FIRST, false, Some(20)), Some(&me), no),
+        (body(NODE, true, None), Some(&me), Some(ErrorCode::NotFound)),
+    ] {
+        assert_eq!(refused(world.asks_to_skip(body, by)), why, "{body:?}");
+    }
+    let agent = Actor::Agent {
+        agent: NODE.parse().unwrap_or_else(|_| panic!("an agent")),
+    };
+    let by_agent = world.asks_to_skip(body(FIRST, true, None), Some(&agent));
+    assert_eq!(refused(by_agent), no);
+    assert_eq!(world.events(), []);
+
+    let job = world.asks_to_skip(body(FIRST, true, Some(11)), Some(&me));
+    assert_eq!(world.runs(job), Ok(()));
+    assert_eq!(world.starts(), Some(account(SECOND)));
+    world
+        .now(10)
+        .clock
+        .advance(Duration::from_millis(1).unwrap_or(Duration::ZERO));
+    let job = world.asks_to_skip(body(FIRST, false, None), Some(&me));
+    assert_eq!(world.runs(job), Ok(()));
+    assert_eq!(world.starts(), Some(account(FIRST)));
+    let said = |skipped, until: Option<i64>| {
+        let set = SkipSet {
+            account: account(FIRST),
+            skipped,
+            until: until.map(at),
+        };
+        (Some(person()), Data::AccountSkipSet(set))
+    };
+    assert_eq!(
+        world.events(),
+        [said(true, Some(11)), said(false, None)],
+        "each as the person gave it"
+    );
+}
+
+/// The last word on a skip holds, whatever the clock says: a word that is given once a clock that ran an hour
+/// ahead was put right, and one in the very millisecond of the word before it. A word on one account moves the
+/// time of no other.
+#[test]
+fn the_last_word_on_a_skip_holds_where_the_clock_is_not_later() {
+    let me = person();
+    let body = |of: &str, skipped| SkipBody {
+        account: account(of),
+        skipped,
+        until: None,
+    };
+    let mut world = World::new("orders-clock-back", "");
+    for (minute, skipped) in [(60, true), (61, false), (5, true)] {
+        world.now(minute);
+        let job = world.asks_to_skip(body(PAID, skipped), Some(&me));
+        assert_eq!(world.runs(job), Ok(()));
+    }
+    world.now(6);
+    let job = world.asks_to_skip(body(THIRD, true), Some(&me));
+    assert!(job.is_err(), "no account of the list");
+    let job = world.asks_to_skip(body(FIRST, true), Some(&me));
+    assert_eq!(world.runs(job), Ok(()));
+    let skips = world.projected::<Skips>();
+    let given = |of: &str| skips.last(account(of)).map(|word| (word.at, word.skip));
+    let skip = Some(hive_router::accounts::Skip { until: None });
+    let next = at(61).checked_add(Duration::from_millis(1).unwrap_or(Duration::ZERO));
+    assert_eq!(given(PAID), next.map(|at| (at, skip)));
+    assert_eq!(given(FIRST), Some((at(6), skip)));
+
+    // The last word is found behind more words than one page of the store holds.
+    let mut world = World::new("orders-many-words", "");
+    for minute in 0..=256 {
+        world.now(minute).skips(PAID, minute % 2 == 0, None);
+    }
+    world.now(5);
+    let job = world.asks_to_skip(body(PAID, false), Some(&me));
+    assert_eq!(world.runs(job), Ok(()));
+    let last = world.projected::<Skips>().last(account(PAID));
+    let next = at(256).checked_add(Duration::from_millis(1).unwrap_or(Duration::ZERO));
+    assert_eq!(
+        last.map(|word| (word.at, word.skip)),
+        next.map(|at| (at, None))
+    );
+
+    // Of two words in one millisecond the ids decide nothing.
+    let mut world = World::new("orders-one-millisecond", "");
+    for minute in 0..20 {
+        world.now(minute);
+        for skipped in [true, false] {
+            let job = world.asks_to_skip(body(FIRST, skipped), Some(&me));
+            assert_eq!(world.runs(job), Ok(()));
+        }
+        let skip = world.projected::<Skips>().of(account(FIRST));
+        assert_eq!(skip, None, "minute {minute}");
+    }
+}
+
+/// Of two new orders that saw the same one the first is written and recorded, and the second is refused
+/// `409`, since the order that it saw holds no more. A command that is refused writes no event.
+#[test]
+fn of_two_new_orders_at_once_the_second_is_a_conflict() {
+    let mut world = World::new("orders-command-set", "");
+    let me = person();
+    let [first, second, paid] = [FIRST, SECOND, PAID].map(account);
+    let seen = [first, second, paid];
+    let refused = |work: Result<Work, Problem>| work.err().map(|why| why.error);
+    let no = Some(ErrorCode::CommandRefused);
+    assert_eq!(
+        refused(world.asks_to_set(&[paid, first, second], &seen, None)),
+        no
+    );
+    let unfit = [&seen[..], &[first, second], &[first, second, second]];
+    for order in unfit {
+        let work = world.asks_to_set(order, &seen, Some(&me));
+        assert_eq!(world.works(work), Err(422), "{order:?}");
+    }
+    let one = world.asks_to_set(&[second, first, paid], &seen, Some(&me));
+    let other = world.asks_to_set(&[paid, first, second], &seen, Some(&me));
+    assert_eq!(world.works(one), Ok(()));
+    let path = world.home.folder().join("accounts.toml");
+    let text = || std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    let after = text();
+    assert_eq!(world.works(other), Err(409));
+    // What was seen is judged first: whatever such a command holds, it is a conflict.
+    for order in unfit {
+        let work = world.asks_to_set(order, &seen, Some(&me));
+        assert_eq!(world.works(work), Err(409), "{order:?}");
+    }
+    assert_eq!(text(), after);
+    let recorded = Reordered {
+        order: vec![second, first, paid],
+        before: seen.to_vec(),
+    };
+    assert_eq!(
+        world.events(),
+        [(Some(person()), Data::AccountReordered(recorded))]
+    );
+
+    // The file holds the order before the job of its event, which asks no disk. A store that takes no event leaves
+    // that order, and the person is told that the command failed.
+    let now = [second, first, paid];
+    let work = world.asks_to_set(&[paid, first, second], &now, Some(&me));
+    let work = work.unwrap_or_else(|why| panic!("{why:?}"));
+    let job = work(&|| Ok(())).unwrap_or_else(|why| panic!("{why:?}"));
+    let written = text();
+    assert!(
+        written.contains("order = [\"metered\", \"first-max\", \"second-max\"]"),
+        "{written}"
+    );
+    let reader = world.store.reader();
+    let taken = job(&mut OverStore::new(&mut Full, reader));
+    assert!(taken.is_err());
+    assert_eq!(text(), written);
+    assert_eq!(world.events().len(), 1);
+}
+
+/// The daemon judges a new order once more right before it is in the file. One that it refuses then writes nothing,
+/// and the one who sent it hears that refusal.
+#[test]
+fn a_new_order_that_the_daemon_takes_no_more_is_not_written() {
+    let mut world = World::new("orders-command-late", "");
+    let me = person();
+    let home = world.home.folder().to_owned();
+    let path = home.join("accounts.toml");
+    let text = || std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    let was = text();
+    let seen = [FIRST, SECOND, PAID].map(account);
+    let new = [PAID, FIRST, SECOND].map(account);
+    let work = world.asks_to_set(&new, &seen, Some(&me));
+    let work = work.unwrap_or_else(|why| panic!("{why:?}"));
+    let beside = home.join("accounts.toml.hive-new");
+    let gave = work(&|| {
+        // All but the rename is done by then.
+        assert!(beside.exists());
+        assert_eq!(text(), was);
+        Err(problem(
+            &Problem::new(ErrorCode::OriginRefused, "a session"),
+            &[],
+        ))
+    });
+    assert_eq!(gave.err().map(|answer| answer.status), Some(403));
+    assert_eq!(text(), was);
+    assert!(!beside.exists());
+    // The same order is a new one still.
+    let work = world.asks_to_set(&new, &seen, Some(&me));
+    assert_eq!(world.works(work), Ok(()));
+    assert_eq!(world.events().len(), 1);
+}
+
+/// Where an account came or went since the person saw the list, a new order is a conflict, whether it holds
+/// the accounts that were seen or those of the list now, and nothing is written.
+#[test]
+fn a_new_order_of_a_list_that_an_account_joined_or_left_is_a_conflict() {
+    let mut world = World::new("orders-command-list", "");
+    let me = person();
+    let [first, second, paid] = [FIRST, SECOND, PAID].map(account);
+    let path = world.home.folder().join("accounts.toml");
+    let was = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    for (seen, new, now) in [
+        // The third is new.
+        (
+            vec![first, second],
+            vec![second, first],
+            vec![second, first, paid],
+        ),
+        // A fourth is gone, whose id is that of nothing here.
+        (
+            vec![first, second, paid, account(NODE)],
+            vec![account(NODE), second, first, paid],
+            vec![second, first, paid],
+        ),
+    ] {
+        for order in [&new, &now, &seen] {
+            let work = world.asks_to_set(order, &seen, Some(&me));
+            assert_eq!(world.works(work), Err(409), "{order:?} over {seen:?}");
+        }
+    }
+    let after = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(after, was);
+    assert_eq!(world.events(), []);
+}
+
+/// A writer that takes nothing.
+struct Full;
+
+impl Writer for Full {
+    fn store(&self) -> StoreId {
+        StoreId::new(Draw::given(at(0), [5; 10]))
+    }
+    fn append(&mut self, _: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+        Err(StoreError::new("the disk is full"))
+    }
+
+    fn claim(&mut self, _: ProjectId, _: &RunName, _: RunId) -> Result<Claim, StoreError> {
+        panic!("a command on the accounts names no run")
+    }
 }
