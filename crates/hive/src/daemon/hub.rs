@@ -414,6 +414,9 @@ pub(super) const TOLD_TO_A_SESSION: &[&str] = &[
     "placements.list",
     "project-moves.list",
     "projects.list",
+    // What a rotation would do and cost, and the words with which it would be refused: an id, a number, a tool, a rule
+    // or a time, and no text of the session.
+    "rotations.get",
     "router.sessions",
     "runs.get",
     "runs.list",
