@@ -199,16 +199,15 @@ mod tests {
     #[test]
     fn a_word_behind_the_job_and_a_job_that_is_not_built_start_nothing() {
         let home = Home::new("jobs-words").expect("a home");
-        let on = "[limits]\non = true\n[retention]\non = true\n[proposals]\non = true\n";
+        let on = "[limits]\non = true\n[retention]\non = true\n";
         std::fs::write(home.folder().join(FILE), on).expect("the file");
         for (words, says) in [
             (&["limits", "--dry-run"][..], "--dry-run"),
             (&["limits", "retention"], "retention"),
             (&["--json", "limits"], "--json"),
             (&[], "<job>"),
-            // No seam of the three is joined.
+            // No seam of the two is joined.
             (&["limits"], "this build does not run it yet"),
-            (&["proposals"], "this build does not run it yet"),
             (&["retention"], "this build does not run it yet"),
         ] {
             let (is_refused, said) = ran(Some(&home), words);
