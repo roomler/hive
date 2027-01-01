@@ -22,9 +22,9 @@ use crate::contract::{AccountState, Headroom, Share};
 ///   that passes it by names it with that time.
 /// - One that the project may not use is as any other here: enforcement leaves it out and names it.
 /// - One that the person skips, one without a profile, one that a step between two subscriptions may not
-///   reach, and every account from a step on that waits for the person have nothing left. The router
-///   tells them as used up with no reset known, so the caller takes the words from the answer of
-///   [`choose`](super::choose).
+///   reach, an API account for which nobody gave the word, and every account from a step on that waits for
+///   the person have nothing left. The router tells them as used up with no reset known, so the caller takes
+///   the words from the answer of [`choose`](super::choose).
 /// - While such a step waits, each account on which a new session may start all the same has headroom
 ///   here, after every account that takes the work without a question.
 ///
@@ -46,6 +46,7 @@ pub fn states(
     now: Timestamp,
 ) -> Vec<AccountState> {
     let mut held = None;
+    let mut unpaid = None;
     let mut listed: Vec<(usize, Headroom)> = Vec::new();
     let nothing = || Headroom::Left(share(0));
     for at in order.ranked(now) {
@@ -71,9 +72,13 @@ pub fn states(
                 held = Some(step(left, true));
                 listed.push((at, nothing()));
             }
+            Judged::Unanswered { left } => {
+                unpaid.get_or_insert(step(left, false));
+                listed.push((at, nothing()));
+            }
         }
     }
-    if let Some(held) = held {
+    if let Some(held) = held.or(unpaid) {
         let mut rooms = order.ranked(now);
         rooms.retain(|on| {
             // One that takes the work without a question stands in its place already.
