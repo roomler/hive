@@ -112,6 +112,15 @@ Five things bound what the order can do:
 
 The order chooses among profiles the person signed in. It gives Hive nothing more to touch than before.
 
+### A skip and a new order
+
+The person changes two things of the order while Hive runs, each by a command that is theirs alone. An agent that sends one is refused. That is no wall around the file: a session that writes the accounts file itself changes the order at the next reading of the file, as every program of the person can, and no event says so.
+
+- **A skip** leaves an account out until a time, or until the person takes it back. New sessions start on the next account, and no agent moves to the one that is left out. An item that asks about a step to it goes where nobody answered it, and the work follows the order from there, also to an API account. Sessions that run on it stay. Leaving an account with room by a skip raises no question, since nothing is used up. One that is used up is asked about whether it is skipped or not. The newest one of an account holds, and it is an event of the log.
+- **A new order** holds once the daemon read its files again, which it does every two seconds. Until then the list shows the old order, and a launch goes by it. The person sees an order and gives another one, and Hive takes it only where the one that they saw still stands, so of two at once the second is refused.
+
+The order stands in the accounts file and nowhere else, so a new one is written there. It is the one thing that Hive writes into that file: the names in the line `order` change their places, and every other byte stays. A file without that line gets it at its top. Hive writes nothing into a file that is a link, that `hive check` finds a mistake in, or that changed at the same moment, and says why. With a mistake in it the daemon goes on with the last order that it read without one, so a new one would not hold.
+
 ### Between subscriptions
 
 One step in the order is not taken silently: leaving a subscription account because it is used up, for another subscription account of the same provider.

@@ -10,7 +10,8 @@
 //! The rename is the act of the command. Whether the command is the person's still is asked last, once all the
 //! rest is done. The file is then read once more, and left alone where somebody changed it since. Whatever keeps
 //! the new order out takes the file beside away again. Only a daemon that is killed in between leaves it there,
-//! under the rights of the file or for its owner alone, and the next new order takes it away.
+//! under the rights of the file or for its owner alone, and the next start takes it away ([`clears`]), or the next
+//! new order.
 //!
 //! A file that is a symbolic link is refused. Its target may lie in a repository of the person's own files, and
 //! Hive writes into none. Another name of the same file, a hard link, is not seen: it keeps the text of before,
@@ -68,6 +69,12 @@ pub fn write(
         let _ = files.remove(&beside(&file));
     }
     put.map(|()| new.before)
+}
+
+/// Takes away what a daemon that was killed while it wrote a new order left beside the accounts file of a home.
+pub fn clears(files: &dyn Files, home: &Path) {
+    // Where the system keeps it there, the next new order says so.
+    let _ = files.remove(&beside(&home.join(ACCOUNTS_FILE)));
 }
 
 /// Refuses a file that is a symbolic link.
