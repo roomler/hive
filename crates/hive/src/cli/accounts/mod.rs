@@ -21,18 +21,37 @@
 //! and a share is marked as in the cockpit ([`Mark::of_used`]). An account with no reading yet has
 //! one row, with `-` for each figure of a window. With `--json` it prints the page of
 //! `GET /v1/accounts` as the daemon gave it.
+//!
+//! Behind the table stands a line for each account that the person skips, with its end, and for each one that has no
+//! profile of Claude Code on this node, since no session starts on either. The first is a state of the page, and the
+//! second a value that `--json` adds to it, [`WITHOUT_A_PROFILE`]: the daemon knows an account by its list, and the
+//! accounts file says what it has here.
+//!
+//! Where the accounts file of this home lists accounts and none of them names the default profile of the harness, the
+//! command says so behind the table, on the standard error, with the lines that name it ([`unlisted`]): no session
+//! starts on that profile then, and the person learns it before a launch is refused. With `--json` the same words are a
+//! value of the page, [`UNLISTED_DEFAULT`], which stands nowhere else.
 
-use hive_api::contract::views::{AccountPage, AccountView, LimitView};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use hive_api::contract::views::{AccountPage, AccountState, AccountView, LimitView};
 use hive_core::account::Share;
+use hive_core::id::NodeId;
 use hive_core::placement::AccountRef;
 use hive_core::time::Timestamp;
+use hive_registry::file::Disk;
 use hive_tui::page::zone::Zone;
 
 use super::code::Code;
+use super::look::Got;
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH, printable};
 use super::out::{Mark, Style};
 use super::words::{Call, Command, Kind, Run};
+use crate::accounts::launch::{OfFile, UNLISTED};
+use crate::daemon::defined::OfFiles;
+use crate::daemon::ids::read_ids;
 
 /// The command.
 pub const COMMAND: Command = Command {
@@ -206,7 +225,42 @@ pub fn render_in(page: &AccountPage, zone: &Zone, style: Style) -> String {
             }
         }
     }
-    table.render_in(WIDTH, style)
+    let mut words = table.render_in(WIDTH, style);
+    for view in &page.items {
+        if let Some(AccountState::Skipped { until }) = &view.state {
+            let until =
+                until.map_or_else(|| "you take it back".to_owned(), |until| zone.head(until));
+            let _ = writeln!(
+                words,
+                " {} is skipped until {until}.",
+                printable(&name(view))
+            );
+        }
+    }
+    words
+}
+
+/// The value that `--json` adds to the page of the daemon: the names of the accounts of which the accounts file names
+/// no profile of Claude Code on this node.
+const WITHOUT_A_PROFILE: &str = "without_a_profile";
+
+/// The value that `--json` adds to the page of the daemon where the words of [`unlisted`] stand.
+const UNLISTED_DEFAULT: &str = "unlisted_default_profile";
+
+/// What the accounts file of `home` says of the sessions on this node, for the person whose folder is `person`, or
+/// `None` where the daemon of the answer, on the node `node`, is not the one of the home, since its files say nothing of
+/// that one then.
+fn of_home(home: &Path, node: NodeId, person: Option<PathBuf>) -> Option<OfFile> {
+    let ids = read_ids(home)
+        .ok()
+        .flatten()
+        .filter(|ids| ids.node == node)?;
+    Some(OfFiles::read(home, ids, &Disk, person).of_accounts())
+}
+
+/// What the command says where accounts are listed and none of them names the default profile.
+fn unlisted(of: &OfFile) -> Option<&'static str> {
+    of.lacks_the_default().then_some(UNLISTED)
 }
 
 fn run(call: &mut Call<'_, '_>) -> Code {
@@ -215,17 +269,65 @@ fn run(call: &mut Call<'_, '_>) -> Code {
     };
     let zone = Zone::or_utc(&look.installation.typed.zone);
     match look.get::<AccountPage>("accounts.list", "/v1/accounts", &[]) {
-        Ok(page) => call.show(&page.raw, |style| render_in(&page.typed, &zone, style)),
+        Ok(page) => {
+            let node = look.installation.typed.node;
+            let of = of_home(call.home, node, std::env::home_dir()).unwrap_or_default();
+            show(call, page, (unlisted(&of), &of.without_a_profile()), &zone)
+        }
         Err(fault) => call.fault(&fault),
     }
 }
 
+/// Shows the page with `words`, which [`unlisted`] gives, and with the accounts that have no profile here.
+fn show(
+    call: &mut Call<'_, '_>,
+    mut page: Got<AccountPage>,
+    (words, without): (Option<&str>, &[&str]),
+    zone: &Zone,
+) -> Code {
+    if let Some(members) = page.raw.as_object_mut() {
+        if let Some(words) = words {
+            members.insert(UNLISTED_DEFAULT.to_owned(), words.into());
+        }
+        if !without.is_empty() {
+            members.insert(WITHOUT_A_PROFILE.to_owned(), without.into());
+        }
+    }
+    let code = call.show(&page.raw, |style| {
+        let mut words = render_in(&page.typed, zone, style);
+        for name in without {
+            let name = printable(name);
+            let _ = writeln!(
+                words,
+                " {name} has no profile of Claude Code here, so no session starts on it."
+            );
+        }
+        words
+    });
+    if let Some(words) = words.filter(|_| !call.parsed.json()) {
+        let command = call.command();
+        let _ = writeln!(call.errors, "{command}: {words}");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use hive_core::clock::Draw;
+    use hive_core::id::RANDOM_BYTES;
+    use hive_core::time::Timestamp;
+    use hive_testkit::runner::home::Home as TestHome;
     use serde_json::json;
 
+    use super::{of_home, show, unlisted};
     use crate::cli::code::Code;
+    use crate::cli::look::Got;
     use crate::cli::look::fake::{self, Fake, account, limit, ran};
+    use crate::cli::out::{Out, Style};
+    use crate::cli::words::{Asked, Call, engine};
+    use crate::daemon::ids::kept;
 
     fn daemon() -> Fake {
         Fake::new().with(
@@ -283,6 +385,115 @@ mod tests {
             line.contains(" 0%") && line.contains("reset at 07:50") && !line.contains("out in"),
             "none used, no time to run out, and the time of the reset: {line}"
         );
+    }
+
+    /// The person learns that no session starts on their default profile before a launch is refused, and only where the
+    /// list leaves it out.
+    #[test]
+    fn a_default_profile_that_no_account_names_is_said() {
+        let home = TestHome::new("accounts-unlisted").expect("a home of the test");
+        let hive = home.folder().join("hive");
+        std::fs::create_dir_all(&hive).expect("the home");
+        let ids = kept(&hive, || Ok(Draw::given(Timestamp::MIN, [7; RANDOM_BYTES]))).expect("ids");
+        let person = home.folder().join("person");
+        let list = |folder: &str| {
+            format!(
+                "[[account]]\nid = \"019af463-8f9b-7003-8203-040506070801\"\nname = \"studio\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"{folder}\"\n"
+            )
+        };
+        let says = |text: Option<&str>, node| {
+            let file = hive.join("accounts.toml");
+            match text {
+                Some(text) => std::fs::write(&file, text).expect("the accounts file"),
+                None => assert!(!file.exists(), "no account is listed"),
+            }
+            unlisted(&of_home(&hive, node, Some(person.clone()))?)
+        };
+        assert_eq!(says(None, ids.node), None);
+        let without = list("~/.claude-studio");
+        let words = says(Some(&without), ids.node).expect("the default profile is missed");
+        assert!(words.contains("no session starts on it"), "{words}");
+        let other = "019af463-8f9b-7009-8203-040506070809".parse();
+        assert_eq!(says(Some(&without), other.expect("an id")), None);
+        // The lines that it gives are the ones that bring the profile in.
+        let (_, lines) = words.split_once("\n\n").expect("the lines");
+        assert_eq!(says(Some(&format!("{without}\n{lines}")), ids.node), None);
+        assert_eq!(says(Some(&list("~/.claude")), ids.node), None);
+    }
+
+    /// The words stand behind the table and not in it, and as a value of their own in the page of `--json`. Where
+    /// nothing is to be said both are what they were.
+    #[test]
+    fn the_words_of_the_default_profile_stand_apart_from_the_table_and_in_the_json() {
+        let raw = fake::page(json!([account(910, Some("personal"), Some(1), json!([]))]));
+        let zone = hive_tui::page::zone::Zone::utc();
+        let with = |words: &[&str], says: (Option<&str>, &[&str])| {
+            let Ok(Asked::Run(_, parsed)) = engine::read(crate::cli::COMMANDS, words) else {
+                panic!("a command line of the accounts");
+            };
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let mut out = Out::new(&mut output, Style::PLAIN);
+            let mut call = Call {
+                home: Path::new("home"),
+                parsed: &parsed,
+                look: None,
+                out: &mut out,
+                errors: &mut errors,
+                input: &mut std::io::empty(),
+            };
+            let page = Got {
+                typed: serde_json::from_value(raw.clone()).expect("a page"),
+                raw: raw.clone(),
+            };
+            assert_eq!(show(&mut call, page, says, &zone), Code::Done);
+            let text = |bytes| String::from_utf8(bytes).expect("a text");
+            (text(output), text(errors))
+        };
+        let shown = |words: &[&str], says| with(words, (says, &[]));
+        let (table, nothing) = shown(&["accounts"], None);
+        assert_eq!(nothing, "");
+        let says = (table.clone(), "hive accounts: the words\n".to_owned());
+        assert_eq!(shown(&["accounts"], Some("the words")), says);
+
+        let json = |says| {
+            let (output, errors) = shown(&["accounts", "--json"], says);
+            assert_eq!(errors, "");
+            serde_json::from_str::<serde_json::Value>(&output).expect("one value")
+        };
+        assert_eq!(json(None), raw);
+        let mut told = raw.clone();
+        told["unlisted_default_profile"] = json!("the words");
+        assert_eq!(json(Some("the words")), told);
+
+        // An account that has no profile here is named behind the table, and in a value of its own.
+        let (output, errors) = with(&["accounts"], (None, &["personal"]));
+        let line = " personal has no profile of Claude Code here, so no session starts on it.\n";
+        assert_eq!((output, errors.as_str()), (format!("{table}{line}"), ""));
+        let (output, _) = with(&["accounts", "--json"], (None, &["personal"]));
+        let mut told = raw.clone();
+        told["without_a_profile"] = json!(["personal"]);
+        let read: serde_json::Value = serde_json::from_str(&output).expect("one value");
+        assert_eq!(read, told);
+    }
+
+    /// A refused launch sends the person to this table for the order, so a skip stands there with its end.
+    #[test]
+    fn an_account_that_the_person_skips_is_named_with_the_end_of_the_skip() {
+        let of = |n, name, until: serde_json::Value| {
+            let mut one = account(n, Some(name), Some(1), json!([]));
+            one["state"] = json!({"kind": "skipped", "until": until});
+            one
+        };
+        let page = fake::page(json!([
+            of(910, "personal", serde_json::Value::Null),
+            of(911, "second", json!("2026-12-08T10:00:00.000Z")),
+            account(913, Some("third"), Some(3), json!([])),
+        ]));
+        let (code, output, errors) = ran(&Fake::new().with("/v1/accounts", page), &["accounts"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        let (_, behind) = output.split_once(" personal is").expect("the lines");
+        let says = " skipped until you take it back.\n second is skipped until Tue 8 Dec  10:00.\n";
+        assert_eq!(behind, says, "{output}");
     }
 
     #[test]
