@@ -366,8 +366,8 @@
 //!
 //! The scheduler of the timers and of Hive's own jobs looks on the clock on a tick of its own
 //! (`look_on_the_clock`, the module doc of `hub.rs`, The scheduler). The start opens it over the
-//! home once the projections follow the log, with the seams of the jobs that no block has joined
-//! yet (`scheduler::NotJoined`). The tick waits until the next timer is due, never more than
+//! home once the projections follow the log, with the seams of the jobs that have joined
+//! (`proposals/weekly.rs`). The tick waits until the next timer is due, never more than
 //! `LOOK_EVERY`, then looks: the batches of the look go to the writer, and each answer of the
 //! writer goes back to the scheduler, and each ask of a job runs on a task of its own, on a thread
 //! that may block, whose answer ends its firing. A seam that panicked fails its firing. A home
@@ -583,6 +583,7 @@ use super::placing::desk::Desk;
 use super::placing::laid::{self, Call, Laid, SoFar};
 use super::placing::lost::{self, Lost};
 use super::placing::step::holds_from;
+use super::proposals::weekly::Weekly;
 use super::readings;
 use super::ruled::{AskedBefore, Pause, Since, stated_in, waited_by_the_shim};
 use super::served::{Aside, Beside, Command, Flight, Reading, Through, Write};
@@ -603,7 +604,7 @@ use crate::rules::file::Unread;
 use crate::rules::making::{Definitions, HomeProfiles};
 use crate::sanitizer::HomeSanitizer;
 use crate::sanitizer::guards::HomeGuards;
-use crate::scheduler::{self, NotJoined, Seams};
+use crate::scheduler::{self, Seams};
 
 mod front;
 mod standing;
@@ -1078,6 +1079,7 @@ fn start_from(
         ..beside
     };
     let started_at = clock.now();
+    let node = installation.node;
     let (said, says_the_time) = (diagnostics.clone(), Arc::clone(&clock));
     let store = closing
         .store
@@ -1144,7 +1146,7 @@ fn start_from(
     // The harnesses that the daemons of the home watched and that still run (`watch/kept.rs`).
     hub.keep_watch(&config.home);
     // The scheduler, over the book that the projections read (the module doc, The serving).
-    hub.schedule(&config.home, started_at, Arc::new(NotJoined));
+    hub.schedule(&config.home, started_at, Arc::new(Weekly(node)));
     // The jobs of the writer go by what readers of their own read of the disk, and a session whose folder gives no answer
     // waits for it (`picture.rs`, `waits.rs`).
     let (waits, lines) = Waits::open(&config.home, BOUNDS);
