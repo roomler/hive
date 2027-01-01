@@ -97,10 +97,14 @@
 //! - The work ends by itself within a bound, as nothing ends a thread from outside. Until then its place
 //!   and its id are held. The daemon says work that does not come back.
 //! - What the work did outside may stand with no event, as after a kill of the daemon in between or
-//!   where it outlasts the grace of a stop, so a later command finds it done and records it. The ledger that judges
-//!   the id before the work is that of the memory. The file of the home (`once.rs`) is asked before the job, and
-//!   before what the work refused is answered: so the work of a command that stands in that file does nothing outside,
-//!   since after a restart it runs once more for a command that was done.
+//!   where it outlasts the grace of a stop, so a later command finds it done and records it. The new order of
+//!   the accounts is the one that does not: it is refused as a conflict with the order that stands by then, and
+//!   its file says what holds (`crate::accounts::command`). The ledger that judges the id before the work is that of
+//!   the memory. The file of the home (`once.rs`) is asked before the job, and before what the work refused is
+//!   answered: so the work of a command that stands in that file does nothing outside, since after a restart it runs
+//!   once more for a command that was done. The new order stands in no such file.
+//! - Work that acts stands behind no route that hangs on the setting steer. The job of such a route asks for that
+//!   setting once more, so it would refuse what was done where steer was turned off in between.
 //!
 //! # A read of bodies
 //!

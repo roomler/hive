@@ -212,6 +212,8 @@ pub struct Defined {
     pub standing: Arc<Declares>,
     /// What the file `sanitizer.toml` of the home adds to the sanitizer.
     pub sanitizer: InForce,
+    /// The person's rules for using their accounts, or those that hold where they wrote none.
+    pub using: accounts::Using,
 }
 
 impl Defined {
@@ -264,6 +266,7 @@ impl Defined {
             rules: rules_file::of_snapshot(snapshot, folder),
             standing: Arc::new(standing),
             sanitizer: sanitizer::in_force(snapshot),
+            using: accounts::of(snapshot).map_or_else(Default::default, |file| file.using.clone()),
         }
     }
 }

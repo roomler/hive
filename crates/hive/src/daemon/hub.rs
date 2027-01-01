@@ -217,7 +217,7 @@ use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Route, Takes, path_value};
 use hive_api::contract::views::SanitizerState;
 use hive_api::server::events::Listing;
-use hive_api::server::read::{Made, Projected, Rows, Views, World};
+use hive_api::server::read::{Made, Ordered, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
@@ -228,7 +228,7 @@ use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::handle::SecretRef;
 use hive_core::id::{
-    AgentId, ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId,
+    AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId,
 };
 use hive_core::name::HarnessName;
 use hive_core::needs::NeedsYouId;
@@ -240,6 +240,7 @@ use hive_orch::inbox::record::Inbox;
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
+use hive_registry::kinds::accounts::Using;
 use hive_registry::kinds::sanitizer::InForce;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask, Go, Point};
@@ -255,7 +256,7 @@ use hive_store::log::fold::{FoldedRead, Key, Mark, Row};
 use hive_store::log::follow::{Followers, Mended, Reached as CaughtUp, Twice, catch_up_mended};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
-use hive_store::projections::limits::Limits;
+use hive_store::projections::limits::{Known as KnownAccounts, Limits};
 use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
@@ -357,6 +358,9 @@ use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::waits::{self, Kind, Life, Said, Waits};
 use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
+use crate::accounts::known::Shown as ShownAccounts;
+use crate::accounts::last::Lasts;
+use crate::accounts::skips::Skips;
 use crate::cli::hook::Dropped;
 use crate::enforce::launch::NoLaunch;
 use crate::rules::daemon::Rules;
@@ -774,6 +778,8 @@ pub struct Given {
     /// What the files declare of the standing rules of the inbox (block B11, `defined.rs`); by
     /// default nothing.
     pub standing: Arc<Declares>,
+    /// The person's rules for using their accounts (block B31, `defined.rs`).
+    pub using: Using,
 }
 
 /// Where the hub writes (the module doc).
@@ -2897,9 +2903,10 @@ where
             placing: None,
             dev: given.dev,
             stand_in: given.stand_in,
-            routing: Arc::new(Routing::new(
-                given.policies.unwrap_or_else(|| Arc::new(NoPolicies)),
-            )),
+            routing: Arc::new(Routing {
+                using: given.using,
+                ..Routing::new(given.policies.unwrap_or_else(|| Arc::new(NoPolicies)))
+            }),
             home: given.home,
             receivers: parts::receivers(),
             gives_back: Arc::new(give_back),
@@ -4021,6 +4028,18 @@ where
     pub(crate) fn compare_with(&mut self, sanitizer: Arc<dyn Sanitizer>) {
         let confirming = Confirming::new(Arc::default(), sanitizer);
         self.confirming = confirmed::Comparisons::new(confirming);
+    }
+
+    /// The person's rules for using their accounts from now on, as the registry gives them after a scan that
+    /// changed a definition.
+    pub fn define_using(&mut self, using: Using) {
+        Arc::make_mut(&mut self.routing).using = using;
+    }
+
+    /// The person's rules for using their accounts, as they are in force.
+    #[cfg(test)]
+    pub(crate) fn using(&self) -> &Using {
+        &self.routing.using
     }
 
     /// What the file `sanitizer.toml` of the home adds from now on, as the registry gives it after a scan that
@@ -6082,6 +6101,9 @@ where
             }
             NotThePersons::HeldUnheld(_) => sender::budget_unheld(unheld, self.learns()),
             NotThePersons::DecisionUnheld(_) => sender::decision_unheld(unheld, self.learns()),
+            NotThePersons::OrderUnheld(command, _) => {
+                sender::order_unheld(command, unheld, self.learns())
+            }
             not => not.refuses(),
         };
         self.says_who_waits(refusal, unheld)
@@ -6192,8 +6214,8 @@ where
 
     /// The live sessions that `persons` is about: the one that asked the item, where the view holds
     /// the item and one asked it, the one that a prompt goes to, for a command that starts a session every
-    /// one that may have sent it ([`Hub::may_have_sent_it`]), and so for the decision of a proposal, for a budget
-    /// each of those whose work it holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
+    /// one that may have sent it ([`Hub::may_have_sent_it`]), and so for the decision of a proposal and for a command on the order of the
+    /// accounts, for a budget each of those whose work it holds or may hold ([`Hub::held_by`]), and for a confirmation every live one, since any of them may
     /// have written the files that it is about. So it is for a turn of the setting steer that turns it on,
     /// which any of them may have sent. A yes to lost events is about none of them while nothing waits for one.
     /// `None` where it is for the budget of a place that nothing in the log or in the files names (`placing/setting.rs`).
@@ -6424,6 +6446,9 @@ where
     /// daemon. The place of the budget stands in the `body` of the request, and nobody is told of it before that
     /// was read.
     ///
+    /// So do the two commands on the order of the accounts, once a part of the daemon serves them. Until then
+    /// they do nothing, and are `501 not_built` to everybody.
+    ///
     /// A command that it does not name is let through as the person's. So a test reads the commands of the
     /// contract and is red for one that stands neither here nor in its list of those that nobody is asked about
     /// (`listen/tests/aside.rs`).
@@ -6466,6 +6491,12 @@ where
                 "proposals.decide" if self.served_by(reached).is_some() => {
                     (path_value(params, "proposal").ok())
                         .map(|proposal| Persons::Command(Commanded::Decide(proposal)))
+                }
+                "account-order.skip" if self.served_by(reached).is_some() => {
+                    Some(Persons::Command(Commanded::SkipAccount))
+                }
+                "account-order.set" if self.served_by(reached).is_some() => {
+                    Some(Persons::Command(Commanded::OrderAccounts))
                 }
                 _ => None,
             },
@@ -9515,6 +9546,8 @@ fn followed(zone: &str, prices: Option<PriceTable>, accepted: &AcceptedLosses) -
         followers.add_parted(Outstanding::default())?;
         followers.add_parted(Unended::default())?;
         followers.add_parted(Inbox::new())?;
+        followers.add(Skips::default())?;
+        followers.add(Lasts::default())?;
         followers.add(budgets::Told::default())?;
         followers.add(Moved::default())?;
         followers.add(allowed::Allowances::default())?;
@@ -9636,6 +9669,8 @@ struct Beside<'a> {
     routed: Routed<'a>,
     /// The list of the findings (`findings.rs`).
     found: Findings<'a>,
+    /// What the order of the person makes of the accounts (block B31).
+    shown: ShownAccounts<'a>,
 }
 
 impl<'a> Beside<'a> {
@@ -9659,6 +9694,13 @@ impl<'a> Beside<'a> {
                 rows: rows.map(|rows| (rows.folds, rows.mark)),
                 home,
             },
+            shown: ShownAccounts {
+                using: &routing.using,
+                limits: one_of(followers),
+                skips: one_of(followers),
+                lasts: one_of(followers),
+                inbox: one_of(followers),
+            },
         }
     }
 }
@@ -9674,6 +9716,15 @@ impl Made for Beside<'_> {
 
     fn findings(&self) -> Result<Vec<FindingView>, Problem> {
         self.found.items()
+    }
+
+    fn ordered(
+        &self,
+        listed: KnownAccounts<'_>,
+        live: &dyn Fn(AccountId) -> bool,
+        at: Timestamp,
+    ) -> Vec<Ordered> {
+        self.shown.ordered(listed, live, at)
     }
 }
 
@@ -10366,7 +10417,8 @@ pub(crate) mod testing {
 
     use hive_api::contract::door::{Door, OpenRequest, Token};
     use hive_api::contract::error::{ErrorCode, Problem};
-    use hive_api::server::{Answer, InstallationFacts};
+    use hive_api::contract::resource::Resource;
+    use hive_api::server::{self, Answer, Asking, InstallationFacts};
     use hive_claude::adapter::ClaudeCode;
     use hive_core::actor::Actor;
     use hive_core::body::BodyRef;
@@ -10389,10 +10441,26 @@ pub(crate) mod testing {
     use super::{Hub, Outstanding, Parts, Request, Unended};
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::keep::{Busy, Keeper};
+    use crate::daemon::parts::Serve;
     use crate::daemon::placing::accepted::AcceptedLosses;
+    use crate::daemon::served::{Reply, Serving};
 
     /// The port of the daemon of a test.
     pub(crate) const PORT: u16 = 4317;
+
+    /// A part that serves the commands on the order of the accounts, for a test of whose a request is: what
+    /// reaches it is answered `404`.
+    pub(crate) struct Orders;
+
+    impl Serve for Orders {
+        fn resources(&self) -> &'static [Resource] {
+            &[Resource::AccountOrder]
+        }
+
+        fn answer(&self, _asking: Asking<'_>, _serving: &Serving<'_>) -> Reply {
+            Reply::Whole(server::refuse(ErrorCode::NotFound))
+        }
+    }
 
     /// The file system of a node of a test, of any system: every folder stands there as itself, but for
     /// the links, each with its text, and every path that it is asked for in any way is noted. It asks
@@ -12452,6 +12520,96 @@ mod tests {
             windows_of_accounts(&mut hub, &bearer),
             [(other.to_owned(), vec![250_000]), (one.to_owned(), vec![])],
             "the window moves to the account that holds the profile now, in the person's order, and a profile that the file no longer names reaches no account"
+        );
+    }
+
+    /// The list of the accounts says how the order uses each of them, by the rules of the accounts file, by
+    /// the limits as they were read and by the person's skips, and follows each of the three (block B31).
+    #[test]
+    fn the_list_of_the_accounts_says_how_the_order_uses_each() {
+        use hive_api::contract::views::AccountState;
+        use hive_core::event::{Data, Event, EventFields, EventId, Source};
+        use hive_core::id::{AccountId, ProfileKey};
+        use hive_core::placement::AccountRef;
+        use hive_registry::kinds::accounts::{BetweenSubscriptions, Using};
+        let ids = [
+            "019af463-8f9b-7001-8203-040506070809",
+            "019af463-8f9b-7002-8203-040506070809",
+        ]
+        .map(|id| id.parse::<AccountId>().expect("an account"));
+        let start = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(start));
+        let key = ProfileKey::try_from("3f9a0c12b7e4d561".to_owned()).expect("a key");
+        let listed = |id, name: &str| {
+            hive_core::account::Account::new(hive_core::account::AccountFields {
+                id,
+                name: name.parse().expect("a name"),
+                provider: "provider-a".parse().expect("a name"),
+                kind: hive_core::account::AccountKind::Subscription,
+                fingerprint: None,
+                tags: Vec::new(),
+            })
+            .expect("an account")
+        };
+        let world = World {
+            accounts: vec![listed(ids[0], "first"), listed(ids[1], "second")],
+            profiles: vec![(key.clone(), AccountRef::Listed { account: ids[0] })],
+            ..super::first_world()
+        };
+        let (mut hub, bearer) = hub_in(&clock, 7, world);
+        let (node, person) = (hub.installation.node, hub.installation.person);
+        let states = |hub: &mut Hub<MemoryStore>| -> Vec<Option<AccountState>> {
+            let accounts: Page<AccountView> = get!(hub, &bearer, "/v1/accounts");
+            accounts.items.into_iter().map(|view| view.state).collect()
+        };
+        let (takes, behind) = (AccountState::InUse {}, AccountState::Fallback {});
+        assert_eq!(
+            states(&mut hub),
+            [Some(takes.clone()), Some(behind.clone())]
+        );
+
+        // Half of the window is used, which the rules of the file count as used up from then on.
+        hub.grow(vec![status_of_a_profile(start, node, key, 500_000)])
+            .unwrap_or_else(|_| panic!("the store of the hub takes the reading"));
+        assert_eq!(
+            states(&mut hub),
+            [Some(takes.clone()), Some(behind.clone())]
+        );
+        hub.define_using(Using {
+            new_sessions_until: hive_core::account::Share::at_most_whole(400_000),
+            between: BetweenSubscriptions::Auto,
+            ..Using::default()
+        });
+        let said = states(&mut hub);
+        assert!(
+            matches!(said[0], Some(AccountState::UsedUp { .. })),
+            "{said:?}"
+        );
+        assert_eq!(said[1], Some(takes.clone()));
+
+        hub.define_using(Using::default());
+        let skip = Event::new(EventFields {
+            id: EventId::new(start, [9; hive_core::id::RANDOM_BYTES]),
+            at: start,
+            node,
+            source: Source::Hive,
+            run: None,
+            agent: None,
+            session: None,
+            turn: None,
+            actor: Some(Actor::Person { person }),
+            data: Data::AccountSkipSet(hive_core::event::account::SkipSet {
+                account: ids[0],
+                skipped: true,
+                until: None,
+            }),
+        })
+        .expect("an event");
+        hub.grow(vec![serde_json::to_string(&skip).expect("its text")])
+            .unwrap_or_else(|_| panic!("the store of the hub takes the skip"));
+        assert_eq!(
+            states(&mut hub),
+            [Some(AccountState::Skipped { until: None }), Some(takes)]
         );
     }
 

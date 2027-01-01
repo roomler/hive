@@ -42,8 +42,8 @@ use hive_api::server::SERVES;
 use hive_api::server::read::World;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::cost::Count;
-use hive_core::placement::DialSetting;
 use hive_core::placement::Tier;
+use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::time::{Duration, Timestamp};
 use hive_router::contract::{Dial, Policy};
 use hive_router::shadow::decide::Facts;
@@ -393,6 +393,27 @@ fn the_real_server_satisfies_every_example_of_the_contract_on_its_own_views() {
     checked(serving);
 }
 
+/// Takes from an account of the daemon what the order of the person makes of it, which the views of the
+/// kit do not state. The daemon says a state of each account of the list and of no other, and the newest
+/// of `placements`, which stand newest first, that chose it.
+fn unordered(account: &mut AccountView, placements: &[PlacementView]) {
+    let state = account.state.take();
+    assert_eq!(state.is_some(), account.account.is_some(), "{state:?}");
+    let chosen = account
+        .account
+        .as_ref()
+        .map(|one| AccountRef::Listed { account: one.id });
+    let newest = chosen.and_then(|chosen| {
+        let mut all = placements.iter();
+        all.find(|view| view.decided.placement.account.as_ref() == Some(&chosen))
+    });
+    let last = account.last.take();
+    assert_eq!(
+        last.map(|last| (last.event, last.at, last.session, last.decided)),
+        newest.map(|view| (view.event, view.at, view.session, view.decided.clone()))
+    );
+}
+
 /// The world of the seed as the kit states it, and its price table.
 fn seed_world_of() -> (World, hive_core::cost::PriceTable) {
     let stated = seed_world();
@@ -563,6 +584,7 @@ fn views_match_the_golden_views_at_every_checkpoint() {
                         used_up.push((name.clone(), checkpoint.after, at));
                     }
                 }
+                unordered(account, &views.placements);
             }
             assert_eq!(accounts.items, views.accounts, "the accounts of {case}");
             let nodes: Page<NodeView> = serving.get("/v1/nodes");
@@ -615,7 +637,10 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         let placements: Vec<PlacementView> = serving.all("/v1/placements");
         assert_eq!(placements, views.placements, "the placements of {case}");
         placed += placements.len();
-        let accounts: Page<AccountView> = serving.get("/v1/accounts");
+        let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
+        for account in &mut accounts.items {
+            unordered(account, &views.placements);
+        }
         assert_eq!(accounts.items, views.accounts, "the accounts of {case}");
         let nodes: Page<NodeView> = serving.get("/v1/nodes");
         assert_eq!(nodes.items, views.nodes, "the nodes of {case}");

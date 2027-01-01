@@ -22,7 +22,7 @@ use super::*;
 use crate::daemon::harness::{Around, Role};
 use crate::daemon::holder::{self, Below, Untold, Whose};
 use crate::daemon::hub::TOLD_TO_A_SESSION;
-use crate::daemon::hub::testing::{Hubbed, code, hub_with};
+use crate::daemon::hub::testing::{Hubbed, Orders, code, hub_with};
 use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORK_WAITS, WORKS_MOST};
 use crate::daemon::parts::Serve;
@@ -63,7 +63,7 @@ impl Serve for Stand {
 }
 
 /// The route of a command that [`Tells`] answers, one that the door asks nobody about.
-const COMMAND: &str = "/v1/account-order";
+const COMMAND: &str = "/v1/kept-tasks/019af463-8f9b-7001-8203-040506070809/change";
 
 /// Served resources of a test that ask who sent a request, a read or a command, and answer with what they
 /// are told.
@@ -79,7 +79,7 @@ struct Tells {
 
 impl Serve for Tells {
     fn resources(&self) -> &'static [Resource] {
-        &[Resource::Findings, Resource::AccountOrder]
+        &[Resource::Findings, Resource::KeptTasks]
     }
 
     fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
@@ -95,7 +95,7 @@ impl Serve for Tells {
     }
 
     fn asks_sender(&self, route: &str) -> bool {
-        ["findings.list", "account-order.set"].contains(&route)
+        ["findings.list", "kept-tasks.change"].contains(&route)
     }
 }
 
@@ -2568,14 +2568,16 @@ where
 }
 
 /// The requests that the socket asks about are those for what only the person does or reads, told by
-/// their route alone: the way to a page, the command that sets a budget, the decision of a proposal, the yes to
-/// lost events and what is the person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
+/// their route alone: the way to a page, the command that sets a budget, the decision of a proposal, the two on
+/// the order of the accounts, the yes to lost events and what is the person's to read whatever the setting steer says, and an answer, a confirmation and the commands on a
 /// session where they do something. The reads are held by `reads.rs`, but the one that the stand says is
 /// the person's.
 #[test]
 fn the_door_tells_by_the_route_what_only_the_person_does() {
     let host = format!("127.0.0.1:{PORT}");
     let always = [
+        "account-order.set",
+        "account-order.skip",
         "budgets.set",
         "codes.make",
         "findings.list",
@@ -2632,8 +2634,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     }
     // The commands that the door asks nobody about. One that joins the contract stands here or in the list above,
     // by a decision and not by its silence, or this test is red: `Hub::persons` lets one that it does not name
-    // through as the person's. The two on the order of the accounts and the one that confirms a template are the
-    // person's, and a request that has a daemon serve one of them moves it to the list above. The commands of the
+    // through as the person's. The one that confirms a template is the person's, and a request that has a daemon
+    // serve it moves it to the list above. The commands of the
     // vault say what `hive secrets` did already, and a use of a secret is judged by its grant. The commands of the
     // tasks that Hive keeps and that of a message are an agent's as well as the person's. No daemon serves them
     // yet, so each is `501 not_built`, that of a message refused while steer is off, and all are done in nobody's
@@ -2642,8 +2644,6 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     // None may before a session can no more be told as the person
     // (`no_route_asks_who_sent_a_request_while_a_session_can_be_told_as_the_person`).
     let not_asked_about = [
-        "account-order.set",
-        "account-order.skip",
         "kept-tasks.change",
         "kept-tasks.create",
         "kept-tasks.tick",
@@ -2665,6 +2665,8 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
     let mut named: Vec<_> = (not_asked_about.iter())
         .chain(&steered)
         .chain(&[
+            "account-order.set",
+            "account-order.skip",
             "budgets.set",
             "codes.make",
             "open.redeem",
@@ -2681,6 +2683,55 @@ fn the_door_tells_by_the_route_what_only_the_person_does() {
         .filter(|id| **id != hive_api::contract::launch::MESSAGE);
     for id in of_a_session {
         assert!(steered.contains(id), "{id} is the person's");
+    }
+}
+
+/// Any live session may have sent a command on the order of the accounts, so a terminal is refused both while the
+/// watch knows no process of one of them, whatever the setting steer says. A page of the person takes them then
+/// too, but from a session that is known. While no part serves them nobody is asked about them.
+#[test]
+fn the_order_of_the_accounts_is_refused_to_a_terminal_while_a_live_session_is_not_known() {
+    let host = format!("127.0.0.1:{PORT}");
+    let paths = ["/v1/account-order/skips", "/v1/account-order"];
+    let of_a_part = crate::daemon::parts::serves()
+        .iter()
+        .any(|serve| serve.resources().contains(&Resource::AccountOrder));
+    for steer in [true, false] {
+        let (mut hubbed, _, known) = of_a_session(steer, 41, Shown::Open);
+        let refused = |hubbed: &Hubbed, path: &str, credential: &str, whose: Whose| {
+            let asked = Asked {
+                method: "POST",
+                path,
+                headers: &[("Host", host.as_str()), ("Authorization", credential)],
+            };
+            let answer = hubbed.hub.not_the_persons(&asked, b"{}", whose);
+            answer.map(|answer| answer.status)
+        };
+        let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
+        for path in paths {
+            let of_a_session = refused(&hubbed, path, &token, Whose::Session(known, 41));
+            assert_eq!(of_a_session, of_a_part.then_some(422), "{path}");
+        }
+        hubbed.hub.serving_resource(Box::new(Orders));
+        for path in paths {
+            let of_a_session = refused(&hubbed, path, &token, Whose::Session(known, 41));
+            assert_eq!(of_a_session, Some(422), "{path}");
+            let by_nobody = refused(&hubbed, path, &token, Whose::NoSession);
+            assert_eq!(by_nobody, None, "{path}");
+        }
+        let start = session_start("names-no-process");
+        let started = hubbed.ask("POST", "/hooks/claude-code", &token, &[], start.as_bytes());
+        assert_eq!(started.status, 200);
+        for path in paths {
+            for (credential, whose, status) in [
+                (&token, Whose::NoSession, Some(422)),
+                (&page, Whose::NoSession, None),
+                (&page, Whose::Session(known, 41), Some(422)),
+            ] {
+                let answered = refused(&hubbed, path, credential, whose);
+                assert_eq!(answered, status, "{path}, steer {steer}, {whose:?}");
+            }
+        }
     }
 }
 

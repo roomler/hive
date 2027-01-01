@@ -1051,6 +1051,7 @@ fn start_from(
                 declarations: Some(defined.declarations),
                 policies: Some(defined.policies),
                 standing: defined.standing,
+                using: defined.using,
                 ..beside
             };
             (given, Some(defined.rules))
@@ -4748,6 +4749,7 @@ where
         hub.define_policies(defined.policies);
         hub.define_standing(defined.standing);
         hub.define_sanitizer(defined.sanitizer);
+        hub.define_using(defined.using);
         rebuild
     })
     .await
@@ -7084,6 +7086,7 @@ mod tests {
     use hive_core::name::RunName;
     use hive_core::needs::NeedsYouId;
     use hive_core::time::Timestamp;
+    use hive_registry::kinds::accounts::Using;
     use hive_registry::kinds::sanitizer::InForce;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_store::blobs::clean::Says;
@@ -7662,6 +7665,7 @@ mod tests {
             rules: None,
             launches: None,
             standing: Arc::default(),
+            using: Using::default(),
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -8605,8 +8609,8 @@ mod tests {
         (answer.status, answer.body)
     }
 
-    /// What a scan defined puts the standing rules of the inbox of its snapshot in force in the
-    /// hub.
+    /// What a scan defined puts the standing rules of the inbox of its snapshot, and the rules for using the
+    /// accounts, in force in the hub.
     #[test]
     fn the_standing_rules_that_a_scan_gives_are_in_force() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -8626,13 +8630,23 @@ mod tests {
                 rules: Ok(Definitions::default()),
                 standing: Arc::new(standing),
                 sanitizer: InForce::default(),
+                using: taking_work_until_half(),
             },
         ));
-        let held = hub
+        let hub = hub
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .standing();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = hub.standing();
         assert_eq!(held.names(), ["never-quietly"], "the rules of the scan");
+        assert_eq!(hub.using(), &taking_work_until_half());
+    }
+
+    /// Rules for using the accounts that are not those of a file without any.
+    fn taking_work_until_half() -> Using {
+        Using {
+            new_sessions_until: hive_core::account::Share::at_most_whole(500_000),
+            ..Using::default()
+        }
     }
 
     /// What a scan gives of `sanitizer.toml` is what the sanitizer goes by from then on.
@@ -8660,6 +8674,7 @@ mod tests {
                         unread,
                         ..InForce::default()
                     },
+                    using: Using::default(),
                 },
             ));
             assert_eq!(sanitizer.unread(), unread);
@@ -8766,6 +8781,7 @@ mod tests {
                     rules: Ok(Definitions::default()),
                     standing: Arc::default(),
                     sanitizer,
+                    using: Using::default(),
                 },
             ));
             let (status, page) = handled(&hub, &token, "/v1/events?kind=secret.allowance_ended");
@@ -8798,6 +8814,7 @@ mod tests {
                 rules: Ok(Definitions::default()),
                 standing: Arc::new(standing),
                 sanitizer: InForce::default(),
+                using: Using::default(),
             },
         ));
         let names = |hub: &Arc<Mutex<Hub<MemoryStore>>>| {
@@ -8934,6 +8951,7 @@ mod tests {
                 rules: Ok(Definitions::default()),
                 standing: Arc::default(),
                 sanitizer: InForce::default(),
+                using: Using::default(),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");
@@ -11849,13 +11867,22 @@ mod tests {
     const BUDGETS: &str = "/v1/budgets";
 
     /// The path of each command that comes after the spool: those that start a session, the one that sets a
-    /// budget, the confirmation of the standing rules, and the turn of the setting steer on.
+    /// budget, the confirmation of the standing rules, the two on the order of the accounts, and the turn of the
+    /// setting steer on.
     fn that_come_after_the_spool() -> Vec<String> {
         let mut paths = that_start_one();
         paths.push(BUDGETS.to_owned());
         paths.push("/v1/inbox/rules/confirm".to_owned());
+        paths.extend(["/v1/account-order/skips", "/v1/account-order"].map(str::to_owned));
         paths.push(crate::daemon::paths::STEER_ON.to_owned());
         paths
+    }
+
+    /// Lets the hub of the test steer, and has it serve the commands on the order of the accounts.
+    fn with_the_order(started: &Started) {
+        let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        hub.steers();
+        hub.serving_resource(Box::new(crate::daemon::hub::testing::Orders));
     }
 
     /// Whether `body` refuses a command since the daemon does not know a session that runs.
@@ -11864,7 +11891,7 @@ mod tests {
     }
 
     /// A command that starts a session or sets a budget, here that of the project of the session, a confirmation of
-    /// the standing rules, and the turn of steer on come after
+    /// the standing rules, a skip of an account, a new order of the accounts and the turn of steer on come after
     /// every hook that the spool holds, before the question whose they are (the module doc, The serving): a
     /// session whose start waits in the spool counts as one that may have sent it, over a real port and though no
     /// pass of the drain came. Without it, that session could launch another in the time before the pass, confirm
@@ -11880,7 +11907,7 @@ mod tests {
             let end = r#"{"hook_event_name":"SessionEnd","session_id":"early","cwd":"/work/shop","reason":"other"}"#;
             spooled_at(&home, &stamp_of(2), end);
             let started = started(&home);
-            (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+            with_the_order(&started);
             let (stop, served) = serving_within(
                 started,
                 Bounds {
@@ -11941,7 +11968,7 @@ mod tests {
         let home = TestHome::new("launch-past-budget").expect("a home of the test");
         let (held, release, beginning) = HeldFor::of("long");
         let started = started_reading(&home, Arc::new(held));
-        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+        with_the_order(&started);
         let drain = drain_of(&home, &started);
         let runtime = runtime_of_the_test();
         let ask = |method: &str, path: &str, before: &Before| {
@@ -14171,7 +14198,7 @@ mod tests {
     fn a_segment_that_never_reads_holds_a_command_only_until_the_passes_marked_it() {
         let home = TestHome::new("segment-never-reads").expect("a home of the test");
         let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
-        (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).steers();
+        with_the_order(&started);
         spooled_at(&home, &stamp_at(1), &session_start("unread"));
         // A pass that takes nothing leaves the hook in a segment.
         let nothing = spool::drain(home.folder(), |_, _| Err(io::Error::other("not yet")));
@@ -17662,6 +17689,24 @@ mod tests {
             sent, 6,
             "the page at two paths and the script, each with a nonce and without"
         );
+        stop_serving(stop, &served);
+    }
+
+    /// The hub of a daemon that starts has the rules for using the accounts of its home from the start.
+    #[test]
+    fn a_start_puts_the_rules_for_using_the_accounts_in_force() {
+        let home = TestHome::new("using-start").expect("a home of the test");
+        std::fs::write(
+            home.folder().join("accounts.toml"),
+            "[use]\nnew_sessions_until = \"50%\"\n\n[[account]]\nid = \"019af463-8f9b-7001-8203-040506070809\"\nname = \"first\"\nprovider = \"provider-a\"\nkind = \"subscription\"\n",
+        )
+        .expect("the accounts of the home");
+        let started = started(&home);
+        let using = (started.hub.lock().unwrap_or_else(PoisonError::into_inner))
+            .using()
+            .clone();
+        assert_eq!(using, taking_work_until_half());
+        let (stop, served) = serving(started);
         stop_serving(stop, &served);
     }
 
