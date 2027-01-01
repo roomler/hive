@@ -2,6 +2,7 @@
 //! launches over the route of the API, with two subscriptions of one provider in the list.
 
 use hive_core::account::{Account, AccountFields, AccountKind, Limit, LimitWindow, Share};
+use hive_core::event::account::SkipSet;
 use hive_core::id::AccountId;
 use hive_core::needs::NeedsYouId;
 use hive_core::placement::AccountSource;
@@ -118,8 +119,16 @@ impl Hive {
 
     /// The harness reads the five hours of the first account: `percent` of them used.
     fn uses(&mut self, n: u8, percent: u32) {
+        self.resets_in(n, percent, RESETS_IN);
+    }
+
+    /// The same, where the window resets `millis` after now. It gives the event of the reading.
+    fn resets_in(&mut self, n: u8, percent: u32, millis: u64) -> EventId {
+        self.played
+            .clock
+            .advance(Duration::from_millis(1).expect("a moment"));
         let now = self.played.clock.now();
-        let resets = Duration::from_millis(RESETS_IN).expect("an hour");
+        let resets = Duration::from_millis(millis).expect("an hour");
         let limit = Limit {
             account: AccountRef::Listed {
                 account: account_id(11),
@@ -128,26 +137,67 @@ impl Hive {
             used: Share::per_million(percent * 10_000).expect("a share"),
             resets_at: now.checked_add(resets),
         };
+        let data = Data::AccountLimitObserved(limit);
+        self.log_has(n, Source::StatusLine, None, data)
+    }
+
+    /// The person skips the account `account` until they take it back.
+    fn skips(&mut self, n: u8, account: u8) -> EventId {
+        self.played
+            .clock
+            .advance(Duration::from_millis(1).expect("a moment"));
+        let person = self.played.hubbed.hub.installation.person;
+        let data = Data::AccountSkipSet(SkipSet {
+            account: account_id(account),
+            skipped: true,
+            until: None,
+        });
+        self.log_has(n, Source::Hive, Some(Actor::Person { person }), data)
+    }
+
+    /// The log gets an event of the installation at this time.
+    fn log_has(&mut self, n: u8, source: Source, actor: Option<Actor>, data: Data) -> EventId {
+        let now = self.played.clock.now();
         let event = Event::new(EventFields {
             id: EventId::new(now, [n; RANDOM_BYTES]),
             at: now,
             node: self.played.hubbed.hub.installation.node,
-            source: Source::StatusLine,
+            source,
             run: None,
             agent: None,
             session: None,
             turn: None,
-            actor: None,
-            data: Data::AccountLimitObserved(limit),
+            actor,
+            data,
         });
-        let text = serde_json::to_string(&event.expect("a reading")).expect("its text");
+        let event = event.expect("an event of the installation");
+        let text = serde_json::to_string(&event).expect("its text");
         let grown = self.played.hubbed.hub.grow(vec![text]);
-        assert!(grown.is_ok(), "the store takes the reading");
+        assert!(grown.is_ok(), "the store takes the event");
+        event.id
+    }
+
+    /// The tick of the daemon, with the write that it asks for.
+    fn ticks(&mut self) {
+        let hub = &mut self.played.hubbed.hub;
+        if let Some(waiting) = hub.fall_due() {
+            let kept = waiting.kept_now();
+            hub.fell_due(kept);
+        }
+    }
+
+    /// The items that were withdrawn, each with its cause.
+    fn gone(&self) -> Vec<(NeedsYouId, EventId)> {
+        let events = self.played.events();
+        let of = |event: &Event| match &event.data {
+            Data::NeedsYouWithdrawn(gone) => Some((gone.item, gone.cause)),
+            _ => None,
+        };
+        events.iter().filter_map(of).collect()
     }
 
     /// The person gives the first account a budget of `micros` a day.
     fn caps_the_first(&mut self, n: u8, micros: u64) {
-        let now = self.played.clock.now();
         let data = Data::BudgetSet(budget::Set {
             budget: BudgetPlace::Account {
                 account: AccountRef::Listed {
@@ -157,23 +207,8 @@ impl Hive {
             cap: Some(hive_core::cost::Money::from_micros(micros).expect("money")),
             unit: BudgetUnit::Money,
         });
-        let facts = &self.played.hubbed.hub.installation;
-        let person = facts.person;
-        let event = Event::new(EventFields {
-            id: EventId::new(now, [n; RANDOM_BYTES]),
-            at: now,
-            node: facts.node,
-            source: Source::Hive,
-            run: None,
-            agent: None,
-            session: None,
-            turn: None,
-            actor: Some(Actor::Person { person }),
-            data,
-        });
-        let text = serde_json::to_string(&event.expect("a budget")).expect("its text");
-        let grown = self.played.hubbed.hub.grow(vec![text]);
-        assert!(grown.is_ok(), "the store takes the budget");
+        let person = self.played.hubbed.hub.installation.person;
+        self.log_has(n, Source::Hive, Some(Actor::Person { person }), data);
     }
 
     /// The account of each launch that was placed.
@@ -195,6 +230,13 @@ impl Hive {
             _ => None,
         };
         events.iter().filter_map(of).collect()
+    }
+
+    /// The event that raised the first item of the order.
+    fn raised(&self) -> EventId {
+        let events = self.played.events();
+        let of = |event: &&Event| matches!(event.data, Data::NeedsYouRaised(_));
+        events.iter().find(of).expect("an item was raised").id
     }
 
     /// The person answers `item` by its option at `choice`.
@@ -265,6 +307,64 @@ fn a_launch_leaves_no_subscription_for_another_one_without_the_answer_of_the_per
         assert_eq!(status, 202, "{case}: {text}");
         assert_eq!(hive.placed_on().last(), Some(&first), "{case}");
         assert_eq!(hive.asked().len(), 1, "{case}");
+    }
+}
+
+/// What takes the reason of a question of the order away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Goes {
+    /// The person skips the account that it would move to.
+    Skip,
+    /// The window began anew before its reset.
+    Reading,
+    /// The person wrote `auto` into the accounts file.
+    File,
+}
+
+/// A question of the order goes once it asks nothing any more: the tick closes it, by the skip of the account that it
+/// would move to, by a reading that says that the window began anew, and by the rule that the person wrote into their
+/// file, of which no event says anything. The next step is asked about again where the rule is to ask, and no answer to
+/// the one that went moves any work.
+#[test]
+fn a_question_of_the_order_that_asks_nothing_any_more_goes() {
+    for by in [Goes::Skip, Goes::Reading, Goes::File] {
+        let case = format!("{by:?}");
+        let ask = BetweenSubscriptions::Ask;
+        let mut hive = Hive::ordered("launch-over", Level::Enforce, "~/.claude", ask);
+        hive.uses(0x51, 98);
+        let (status, text) = hive.launches(None);
+        assert_eq!(status, 422, "{case}: {text}");
+        let item = hive.asked()[0];
+        hive.ticks();
+        assert_eq!(hive.gone(), [], "{case}: it still asks");
+
+        // A reading ends no question in its first five minutes.
+        let later = Duration::from_millis(360_000).expect("six minutes");
+        hive.played.clock.advance(later);
+        let cause = match by {
+            Goes::Skip => hive.skips(0x52, 12),
+            Goes::Reading => hive.resets_in(0x52, 98, 7 * RESETS_IN),
+            Goes::File => {
+                let between = BetweenSubscriptions::Auto;
+                hive.played.hubbed.hub.define_using(Using {
+                    between,
+                    ..Using::default()
+                });
+                hive.raised()
+            }
+        };
+        for _ in 0..2 {
+            hive.ticks();
+            assert_eq!(hive.gone(), [(item, cause)], "{case}: once, by its cause");
+        }
+        let (status, text) = hive.launches(None);
+        let (goes, again) = match by {
+            Goes::Skip => (422, 0),
+            Goes::Reading => (422, 1),
+            Goes::File => (202, 0),
+        };
+        assert_eq!(status, goes, "{case}: {text}");
+        assert_eq!(hive.asked().len(), 1 + again, "{case}: {text}");
     }
 }
 

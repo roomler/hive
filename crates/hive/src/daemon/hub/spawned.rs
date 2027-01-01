@@ -80,18 +80,17 @@ use hive_rules::list::asker::Asked;
 use hive_rules::list::record;
 use hive_store::contract::{Blobs, Entry, Scope};
 use hive_store::projections::cost::day::Zone;
-use hive_store::projections::limits::{Known as Listed, Limits};
 use hive_store::projections::tree::places::Place;
 
+use super::ordered::looked;
 use super::turn::Apart;
 use super::{
     Adapter, Arc, Clock, Cost, Data, Diagnostics, Entropy, Event, FoldedRead, Followers, Mark,
     Mutex, Named, NodeId, Project, Projected, Reader, Rows, Tested, Timestamp, Tree, Views, World,
     lock, one_of, projected, standing_tree,
 };
-use crate::accounts::known::{Known, Look};
+use crate::accounts::known::Known;
 use crate::accounts::launch::{OfOrder, Unread};
-use crate::accounts::skips::Skips;
 use crate::daemon::inbox::{self as items, Unwritten};
 use crate::daemon::placing::budgets::Told;
 use crate::daemon::placing::came::Came;
@@ -734,14 +733,12 @@ impl Spawned {
     /// The accounts file does not load.
     fn order(&self, inbox: &Inbox, now: Timestamp) -> Result<OfOrder, Unread> {
         let taken = &self.taken;
-        let followers = taken.followers.lock();
-        let listed = Listed {
-            accounts: &taken.world.accounts,
-            profiles: &taken.world.profiles,
-        };
-        let (limits, skips) = (one_of::<Limits>(&followers), one_of::<Skips>(&followers));
-        let look = Look::new(now, &taken.routing.using, listed, limits, skips);
-        let known = Known::at(&look, inbox);
+        let known = looked(
+            &taken.followers.lock(),
+            (&taken.world, &taken.routing),
+            now,
+            |look| Known::at(look, inbox),
+        );
         OfOrder::new(
             known,
             taken.routing.of_accounts.clone(),

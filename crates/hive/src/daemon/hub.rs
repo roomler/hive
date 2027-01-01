@@ -359,7 +359,7 @@ use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::waits::{self, Kind, Life, Said, Waits};
 use super::watch::{self, HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
-use crate::accounts::known::Shown as ShownAccounts;
+use crate::accounts::known::{Shown as ShownAccounts, over};
 use crate::accounts::last::Lasts;
 use crate::accounts::launch::OfFile;
 use crate::accounts::raise::raised;
@@ -2170,6 +2170,8 @@ struct Switched {
     withdrawn: Withdrawn,
     /// The send of the answers, which is told of each answer that a rule gives.
     sends: Option<Sends>,
+    /// What the job looks at the accounts by, for the items of their order.
+    ordered: ordered::ByOrder,
 }
 
 /// Raises an item of the inbox for each budget that the job of a hook wrote as reached, where the
@@ -2240,8 +2242,8 @@ fn secrets_told(
 /// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
 /// items that the writer's own copy of the inbox raises now, at the time of `around`, then the
 /// withdrawal of those about the requests of `refusal`, which the shim of the input refused, then
-/// what falls due, and then, where `by_tick` says that the job is the one of the tick, what the standing
-/// rules take, the last two at the time of the clock of the daemon, whatever time the hook of the job
+/// what falls due, and then, where `by_tick` says that the job is the one of the tick, the end of each item of the
+/// order of the accounts that asks nothing any more (`hub/ordered.rs`), and what the standing rules take, the last three at the time of the clock of the daemon, whatever time the hook of the job
 /// states. A rule goes by what was read for the tick, so no hook waits for that. Each goes through
 /// the ingest and catches the writer's views up after it, so that what falls due reads the items just
 /// raised, and no item that was just withdrawn expires or is taken by a rule. It gives what it appended,
@@ -2261,6 +2263,7 @@ fn inboxed<S: Store>(
         clock,
         withdrawn,
         sends,
+        ordered,
     }) = switched
     else {
         return Ok(Vec::new());
@@ -2340,6 +2343,16 @@ fn inboxed<S: Store>(
     let Some(looked) = by_tick else {
         return Ok(appended);
     };
+    // Behind what fell due, so that an item that expired is not closed a second time.
+    let over = (ordered.closes(&viewed.inbox, now, &words)).map_err(unwritten)?;
+    if !over.is_empty() {
+        appended.extend(
+            ingest
+                .take_given(over.into(), &viewed.tree, writer, around)
+                .map_err(not_taken)?,
+        );
+        viewed.catch_up(writer, view)?;
+    }
     let taken = items::rule_takes(
         &viewed.inbox,
         (standing, &viewed.tree),
@@ -3133,6 +3146,11 @@ where
             clock: Arc::clone(&self.clock),
             withdrawn: self.withdrawn.clone(),
             sends: self.sends.clone(),
+            ordered: ordered::ByOrder {
+                followers: self.projections_apart(),
+                world: Arc::clone(&self.world),
+                routing: Arc::clone(&self.routing),
+            },
         })
     }
 
@@ -8830,6 +8848,9 @@ where
             let falls = inbox.as_ref().is_some_and(|inbox| {
                 !hive_orch::inbox::due::due(items, now).is_empty()
                     || inbox.standing.is_due(items, tree_of(&followers), now)
+                    || ordered::looked(&followers, (&self.world, &self.routing), now, |look| {
+                        !over(look, items).is_empty()
+                    })
             });
             (guard, falls)
         };
@@ -10937,6 +10958,7 @@ mod fold;
 mod follow;
 mod let_go;
 pub(super) mod order;
+mod ordered;
 pub mod over;
 pub mod own;
 pub mod search;
