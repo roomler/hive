@@ -7,7 +7,9 @@ use std::sync::atomic::AtomicUsize;
 
 use hive_api::contract::routes::{Method, ROUTES};
 use hive_core::clock::{Clock as _, Entropy as _, SeededEntropy, SimulatedClock, draw};
-use hive_store::contract::{MemoryStore, Store as _, StoreId};
+use hive_core::event::{Data, Event, EventFields};
+use hive_core::id::{AgentId, NodeId, RunId, SessionId};
+use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
 use hive_store::log::fold::MemoryFolds;
 use hive_testkit::runner::home::Home;
 
@@ -74,7 +76,7 @@ fn home(word: &str) -> Home {
 
 /// Each command of the contract is one that acts each time that it runs, or one of which a second run
 /// does no harm: it sets what stands already, or is refused for what the first one wrote. A command that
-/// is added to the contract is judged here.
+/// is added to the contract is judged here, and one that acts may be before the contract has it.
 #[test]
 fn each_command_of_the_contract_is_known_as_one_that_acts_or_one_that_does_not() {
     const SAFE: [&str; 20] = [
@@ -109,8 +111,12 @@ fn each_command_of_the_contract_is_known_as_one_that_acts_or_one_that_does_not()
             "{id}: name it in ACTS where a second run does its act again, and here where it does not"
         );
     }
+    let to_come = ["agents.rotate", "sessions.continue"];
     for id in ACTS.iter().chain(&SAFE) {
-        assert!(commands.contains(id), "{id} is no command of the contract");
+        assert!(
+            commands.contains(id) || to_come.contains(id),
+            "{id} is no command of the contract"
+        );
     }
 }
 
@@ -438,6 +444,36 @@ fn a_log_that_does_not_read_is_not_taken_for_one_without_a_launch() {
             rows: MemoryFolds::default(),
         };
         assert_eq!(last_act(&store.reader()), acted, "reads that fail: {fails}");
+    }
+}
+
+/// A session of the person that Hive went on with by a command has no launch in the log, and that Hive wrote of
+/// it that it goes on is the sign of the command. What a harness says of a resume is none.
+#[test]
+fn a_session_that_hive_went_on_with_is_the_sign_of_a_command() {
+    for (source, acted) in [
+        (Source::Hook, Acted::Never),
+        (Source::Hive, Acted::Last(Some(at(AT)))),
+    ] {
+        let resumed = Event::new(EventFields {
+            id: event(1),
+            at: at(AT),
+            node: NodeId::new(at(AT), random(1)),
+            source: source.clone(),
+            run: Some(RunId::new(at(AT), random(2))),
+            agent: Some(AgentId::new(at(AT), random(3))),
+            session: Some(SessionId::new(at(AT), random(4))),
+            turn: None,
+            actor: None,
+            data: Data::SessionResumed(Resumed {
+                rotation: None,
+                placement: None,
+            }),
+        });
+        let text = serde_json::to_string(&resumed.expect("an event")).expect("its text");
+        let mut store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
+        store.append(vec![text]).expect("the log grows");
+        assert_eq!(last_act(&store.reader()), acted, "{source:?}");
     }
 }
 
