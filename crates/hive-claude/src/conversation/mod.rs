@@ -12,6 +12,7 @@
 //! | `user`, its results of calls | the result, and each image in it, of the tool |
 //! | `user`, its text and its images | the words, of the one whom the line names |
 //! | `user` with `isCompactSummary` | the compaction, with its summary |
+//! | `user` of a command that the harness ran by itself | the command and what it printed, without the marks around them (`commanded.rs`) |
 //! | `system`, `compact_boundary` | the compaction, with what started it |
 //! | `system`, `local_command` | what a command printed, of the harness, or the command as it was typed, of nobody named |
 //! | `system`, `stop_hook_summary` | what the hooks said at the end of a turn, or passed where they said nothing |
@@ -49,6 +50,7 @@ use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+mod commanded;
 mod handed;
 mod title;
 
@@ -185,8 +187,10 @@ const READ: &[&str] = &[
     "preventedContinuation",
     "prompt",
     "rendered",
+    "repeatsCompactSummary",
     "requestId",
     "role",
+    "rowSource",
     "source",
     "source_uuid",
     "stopReason",
@@ -413,6 +417,9 @@ fn answer(kind: &str, block: &Fields<'_>) -> Option<What> {
 }
 
 fn user(fields: &Fields<'_>, whose: Whose) -> Option<Line> {
+    if let Some(line) = commanded::user(fields, whose) {
+        return Some(line);
+    }
     let summary = is(fields, "isCompactSummary", "true");
     let giver = if summary {
         By::Harness
@@ -590,10 +597,12 @@ fn system(fields: &Fields<'_>) -> Option<Line> {
         "local_command" => {
             // The line of what a command printed holds the record of its run. The line of the command
             // as it was typed holds none, and nor does it say who typed it.
-            if is_absent(fields, "commandRun") {
+            let content = string(fields, "content")?;
+            let (text, is_printed) = commanded::system(&content).unwrap_or((content, false));
+            if !is_printed && is_absent(fields, "commandRun") {
                 by = By::Unstated;
             }
-            vec![What::Words(Raw::new(string(fields, "content")?))]
+            vec![What::Words(Raw::new(text))]
         }
         "stop_hook_summary" => {
             let mut said = texts(fields, "hookErrors");
