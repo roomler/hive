@@ -53,7 +53,7 @@ A recipe line is one program with its arguments, so the same line runs under `sh
 | `plan/` | the build plan as data and scripts, and the ownership map |
 | `docs/`, [`GLOSSARY.md`](GLOSSARY.md) | the design, and the words it uses |
 
-Every crate and every module that a block will fill is already there, empty. Each module is a folder with a `mod.rs`. The folder belongs to one block, or to blocks that hold it in turn, one after the other. A block writes its code into its own folders.
+Every crate and every module that a block will fill is already there, empty. Each module is a folder with a `mod.rs`. A module that grows out of a single file may keep that file, with the folder of its name beside it, where the map gives both to the same block. The folder belongs to one block, or to blocks that hold it in turn, one after the other. A block writes its code into its own folders.
 
 Where several blocks fill one folder, the file that names their modules is shared among the blocks of that crate: the root of the crate, `src/lib.rs`, or the `mod.rs` of the folder. A block adds the lines of its own module there. Two blocks of one crate therefore meet in no file but those and the manifest of the crate.
 

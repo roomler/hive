@@ -1090,13 +1090,19 @@ export function lint(map, world) {
     }
     // A shared file that is named has to be there. A block's file may still be to come.
     if (r.kind === "shared" && !r.glob && !r.body.includes("*") && !files.has(r.pattern)) problems.add(`${r.pattern} is shared, and there is no such file`);
-    // A module that the map gives to a block is a folder with a mod.rs, named in the module above it.
-    // That is what keeps two blocks of one crate out of the same file.
+    // A module that the map gives to a block is a folder with a mod.rs, or with a file of its name
+    // beside it, named in the module above it. That is what keeps two blocks of one crate out of the
+    // same file.
     if (r.kind !== "block" || !r.glob || top !== "crates" || src !== "src" || !mods.length || r.body.includes("*")) continue;
+    const rootOf = (n) => {
+      if (n === 0) return `crates/${crate}/src/lib.rs`;
+      const dir = `crates/${crate}/src/${mods.slice(0, n).join("/")}`;
+      return !files.has(`${dir}/mod.rs`) && files.has(`${dir}.rs`) ? `${dir}.rs` : `${dir}/mod.rs`;
+    };
     for (let n = 1; n <= mods.length; n++) {
       const dir = `crates/${crate}/src/${mods.slice(0, n).join("/")}`;
-      const parent = n === 1 ? `crates/${crate}/src/lib.rs` : `crates/${crate}/src/${mods.slice(0, n - 1).join("/")}/mod.rs`;
-      if (!files.has(`${dir}/mod.rs`)) {
+      const [parent, root] = [rootOf(n - 1), rootOf(n)];
+      if (!files.has(root)) {
         problems.add(`${dir}/mod.rs is missing: the map gives that folder to a block`);
         continue;
       }
@@ -1105,7 +1111,12 @@ export function lint(map, world) {
       if (text === null || !named.test(text)) problems.add(`${parent} does not name the module ${mods[n - 1]}`);
       // A block plugs its module in where the module is named. So the file that names it is shared,
       // or it belongs to the block of the module.
-      const below = ownerOf(map, `${dir}/mod.rs`);
+      const below = ownerOf(map, root);
+      // The file beside the folder is one module with it, so the two have one owner.
+      if (n === mods.length && root === `${dir}.rs` && !(below.kind === "block" && [...below.blocks].sort().join() === [...r.blocks].sort().join())) {
+        problems.add(`${root} is one module with the folder beside it, which belongs to ${r.blocks.join(" and ")}. The two have one owner`);
+        continue;
+      }
       const above = ownerOf(map, parent);
       if (below.kind === "block" && above.kind === "block" && !below.blocks.every((id) => above.blocks.includes(id))) {
         problems.add(`${parent} belongs to ${above.blocks.join(" and ")} and names the module ${mods[n - 1]} of ${below.blocks.join(" and ")}. A file that names the module of another block has to be shared`);

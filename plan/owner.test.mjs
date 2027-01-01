@@ -822,6 +822,26 @@ test("a file that names the module of another block has to be shared", () => {
   assert.deepEqual(lint(own, world({ before: { ...BEFORE } })), []);
 });
 
+test("a module may be a file beside its folder, where the two have one owner", () => {
+  const text = (blocks) => `scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml", "crates/s/src/lib.rs"]\n[blocks]\n${blocks}\n`;
+  const files = { "Cargo.toml": ROOT, "crates/s/Cargo.toml": manifest("s"), "crates/s/src/lib.rs": "pub mod views;\n", "crates/s/src/views.rs": "mod tree;\n", "crates/s/src/views/tree.rs": "" };
+  const w = (f) => ({ blocks: [{ id: "B01" }, { id: "B02" }], before: (id) => (id === "B02" ? ["B01"] : []), files: Object.keys(f), read: (p) => (p in f ? f[p] : null) });
+  const one = parseMap(text('B01 = ["Cargo.toml", "crates/s/src/views.rs", "crates/s/src/views/**"]\nB02 = ["b/**"]'));
+  assert.deepEqual(lint(one, w(files)), []);
+  // It has to be named above, as the other form has.
+  assert.match(lint(one, w({ ...files, "crates/s/src/lib.rs": "" })).join("\n"), /crates\/s\/src\/lib\.rs does not name the module views/);
+  // Without either of the two there is no module.
+  const { "crates/s/src/views.rs": _, ...none } = files;
+  assert.match(lint(one, w(none)).join("\n"), /crates\/s\/src\/views\/mod\.rs is missing/);
+  // Two blocks would be in one module.
+  const two = parseMap(text('B01 = ["Cargo.toml", "crates/s/src/views/**"]\nB02 = ["crates/s/src/views.rs"]'));
+  assert.match(lint(two, w(files)).join("\n"), /crates\/s\/src\/views\.rs is one module with the folder beside it, which belongs to B01\. The two have one owner/);
+  // A folder within it is named in the file, and not in a mod.rs that is not there.
+  const deep = parseMap(text('B01 = ["Cargo.toml", "crates/s/src/views.rs", "crates/s/src/views/**", "crates/s/src/views/tree/**"]\nB02 = ["b/**"]'));
+  assert.deepEqual(lint(deep, w(files)), []);
+  assert.match(lint(deep, w({ ...files, "crates/s/src/views.rs": "" })).join("\n"), /crates\/s\/src\/views\.rs does not name the module tree/);
+});
+
 test("a module deep in a crate has to be named at every level above it", () => {
   const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml", "crates/s/src/lib.rs", "crates/s/src/views/mod.rs"]\n[blocks]\nB01 = ["Cargo.toml", "crates/s/src/views/tree/**"]\n`);
   const files = { "Cargo.toml": ROOT, "crates/s/Cargo.toml": manifest("s"), "crates/s/src/lib.rs": "pub mod views;\n", "crates/s/src/views/mod.rs": "pub mod tree;\n", "crates/s/src/views/tree/mod.rs": "" };
