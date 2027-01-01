@@ -48,9 +48,17 @@ impl Question {
     pub fn item(&self, name: &dyn Fn(hive_core::id::AccountId) -> String) -> Item {
         let left = name(self.used_up);
         let window = match &self.window {
-            LimitWindow::FiveHour {} => "five-hour window".to_owned(),
-            LimitWindow::Weekly {} => "weekly window".to_owned(),
-            LimitWindow::Reported { name } => format!("window {name}"),
+            Some(LimitWindow::FiveHour {}) => "five-hour window".to_owned(),
+            Some(LimitWindow::Weekly {}) => "weekly window".to_owned(),
+            Some(LimitWindow::Reported { name }) => format!("window {name}"),
+            None => "budget".to_owned(),
+        };
+        let (is, ends) = match &self.window {
+            Some(_) => ("is used up", "that window resets"),
+            None => (
+                "leaves too little for this work",
+                "the day of that budget ends",
+            ),
         };
         // Work may start before the reset where the order has nothing left: a skip ends, or the person adds
         // an account.
@@ -63,18 +71,19 @@ impl Question {
             Some(_) => format!("resets{latest}"),
             None => format!("is read with room again{latest}"),
         };
-        let waits = (
-            "wait".to_owned(),
-            format!("The work waits until the {window} of {left} {until}."),
-        );
+        let waits = match &self.window {
+            Some(_) => format!("The work waits until the {window} of {left} {until}."),
+            None => format!("The work waits until {ends}, or until you change the budget."),
+        };
+        let waits = ("wait".to_owned(), waits);
         let (question, options, recommended) = match self.move_to.map(name) {
             Some(next) => (
-                format!("The {window} of {left} is used up. Continue on {next}, or wait?"),
+                format!("The {window} of {left} {is}. Continue on {next}, or wait?"),
                 vec![
                     (
                         format!("continue on {next}"),
                         format!(
-                            "New sessions start on {next}, and the agents that have to leave {left} move there, until that window resets."
+                            "New sessions start on {next}, and the agents that have to leave {left} move there, until {ends}."
                         ),
                     ),
                     waits,
@@ -104,7 +113,7 @@ impl Question {
             kind: NeedsYouKind::Limit {
                 used_up: Some(listed(self.used_up)),
                 move_to: self.move_to.map(listed),
-                window: Some(self.window.clone()),
+                window: self.window.clone(),
             },
             question,
             options,
@@ -115,7 +124,8 @@ impl Question {
 }
 
 /// The question that an item of the log put to the person, or `None` where it is no item of
-/// [`Question::item`]: one of another kind, or one that names no listed account or no window.
+/// [`Question::item`]: one of another kind, or one that names no listed account. One that names no
+/// window asks about the budget of an account, and only about a step.
 ///
 /// `option` is the place of the option of the answer in force, or `None` while the item is open.
 /// An option that the item does not have is no answer. An answer in the person's own words has no
@@ -126,7 +136,7 @@ pub fn asked(kind: &NeedsYouKind, option: Option<u32>, until: Option<Timestamp>)
     let NeedsYouKind::Limit {
         used_up: Some(AccountRef::Listed { account: used_up }),
         move_to,
-        window: Some(window),
+        window,
     } = kind
     else {
         return None;
@@ -136,6 +146,9 @@ pub fn asked(kind: &NeedsYouKind, option: Option<u32>, until: Option<Timestamp>)
         Some(AccountRef::Listed { account }) => Some(*account),
         Some(AccountRef::Fingerprint { .. }) => return None,
     };
+    if window.is_none() && move_to.is_none() {
+        return None;
+    }
     let answer = match (move_to, option) {
         (Some(_), Some(CONTINUE)) => Some(Answer::Continue),
         (Some(_), Some(WAIT)) | (None, Some(WAIT_FOR_ALL)) => Some(Answer::Wait),

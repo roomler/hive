@@ -3,6 +3,7 @@
 //! and the answers as events, and a simulated week. Nothing here calls a model or reads a login: a
 //! reading is an event, as the status line of a harness gives it.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,21 +11,24 @@ use hive::accounts::command::{Asks, Job, Work, set, skip};
 use hive::accounts::file::{self, Unwritten};
 use hive::accounts::known::{Known, Look, ReadsOfLook, over};
 use hive::accounts::last::Lasts;
+use hive::accounts::launch::{OfFile, OfOrder, UNLISTED, Unread};
 use hive::accounts::raise::{closed, raised};
 use hive::accounts::skips::Skips;
 use hive::daemon::inbox::Around;
+use hive::daemon::placing::launch::Listed as _;
 use hive::daemon::served::{Decided as Done, OverStore};
+use hive::enforce::launch::ByBudget;
 use hive::setup::claude::files::{Files, Held, NotHeld, OsFiles, Rights};
 use hive_api::contract::account_order::{OrderBody, SkipBody};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::views::AccountState;
 use hive_api::server::problem;
-use hive_core::account::{Limit, LimitReading, LimitWindow, Share};
+use hive_core::account::{Account, Limit, LimitReading, LimitWindow, Share};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock as _, Draw, SeededEntropy, SimulatedClock};
 use hive_core::event::account::{Reordered, SkipSet};
 use hive_core::event::needs::{Answered, Expired};
-use hive_core::event::placement::Decided;
+use hive_core::event::placement::{Decided, Level};
 use hive_core::event::session::StatusRead;
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::id::{
@@ -33,7 +37,7 @@ use hive_core::id::{
 use hive_core::name::{HarnessName, RunName};
 use hive_core::needs::NeedsYouKind;
 use hive_core::place::Folder;
-use hive_core::placement::AccountRef;
+use hive_core::placement::{AccountRef, AccountSource};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::due::{Due, due};
 use hive_orch::inbox::item::State;
@@ -88,6 +92,20 @@ struct World {
     last: Option<EventId>,
     /// The texts of the events that the test wrote.
     log: Vec<String>,
+}
+
+/// The order for a launch on the node of the test, of an accounts file that loads.
+fn ordered(known: Known, file: OfFile) -> OfOrder {
+    OfOrder::new(known, file, node(), harness()).unwrap_or_else(|Unread(words)| panic!("{words}"))
+}
+
+/// An account that its own budget leaves out, until a minute of the test.
+fn by_budget(id: &str, until: Option<i64>, reached: bool) -> ByBudget {
+    ByBudget {
+        account: account(id),
+        until: until.map(at),
+        reached,
+    }
 }
 
 impl World {
@@ -407,6 +425,31 @@ impl World {
             .order(profiled, &|_| true, |order| ask(order, now))
     }
 
+    /// The order for a launch on the node of the test.
+    fn of_launch(&self) -> OfOrder {
+        let file = accounts::of(&self.snapshot).unwrap_or_else(|| panic!("the file"));
+        let person = Path::new(PERSONS);
+        let file = OfFile::of(file, &harness(), Some(person), &|_| None);
+        ordered(self.known(), file)
+    }
+
+    /// The accounts on which a launch may start now, in the order in which the router takes them, where the
+    /// project may use those of `allowed`.
+    fn may_start_on(&self, allowed: &[&str]) -> Vec<AccountId> {
+        let now = self.clock.now();
+        let may = |one: &Account| allowed.iter().any(|id| account(id) == one.id);
+        let states = self.of_launch().states(now, &may);
+        assert_eq!(
+            states.len(),
+            3,
+            "each account of the order stands there once"
+        );
+        (states.iter())
+            .filter(|state| state.headroom.left_at(now) && !state.profiles.is_empty())
+            .map(|state| state.account)
+            .collect()
+    }
+
     fn known(&self) -> Known {
         self.looks(Known::at)
     }
@@ -515,6 +558,13 @@ fn person() -> Actor {
 
 fn node() -> NodeId {
     NODE.parse().unwrap_or_else(|_| panic!("a node"))
+}
+
+/// The folder of the person of a launch.
+const PERSONS: &str = "/home/someone";
+
+fn harness() -> HarnessName {
+    ("claude-code".parse()).unwrap_or_else(|_| panic!("a harness"))
 }
 
 const FIVE: LimitWindow = LimitWindow::FiveHour {};
@@ -3367,5 +3417,1087 @@ impl Writer for Full {
 
     fn claim(&mut self, _: ProjectId, _: &RunName, _: RunId) -> Result<Claim, StoreError> {
         panic!("a command on the accounts names no run")
+    }
+}
+
+/// A launch starts on the first account with room, and asks once before it leaves a subscription that is used
+/// up for another one. It starts on that one after the yes alone, and on the first again after the reset.
+#[test]
+fn a_launch_takes_the_order_as_the_person_set_it() {
+    let all = [FIRST, SECOND, PAID];
+    let mut world = World::new("orders-launch", "between_subscriptions = \"ask\"");
+    assert_eq!(world.may_start_on(&all)[0], account(FIRST));
+    let launch = world.of_launch();
+    assert_eq!(launch.asks(at(0), &|_| true), None);
+
+    // Past the share for new sessions and below the one from which on an agent leaves.
+    world.now(10).reads(FIRST, FIVE, 92, 200);
+    let question = (world.of_launch().asks(at(10), &|_| true))
+        .unwrap_or_else(|| panic!("the step to the second is asked about"));
+    assert_eq!(question.used_up, account(FIRST));
+    assert_eq!(question.move_to, Some(account(SECOND)));
+    world.raises(&question);
+    assert_eq!(
+        world.of_launch().asks(at(10), &|_| true),
+        None,
+        "it is asked once"
+    );
+    assert_eq!(world.may_start_on(&all), [account(FIRST)]);
+
+    // Used up whole, and nobody has answered: no launch starts anywhere.
+    world.now(20).reads(FIRST, FIVE, 98, 200);
+    assert_eq!(world.may_start_on(&all), []);
+    let refused = (world.of_launch().refuses(at(20), &|_| true))
+        .unwrap_or_else(|| panic!("no account takes it"));
+    for says in [
+        format!("the account first-max is used up until {}", at(200)),
+        "the account second-max takes no work of the account first-max, which is used up, without your yes".to_owned(),
+        "which hive inbox shows".to_owned(),
+    ] {
+        assert!(refused.contains(&says), "{says}: {refused}");
+    }
+    world.answers(CONTINUE);
+    assert_eq!(world.of_launch().refuses(at(20), &|_| true), None);
+    assert_eq!(world.may_start_on(&all)[0], account(SECOND));
+    world.now(201);
+    assert_eq!(world.may_start_on(&all)[0], account(FIRST));
+}
+
+/// A launch asks nothing about an account that its project may not use, and a skipped account takes none.
+#[test]
+fn a_launch_goes_by_the_project_and_by_the_skips() {
+    let mut world = World::new("orders-launch-allowed", "between_subscriptions = \"ask\"");
+    world.reads(FIRST, FIVE, 98, 200);
+    let paid_alone = |one: &Account| one.id == account(PAID);
+    assert_eq!(world.of_launch().asks(at(0), &paid_alone), None);
+    world.skips(SECOND, true, None);
+    let question = world.of_launch().asks(at(0), &|_| true);
+    assert_eq!(
+        question, None,
+        "the step leads past the skipped one to the paid one"
+    );
+    assert!(
+        !world
+            .may_start_on(&[FIRST, SECOND, PAID])
+            .contains(&account(SECOND))
+    );
+}
+
+/// An account without a profile of the harness on this node takes no launch, and is none of the person's here.
+#[test]
+fn a_launch_starts_on_no_account_without_a_profile_here() {
+    let mut world = World::new("orders-launch-profile", "between_subscriptions = \"auto\"");
+    let of = |id: &str| AccountRef::Listed {
+        account: account(id),
+    };
+    assert!(world.of_launch().is_own(&of(FIRST)));
+    world.rewrites(&|text| {
+        text.replace(
+            "  harness = \"claude-code\"\n  config_dir = \"~/.first-max\"",
+            "  harness = \"another\"\n  config_dir = \"~/.first-max\"",
+        )
+    });
+    let launch = world.of_launch();
+    assert_eq!(launch.source(), AccountSource::Priority {});
+    assert!(!launch.is_own(&of(FIRST)) && launch.is_own(&of(SECOND)));
+    let states = launch.states(at(0), &|_| true);
+    let first = states.iter().find(|state| state.account == account(FIRST));
+    assert!(first.is_some_and(|state| state.profiles.is_empty()));
+    assert_eq!(
+        world.may_start_on(&[FIRST, SECOND, PAID])[0],
+        account(SECOND)
+    );
+}
+
+/// Once accounts are listed the list decides, so a refusal says where none of them names the default profile, with
+/// the lines that bring it in, which the file takes as they are. Without a list nothing is refused.
+#[test]
+fn a_refused_launch_says_how_the_default_profile_comes_into_the_list() {
+    let mut world = World::new("orders-launch-default", "between_subscriptions = \"ask\"");
+    let nobody = |_: &Account| false;
+    let refused = world.of_launch().refuses(at(0), &nobody);
+    let refused = refused.unwrap_or_else(|| panic!("the project may use none"));
+    assert!(
+        refused.contains("accounts.toml") && refused.ends_with(UNLISTED),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("the account first-max is none that the project may use"),
+        "{refused}"
+    );
+
+    let (_, lines) = UNLISTED
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("the lines"));
+    world.rewrites(&|text| format!("{text}\n{lines}"));
+    let refused = world.of_launch().refuses(at(0), &nobody);
+    let refused = refused.unwrap_or_else(|| panic!("the project may use none"));
+    assert!(!refused.contains("default profile"), "{refused}");
+
+    let none = OfFile::of(
+        &accounts::Accounts::default(),
+        &harness(),
+        Some(Path::new(PERSONS)),
+        &|_| None,
+    );
+    assert!(!none.lacks_the_default());
+    let launch = ordered(world.known(), none);
+    assert_eq!(launch.refuses(at(0), &nobody), None);
+    assert!(launch.states(at(0), &|_| true).is_empty());
+}
+
+/// A list may name the default profile through a link or in another case: the folders to which the two paths lead say
+/// whether it does, and the text of the paths only where one leads to none.
+#[test]
+fn a_list_names_the_default_profile_by_the_folder_to_which_its_path_leads() {
+    let mut world = World::new("orders-launch-linked", "between_subscriptions = \"ask\"");
+    let (_, lines) = UNLISTED
+        .split_once("\n\n")
+        .unwrap_or_else(|| panic!("the lines"));
+    world.rewrites(&|text| format!("{text}\n{}", lines.replace("~/.claude", "~/linked")));
+    let lacks = |leads: &dyn Fn(&Folder) -> Option<Folder>| {
+        let file = accounts::of(&world.snapshot).unwrap_or_else(|| panic!("the file"));
+        let person = Some(Path::new(PERSONS));
+        OfFile::of(file, &harness(), person, leads).lacks_the_default()
+    };
+    let to = |text: &str| Folder::new(text.to_owned()).ok();
+    let linked = |folder: &Folder| match folder.as_str() {
+        text if text.ends_with("linked") || text.ends_with(".claude") => to("/real/profile"),
+        text => to(text),
+    };
+    assert!(!lacks(&linked), "both lead to one folder");
+    assert!(lacks(&|folder| to(folder.as_str())), "they lead to two");
+    assert!(lacks(&|_| None), "neither leads anywhere");
+}
+
+/// A file that never loaded is not one that lists no account, and an account without a profile of the harness here is
+/// named, for the command that shows the order.
+#[test]
+fn an_accounts_file_that_does_not_load_is_not_one_that_lists_nobody() {
+    let world = World::new("orders-launch-unread", "between_subscriptions = \"ask\"");
+    let file = world.home.folder().join("accounts.toml");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{error}"));
+    let read = |text: &str| {
+        std::fs::write(&file, text).unwrap_or_else(|error| panic!("{error}"));
+        let root = Root::Home(world.home.folder().to_owned());
+        let snapshot = load(&every(), &[root], &Disk);
+        let person = Some(Path::new(PERSONS));
+        OfFile::read(&snapshot, &harness(), person, &|_| None)
+    };
+    assert_eq!(read(&text).does_not_load(), None);
+    assert!(read(&text).without_a_profile().is_empty());
+    let broken = read(&format!("{text}\nnonsense = = 1\n"));
+    let says = broken.does_not_load();
+    let says = says.unwrap_or_else(|| panic!("nobody knows which accounts it lists"));
+    assert!(says.contains("accounts.toml does not load"), "{says}");
+    assert!(!broken.lacks_the_default(), "nobody knows that");
+    // So no launch gets an order from it, and none takes an empty list for the default profile.
+    let order = OfOrder::new(world.known(), broken.clone(), node(), harness());
+    assert!(matches!(order, Err(Unread(words)) if words == says));
+    // Another file of the same name is not it: of the landscapes, and one that a repository may not have.
+    let folder = world.home.folder().join("landscapes");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|error| panic!("{error}"));
+    std::fs::write(folder.join("accounts.toml"), "nonsense = = 1\n")
+        .unwrap_or_else(|error| panic!("{error}"));
+    std::fs::remove_file(&file).unwrap_or_else(|error| panic!("{error}"));
+    let checkout = world.home.folder().join("acme");
+    std::fs::create_dir_all(checkout.join(".hive")).unwrap_or_else(|error| panic!("{error}"));
+    std::fs::write(checkout.join(".hive").join("accounts.toml"), &text)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let home = Root::Home(world.home.folder().to_owned());
+    let snapshot = load(&every(), &[home, Root::Repository(checkout)], &Disk);
+    let refused = |name: &str| {
+        let mut all = snapshot.problems().iter();
+        all.any(|one| one.file.contains(name) && one.file.contains("accounts.toml"))
+    };
+    assert!(
+        refused("landscapes") && refused(".hive"),
+        "{:?}",
+        snapshot.problems()
+    );
+    let person = Some(Path::new(PERSONS));
+    let none = OfFile::read(&snapshot, &harness(), person, &|_| None);
+    assert_eq!(none.does_not_load(), None);
+    assert_eq!(read("").does_not_load(), None);
+    let of_another = read(&text.replacen("claude-code", "codex", 1));
+    assert_eq!(of_another.without_a_profile(), ["metered"]);
+}
+
+/// A budget of an account is no yes to the other subscription: a launch that it keeps from the first one is asked about
+/// as one that a limit keeps from it, the answer holds for the day of the budget, and the setting is the later word.
+#[test]
+fn a_launch_that_a_budget_keeps_from_an_account_asks_before_another_subscription() {
+    let all = |_: &Account| true;
+    let spent = [by_budget(FIRST, Some(900), true)];
+    // Enforcement leaves the first one out, which keeps its headroom in the list.
+    let goes = |world: &World| -> Option<AccountId> {
+        let now = world.clock.now();
+        let order = world.of_launch().beside(Level::Enforce, &spent);
+        let states = order.states(now, &all);
+        let mut open = states
+            .iter()
+            .filter(|one| one.headroom.left_at(now))
+            .map(|one| one.account);
+        assert_eq!(open.next(), Some(account(FIRST)));
+        open.next()
+    };
+    let over = |world: &World| world.of_launch().beside(Level::Enforce, &spent);
+    for answer in [None, Some(WAIT), Some(CONTINUE)] {
+        let mut world = World::new("orders-budget", FILE);
+        world.reads(FIRST, FIVE, 10, 240);
+        assert_eq!(goes(&world), None, "{answer:?}");
+        let (order, now) = (over(&world), world.clock.now());
+        let question = order.asks(now, &all).unwrap_or_else(|| panic!("asked"));
+        world.raises(&question);
+        assert_eq!(over(&world).asks(now, &all), None, "once");
+        let words = over(&world).held_by_a_budget(now, &all);
+        let words = words.unwrap_or_else(|| panic!("words"));
+        assert!(words.contains("which its budget leaves out"), "{answer:?}");
+        if let Some(choice) = answer {
+            world.answers(choice);
+        }
+        let yes = (answer == Some(CONTINUE)).then(|| account(SECOND));
+        world.now(899);
+        assert_eq!((world.withdraws(), goes(&world)), (0, yes), "{answer:?}");
+        // An account that no budget leaves out takes the launch whatever was answered.
+        assert_eq!(world.starts(), Some(account(FIRST)), "{answer:?}");
+        world.edits(&[("\"ask\"", "\"never\"")]);
+        assert_eq!(goes(&world), (answer != Some(WAIT)).then(|| account(PAID)));
+        world.edits(&[("\"never\"", "\"ask\"")]);
+        // The next day is asked about anew.
+        world.now(900);
+        assert_eq!(world.expires(), usize::from(answer.is_none()));
+        let next = by_budget(FIRST, Some(2_340), true);
+        let order = world.of_launch().beside(Level::Enforce, &[next]);
+        let asks = order.asks(world.clock.now(), &all);
+        assert_eq!(asks.and_then(|one| one.until), Some(at(2_340)));
+    }
+}
+
+/// What a launch passed over is said with it: an account on which no session can start, one without a profile here, and
+/// one that its budget leaves out, and none that is used up, which the order shows. The decision names the strategy.
+#[test]
+fn a_launch_says_which_accounts_it_passed_over_and_by_which_strategy() {
+    let all = |_: &Account| true;
+    let mut world = World::new("orders-launch-passed", "between_subscriptions = \"auto\"");
+    let why = "starts no session, since its folder is not there";
+    let cannot = BTreeMap::from([(account(FIRST), why.to_owned())]);
+    let order = world.of_launch().without(cannot.clone());
+    let says = |order: &OfOrder, on| order.passes_over(account(on), at(0), &all);
+    let first =
+        "In your order the session starts on the account second-max: the account first-max ";
+    assert_eq!(says(&order, SECOND), Some(format!("{first}{why}.")));
+    assert_eq!(
+        says(&order, PAID),
+        None,
+        "the order would have it on the second"
+    );
+    let states = order.states(at(0), &all);
+    assert!(states[0].profiles.is_empty() && !states[1].profiles.is_empty());
+    let none = |one: &Account| one.id == account(FIRST);
+    let refused = order
+        .refuses(at(0), &none)
+        .unwrap_or_else(|| panic!("no account takes it"));
+    assert!(
+        refused.contains(&format!("the account first-max {why}")),
+        "{refused}"
+    );
+
+    let spent = [by_budget(FIRST, Some(900), true)];
+    let order = world.of_launch().beside(Level::Enforce, &spent);
+    assert_eq!(
+        says(&order, SECOND),
+        Some(format!("{first}is left out by its budget."))
+    );
+    world.reads(FIRST, FIVE, 98, 200);
+    assert_eq!(says(&world.of_launch(), SECOND), None);
+    world.rewrites(&|text| {
+        text.replace(
+            "  harness = \"claude-code\"\n  config_dir = \"~/.first-max\"",
+            "  harness = \"another\"\n  config_dir = \"~/.first-max\"",
+        )
+    });
+    let why = "has no profile of Claude Code on this node.";
+    assert_eq!(
+        says(&world.of_launch(), SECOND),
+        Some(format!("{first}{why}"))
+    );
+
+    assert_eq!(world.of_launch().source(), AccountSource::Priority {});
+    world.edits(&[("[use]", "[use]\nstrategy = \"most-headroom\"")]);
+    assert_eq!(world.of_launch().source(), AccountSource::MostHeadroom {});
+}
+
+/// The words beside the refusal of a budget speak of that budget alone: a step that is held since another account is used
+/// up is none of its doing. Where the next day is not what helps nobody is asked, and the words do not say so.
+#[test]
+fn the_words_beside_the_refusal_of_a_budget_name_the_steps_that_it_holds() {
+    let all = |_: &Account| true;
+    let without_the_paid = |one: &Account| one.id != account(PAID);
+    let held = |between: &str, used_up: bool, until| {
+        let rules = format!("between_subscriptions = \"{between}\"");
+        let mut world = World::new("orders-launch-beside", &rules);
+        if used_up {
+            world.reads(FIRST, FIVE, 98, 200);
+        }
+        let of = if used_up { PAID } else { FIRST };
+        let order = (world.of_launch()).beside(Level::Enforce, &[by_budget(of, until, true)]);
+        let allowed: &dyn Fn(&Account) -> bool = if used_up { &all } else { &without_the_paid };
+        order.held_by_a_budget(at(0), allowed)
+    };
+    let day = Some(900);
+    for between in ["never", "ask"] {
+        assert_eq!(
+            held(between, true, day),
+            None,
+            "{between}: the limit holds it"
+        );
+        let says = held(between, false, day).unwrap_or_else(|| panic!("{between}"));
+        assert!(
+            says.contains("the account second-max takes no work"),
+            "{between}"
+        );
+        assert_eq!(
+            says.contains("Hive asks you"),
+            between == "ask",
+            "{between}"
+        );
+        let says = held(between, false, None).unwrap_or_else(|| panic!("{between}"));
+        assert!(!says.contains("Hive asks you"), "{between}");
+    }
+    assert_eq!(held("auto", false, day), None);
+    let mut world = World::new("orders-launch-waits", "between_subscriptions = \"ask\"");
+    // Nobody is asked about a budget that ends at no known time, and the refusal promises no question.
+    let order = (world.of_launch()).beside(Level::Enforce, &[by_budget(FIRST, None, true)]);
+    let says = order.refuses(at(0), &without_the_paid);
+    let says = says.unwrap_or_else(|| panic!("no account takes it"));
+    assert!(!says.contains("Hive asks you"), "{says}");
+    // The question is promised until the person answered it. An answer to wait is said as one that holds.
+    for waits in [false, true] {
+        let order = (world.of_launch()).beside(Level::Enforce, &[by_budget(FIRST, day, true)]);
+        let says = order.held_by_a_budget(at(0), &without_the_paid);
+        let says = says.unwrap_or_else(|| panic!("the step is held"));
+        assert_eq!(says.contains("Hive asks you"), !waits, "{waits}");
+        let until = format!(
+            "so it stays held. You can launch this again from {} on.",
+            at(900)
+        );
+        assert_eq!(says.ends_with(&until), waits, "{waits}");
+        if let Some(question) = order.asks(at(0), &without_the_paid) {
+            world.raises(&question);
+            world.answers(WAIT);
+        }
+    }
+}
+
+/// Two accounts whose profiles lead to one folder have one login. It counts for the first of them, as the key of the
+/// profile does, so no launch is placed on the second, and the refusal names the first.
+#[test]
+fn of_two_accounts_with_one_folder_the_first_alone_takes_a_launch() {
+    let all = |_: &Account| true;
+    let mut world = World::new("orders-launch-shared", "between_subscriptions = \"auto\"");
+    world.reads(FIRST, FIVE, 98, 200);
+    let to = |text: &str| Folder::new(text.to_owned()).ok();
+    let linked = |folder: &Folder| match folder.as_str() {
+        text if text.ends_with("-max") => to("/real/one-login"),
+        text => to(text),
+    };
+    let order = |leads: &dyn Fn(&Folder) -> Option<Folder>| {
+        let file = accounts::of(&world.snapshot).unwrap_or_else(|| panic!("the file"));
+        let file = OfFile::of(file, &harness(), Some(Path::new(PERSONS)), leads);
+        ordered(world.known(), file)
+    };
+    let takes = |order: &OfOrder| -> Vec<AccountId> {
+        let states = order.states(at(0), &all);
+        let open = states.iter().filter(|one| one.headroom.left_at(at(0)));
+        let open = open.filter(|one| !one.profiles.is_empty());
+        open.map(|one| one.account).collect()
+    };
+    let of = |id: &str| AccountRef::Listed {
+        account: account(id),
+    };
+    let shared = order(&linked);
+    assert_eq!(takes(&shared), [account(PAID)]);
+    assert!(shared.is_own(&of(FIRST)) && !shared.is_own(&of(SECOND)));
+    let person = Some(Path::new(PERSONS));
+    let keys = accounts::keys(&world.snapshot, node(), person, &linked);
+    let keys: Vec<AccountRef> = keys.into_iter().map(|(_, of)| of).collect();
+    assert_eq!(keys, [of(FIRST), of(PAID)], "the keys say the same");
+    let refused = shared.refuses(at(0), &|one| one.id != account(PAID));
+    let refused = refused.unwrap_or_else(|| panic!("no account takes it"));
+    let says = "the account second-max has the folder of the account first-max as its profile";
+    assert!(refused.contains(says), "{refused}");
+    // Folders that lead to two places, or to none that anybody knows, are two.
+    for leads in [&|folder: &Folder| to(folder.as_str()), &|_: &Folder| None]
+        as [&dyn Fn(&Folder) -> Option<Folder>; 2]
+    {
+        assert_eq!(takes(&order(leads)), [SECOND, PAID].map(account));
+    }
+    // So it is for a folder that the first account has as a further profile.
+    world.rewrites(&|text| {
+        let own = "  config_dir = \"~/.first-max\"\n";
+        let more =
+            "\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/.further\"\n";
+        text.replace(own, &format!("{own}{more}"))
+    });
+    let further = |folder: &Folder| match folder.as_str() {
+        text if text.ends_with("second-max") || text.ends_with("further") => to("/real/one-login"),
+        text => to(text),
+    };
+    let file = accounts::of(&world.snapshot).unwrap_or_else(|| panic!("the file"));
+    let file = OfFile::of(file, &harness(), Some(Path::new(PERSONS)), &further);
+    assert_eq!(takes(&ordered(world.known(), file)), [account(PAID)]);
+}
+
+/// At `advise` a budget that leaves too little and is not reached lets the work go on where no other account takes it. So
+/// nobody is asked about leaving its account before it is reached, and no launch goes past it without a word either.
+#[test]
+fn at_advise_a_budget_that_is_not_reached_asks_nobody_and_opens_no_other_subscription() {
+    let all = |_: &Account| true;
+    let (short, reached) = (
+        |id| by_budget(id, Some(900), false),
+        |id| by_budget(id, Some(900), true),
+    );
+    // The rule, the budgets, the accounts with headroom in the list, and the step that the person is asked about.
+    type Row<'a> = (
+        &'a str,
+        Vec<ByBudget>,
+        &'a [&'a str],
+        Option<(&'a str, &'a str)>,
+    );
+    let rows: [Row<'_>; 7] = [
+        ("ask", vec![short(FIRST)], &[FIRST], None),
+        ("never", vec![short(FIRST)], &[FIRST], None),
+        ("auto", vec![short(FIRST)], &[FIRST, SECOND], None),
+        ("ask", vec![short(FIRST), short(SECOND)], &[FIRST], None),
+        ("ask", vec![reached(FIRST)], &[FIRST], Some((FIRST, SECOND))),
+        (
+            "ask",
+            vec![reached(FIRST), short(SECOND)],
+            &[FIRST],
+            Some((FIRST, SECOND)),
+        ),
+        (
+            "auto",
+            vec![reached(FIRST), short(SECOND)],
+            &[FIRST, SECOND],
+            None,
+        ),
+    ];
+    for (between, spent, open, asks) in rows {
+        let rules = format!("between_subscriptions = \"{between}\"");
+        let world = World::new("orders-launch-advise", &rules);
+        let without_the_paid = |one: &Account| one.id != account(PAID);
+        let order = world.of_launch().beside(Level::Advise, &spent);
+        let states = order.states(at(0), &without_the_paid);
+        let has = states.iter().filter(|one| one.headroom.left_at(at(0)));
+        let has: Vec<AccountId> = has.map(|one| one.account).collect();
+        let has: Vec<AccountId> = has
+            .into_iter()
+            .filter(|one| *one != account(PAID))
+            .collect();
+        let open: Vec<AccountId> = open.iter().map(|one| account(one)).collect();
+        assert_eq!(has, open, "{between} {spent:?}");
+        let question = order.asks(at(0), &without_the_paid);
+        let question = question.map(|one| (one.used_up, one.move_to));
+        let asks = asks.map(|(left, to)| (account(left), Some(account(to))));
+        assert_eq!(question, asks, "{between} {spent:?}");
+    }
+    // The account behind is another provider's or paid for: the work goes there, and nobody is asked before it is reached.
+    let mut world = World::new(
+        "orders-launch-advise-rival",
+        "between_subscriptions = \"ask\"",
+    );
+    world.joins("rival", false);
+    for (budget, is_asked) in [(short(FIRST), false), (reached(FIRST), true)] {
+        let order = world.of_launch().beside(Level::Advise, &[budget]);
+        let says = order.passes_over(account(THIRD), at(0), &all);
+        assert!(says.is_some(), "the third one takes it");
+        assert_eq!(order.asks(at(0), &all).is_some(), is_asked);
+    }
+}
+
+/// Drawn launches through the real enforcement, by the order and the budgets together, against the rules of the page walked
+/// by a model that takes nothing of the code.
+mod budgets {
+    use std::collections::BTreeSet;
+
+    use hive::enforce::launch::{Known as Asked, Launch, NoLaunch, outcome};
+    use hive_adapter::{AdapterLevel, Declaration, IdScope};
+    use hive_core::cost::Money;
+    use hive_core::id::{RANDOM_BYTES, WorkspaceId};
+    use hive_core::placement::{DialSetting, PlacementFields, Tier};
+    use hive_registry::kinds::project::AccountSelector;
+    use hive_router::budget::{
+        Budget, Held as HeldMoney, Place, Spending, Spent, Unpriced, Work as Counts,
+    };
+    use hive_router::contract::{
+        Dial, For, NodeState, Policy, Request, Router as _, State as RouterState,
+    };
+    use hive_router::enforce::Limits as Enforced;
+    use hive_router::enforce::accounts::Line;
+    use hive_router::enforce::files::{Limited, OfFile as Given, steps};
+    use hive_router::rules::Rules;
+    use hive_store::projections::cost::day::{Day, Zone};
+
+    use super::*;
+
+    /// The cap of each budget, in micro-dollars, and the price of the cheapest tier.
+    const CAP: u64 = 100_000_000;
+    const CHEAPEST: u64 = 1_000_000;
+    /// The minute at which the day of the first budgets ends.
+    const MIDNIGHT: i64 = 960;
+
+    /// An account of a drawn week.
+    #[derive(Clone, Debug)]
+    struct One {
+        id: &'static str,
+        name: &'static str,
+        is_paid: bool,
+        provider: &'static str,
+        /// Whether a session can start on it here, and whether the project may use it.
+        starts: bool,
+        allowed: bool,
+        used: u32,
+        resets: i64,
+        skipped: bool,
+        has_cap: bool,
+        spent: u64,
+        held: u64,
+    }
+
+    impl One {
+        fn used(&self, now: i64) -> u32 {
+            if now < self.resets { self.used } else { 0 }
+        }
+
+        /// What its budget has left for work, with what is held or without it.
+        fn left(&self, with_the_held: bool) -> u64 {
+            let held = if with_the_held { self.held } else { 0 };
+            CAP.saturating_sub(self.spent + held)
+        }
+
+        /// Whether its budget leaves it out: one that leaves too little, or one that is reached alone.
+        fn is_spent(&self, reached_alone: bool) -> bool {
+            let is_out = if reached_alone {
+                self.left(false) == 0
+            } else {
+                self.left(true) < CHEAPEST
+            };
+            self.has_cap && is_out
+        }
+
+        fn is_out(&self, now: i64, reached_alone: bool) -> bool {
+            self.used(now) >= 90 || self.is_spent(reached_alone)
+        }
+    }
+
+    /// A question that was put, and the answer: to continue, or to wait.
+    #[derive(Clone, Debug)]
+    struct Put {
+        left: &'static str,
+        to: &'static str,
+        of_budget: bool,
+        until: i64,
+        goes_on: Option<bool>,
+        /// Whether its item went with no answer, as with a skip of the account to which it leads.
+        went: bool,
+    }
+
+    /// What the page says of a launch: the account on which it starts, and the step that the person is asked about.
+    #[derive(Clone, PartialEq, Eq, Debug, Default)]
+    struct Says {
+        on: Option<&'static str>,
+        asks: Option<(&'static str, &'static str)>,
+    }
+
+    /// The order of a week with its rule, as a launch finds it.
+    struct Page<'a> {
+        all: &'a [One],
+        put: &'a [Put],
+        rule: &'a str,
+        now: i64,
+        reached_alone: bool,
+    }
+
+    impl Page<'_> {
+        fn can(one: &One) -> bool {
+            one.starts && one.allowed && !one.skipped
+        }
+
+        /// The subscriptions that a step to the account at `to` leaves.
+        fn leaves(&self, to: usize) -> impl Iterator<Item = &One> {
+            self.all[..to].iter().filter(|one| {
+                let is_out = one.is_out(self.now, self.reached_alone);
+                !one.is_paid && one.starts && one.allowed && is_out
+            })
+        }
+
+        /// The questions that stand about leaving an account: of a window while it is used up, and of a budget for its
+        /// day, whatever else keeps work from the account. One that nobody answered asks nothing while the person skips
+        /// the next one.
+        fn about<'s>(&'s self, left: &'s One) -> impl Iterator<Item = &'s Put> {
+            self.put.iter().filter(move |put| {
+                let stands = put.of_budget || left.used(self.now) >= 90;
+                let to = self.all.iter().find(|one| one.id == put.to);
+                let gone = put.goes_on.is_none() && to.is_some_and(|one| one.skipped);
+                put.left == left.id && self.now < put.until && stands && !gone
+            })
+        }
+
+        fn waits(&self, to: usize) -> bool {
+            let mut left = self.leaves(to);
+            (self.rule == "ask" || self.all[to].is_paid)
+                && left.any(|left| self.about(left).any(|put| put.goes_on == Some(false)))
+        }
+
+        /// The account that the step to a subscription leaves without the yes of the person.
+        fn lacks_a_yes(&self, to: usize) -> Option<&One> {
+            let next = &self.all[to];
+            let agreed = |left: &One| {
+                let mut about = self.about(left);
+                about.any(|put| put.to == next.id && put.goes_on == Some(true))
+            };
+            let of_it = |left: &&One| left.provider == next.provider;
+            let mut left = self.leaves(to).filter(of_it);
+            match self.rule {
+                "auto" => None,
+                "never" => left.next(),
+                _ => left.find(|left| !agreed(left)),
+            }
+        }
+
+        fn says(&self) -> Says {
+            let is_open = |left: &One| {
+                let mut about = self.about(left);
+                about.any(|put| put.goes_on.is_none() && !put.went)
+            };
+            let went = |left: &One| self.about(left).last().is_some_and(|put| put.went);
+            let (mut held, mut says) = (None, Says::default());
+            for (to, one) in self.all.iter().enumerate() {
+                if !Self::can(one) || one.is_out(self.now, self.reached_alone) {
+                    continue;
+                }
+                if self.waits(to) {
+                    held = Some((to, true));
+                    break;
+                }
+                let lacks = if one.is_paid {
+                    self.leaves(to).find(|left| is_open(left))
+                } else {
+                    self.lacks_a_yes(to)
+                };
+                let Some(left) = lacks else {
+                    // What is paid for is held until somebody answers, and the accounts behind it are not.
+                    if one.is_paid && self.leaves(to).any(went) {
+                        held.get_or_insert((to, false));
+                        continue;
+                    }
+                    says.on = Some(one.id);
+                    return says;
+                };
+                if !one.is_paid && self.rule == "never" {
+                    continue;
+                }
+                held = Some((to, false));
+                let of_it = |left: &&One| left.provider == one.provider;
+                // What is held for other work is free again in a while, so nobody is asked about it.
+                let ends = left.used(self.now) >= 90 || left.left(false) < CHEAPEST;
+                if !one.is_paid && ends && !self.leaves(to).filter(of_it).any(is_open) {
+                    says.asks = Some((left.id, one.id));
+                }
+                break;
+            }
+            // While a step is held a session starts where no step is: on one with room, or before that step on one that
+            // has not come to the share at which an agent leaves.
+            let meanwhile = |(to, waits): (usize, bool)| {
+                let all = self.all.iter().enumerate();
+                all.filter(|(_, one)| !one.is_paid && Self::can(one))
+                    .filter(|(_, one)| !one.is_spent(self.reached_alone))
+                    .filter(|(at, one)| match one.used(self.now) {
+                        ..90 => !waits,
+                        used => *at < to && used < 95,
+                    })
+                    .find(|(at, _)| !self.waits(*at) && self.lacks_a_yes(*at).is_none())
+                    .map(|(_, one)| one.id)
+            };
+            says.on = held.and_then(meanwhile);
+            says
+        }
+    }
+
+    struct Of<'a>(&'a [One]);
+
+    fn micros(amount: u64) -> Money {
+        Money::from_micros(amount).unwrap_or_else(|_| panic!("money"))
+    }
+
+    impl Of<'_> {
+        fn of(&self, of: AccountId) -> &One {
+            let found = self.0.iter().find(|one| account(one.id) == of);
+            found.unwrap_or_else(|| panic!("an account of the week"))
+        }
+    }
+
+    impl Spending for Of<'_> {
+        fn run(&self, _: RunId) -> Spent {
+            Spent::NONE
+        }
+
+        fn project(&self, _: ProjectId, _: Day) -> Spent {
+            Spent::NONE
+        }
+
+        fn account(&self, account: AccountId, _: Day) -> Spent {
+            Spent {
+                money: micros(self.of(account).spent),
+                ..Spent::NONE
+            }
+        }
+
+        fn held(&self, place: Place, since: Timestamp) -> Option<HeldMoney> {
+            let Place::Account(account) = place else {
+                return None;
+            };
+            let held = self.of(account).held;
+            (held > 0).then(|| HeldMoney {
+                money: micros(held),
+                since,
+            })
+        }
+
+        fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+            Vec::new()
+        }
+    }
+
+    /// What becomes of a launch by the order, as the daemon asks it.
+    fn launches(
+        (now, level): (Timestamp, Level),
+        order: &OfOrder,
+        list: &[Account],
+        all: &[One],
+    ) -> Result<Launch, NoLaunch> {
+        let price = |model: &DialSetting| match model.as_str() {
+            "claude-sonnet-5-5" => 3 * CHEAPEST,
+            _ => CHEAPEST,
+        };
+        let setting = |text: &str| {
+            DialSetting::try_from(text.to_owned()).unwrap_or_else(|_| panic!("{text}"))
+        };
+        let dials = [
+            (Tier::Standard, "claude-sonnet-5-5"),
+            (Tier::Fast, "claude-haiku-5-5"),
+        ];
+        let dials = dials.map(|(tier, model)| {
+            let model = setting(model);
+            let cost = price(&model);
+            Dial::new(harness(), tier, model, None, cost)
+        });
+        let mut policy = Policy::new(Tier::Standard, dials.to_vec());
+        policy.harness = Some(harness());
+        let workspace = WorkspaceId::new(at(0), [4; RANDOM_BYTES]);
+        let project = ProjectId::new(at(0), [1; RANDOM_BYTES]);
+        let run = RunId::new(at(0), [5; RANDOM_BYTES]);
+        let mut here = NodeState::new(node());
+        here.harnesses = vec![harness()];
+        here.workspaces = vec![workspace];
+        let mut request = Request::new(For::Launch, project);
+        request.run = Some(run);
+        request.workspaces = vec![workspace];
+        let of = Of(all);
+        let may = |one: &Account| of.of(one.id).allowed;
+        let names = list.iter().filter(|one| may(one));
+        let files = [Limited {
+            project,
+            files: vec![Given {
+                file: "acme/.hive/project.toml".to_owned(),
+                sealed: false,
+                accounts: Some(
+                    names
+                        .map(|one| AccountSelector::Name(one.name.clone()))
+                        .collect(),
+                ),
+                per_run: None,
+                per_day: None,
+            }],
+            lists: true,
+        }];
+        let budgets: Vec<Budget> = (all.iter().filter(|one| one.has_cap))
+            .map(|one| Budget {
+                place: Place::Account(account(one.id)),
+                cap: micros(CAP),
+            })
+            .collect();
+        let levels = BTreeSet::from([AdapterLevel::Exec]);
+        outcome(&Asked {
+            level,
+            request: &request,
+            opens: true,
+            gives: None,
+            named: None,
+            router: Ok(&Rules::new(policy)),
+            state: &RouterState::new(
+                now,
+                &[Declaration::new(harness(), levels, IdScope::Node)],
+                &order.states(now, &may),
+                &[here],
+            ),
+            work: &Counts {
+                runs: &[run],
+                runs_whole: true,
+                projects: &[project],
+                accounts: &[],
+                at: now,
+            },
+            limits: &Enforced {
+                pins: &[],
+                line: Line::Read(&steps(&files)),
+                accounts: list,
+                budgets: &budgets,
+                zone: &Zone::utc(),
+                spending: &of,
+                price: &price,
+            },
+            files: &files,
+            uncapped: &[],
+            own: &|one| order.is_own(one),
+            price_by: &|_| None,
+        })
+    }
+
+    /// Numbers that a seed gives, the same on each machine.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+
+        fn one_in(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+
+        fn of<T: Copy, const N: usize>(&mut self, all: [T; N]) -> T {
+            let at = self.below(N as u64);
+            all[usize::try_from(at).unwrap_or(0)]
+        }
+    }
+
+    fn drawn(dice: &mut Dice) -> Vec<One> {
+        let all = [
+            (FIRST, "first-max"),
+            (SECOND, "second-max"),
+            (THIRD, "third-max"),
+            (PAID, "metered"),
+        ];
+        let mut all: Vec<One> = (all.into_iter())
+            .map(|(id, name)| One {
+                id,
+                name,
+                is_paid: id == PAID,
+                provider: if id == THIRD && dice.one_in(2) {
+                    "rival"
+                } else {
+                    "anthropic"
+                },
+                starts: !dice.one_in(6),
+                allowed: !dice.one_in(8),
+                used: 0,
+                resets: -300,
+                skipped: false,
+                has_cap: dice.one_in(2),
+                spent: 0,
+                held: 0,
+            })
+            .collect();
+        for at in (1..all.len()).rev() {
+            all.swap(at, dice.of([0, 1, 2, 3]).min(at));
+        }
+        all
+    }
+
+    /// The accounts file of a week.
+    fn written(all: &[One], rule: &str) -> String {
+        let order: Vec<String> = all.iter().map(|one| format!("\"{}\"", one.name)).collect();
+        let head = format!(
+            "order = [{}]\n\n[use]\nbetween_subscriptions = \"{rule}\"\n\n",
+            order.join(", ")
+        );
+        let entry = |one: &One| {
+            let kind = if one.is_paid { "api" } else { "subscription" };
+            format!(
+                "[[account]]\nid = \"{}\"\nname = \"{name}\"\nprovider = \"{}\"\nkind = \"{kind}\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/.{name}\"\n\n",
+                one.id,
+                one.provider,
+                name = one.name
+            )
+        };
+        head + &all.iter().map(entry).collect::<String>()
+    }
+
+    /// What changed of an account since the time before.
+    fn changes(one: &mut One, world: &mut World, dice: &mut Dice, now: i64) {
+        if now == MIDNIGHT + 5 {
+            one.spent = 0;
+        }
+        let is_new = now >= one.resets;
+        if !one.is_paid && dice.one_in(if is_new { 2 } else { 3 }) {
+            let used = dice.of([10, 92, 97]);
+            if is_new {
+                // The next five hours begin after the last ones.
+                one.resets = (one.resets + 300).max(now + dice.of([60, 120, 180, 240]));
+                one.used = used;
+            }
+            one.used = one.used.max(used);
+            world.reads(one.id, FIVE, one.used, one.resets);
+        }
+        if dice.one_in(8) {
+            one.skipped = !one.skipped;
+            world.skips(one.id, one.skipped, None);
+        }
+        if dice.one_in(3) {
+            one.spent = one
+                .spent
+                .max(dice.of([10_000_000, CAP - CHEAPEST / 2, CAP]));
+        }
+        one.held = if dice.one_in(4) {
+            dice.of([CAP, 89_500_000])
+        } else {
+            0
+        };
+    }
+
+    /// The person answers the one question that waits.
+    fn answers(world: &mut World, dice: &mut Dice, put: &mut [Put]) {
+        let waiting = world.inbox().waiting();
+        let [item] = &waiting[..] else { return };
+        let NeedsYouKind::Limit {
+            used_up: Some(AccountRef::Listed { account: left }),
+            move_to: Some(AccountRef::Listed { account: to }),
+            window,
+        } = &item.raised.kind
+        else {
+            panic!("a question of the order: {item:?}");
+        };
+        let of_it = |put: &&mut Put| {
+            let step = (account(put.left), account(put.to), put.of_budget);
+            step == (*left, *to, window.is_none()) && put.goes_on.is_none() && !put.went
+        };
+        let asked = put.iter_mut().rev().find(of_it);
+        let goes_on = dice.one_in(2);
+        asked.unwrap_or_else(|| panic!("the question")).goes_on = Some(goes_on);
+        world.answers(if goes_on { CONTINUE } else { WAIT });
+    }
+
+    /// Each launch of a drawn week starts where the page says, or nowhere, and asks what the page asks: after the answer to
+    /// wait, and while a question is open, nothing is paid for, whatever fills or is skipped meanwhile.
+    #[test]
+    fn drawn_launches_go_by_the_page_where_accounts_have_budgets() {
+        let (mut started, mut paid, mut asked) = (0, 0, 0);
+        for seed in 1_u64..=600 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let rule = dice.of(["ask", "ask", "ask", "auto", "never"]);
+            let level = dice.of([Level::Advise, Level::Enforce]);
+            let mut all = drawn(&mut dice);
+            let mut world = World::new("orders-drawn-budgets", "between_subscriptions = \"ask\"");
+            world.rewrites(&|_| written(&all, rule));
+            let mut put: Vec<Put> = Vec::new();
+            for now in [5, 40, 130, 200, 260, 420, MIDNIGHT + 5, MIDNIGHT + 40] {
+                world.now(now);
+                world.expires();
+                for one in &mut all {
+                    changes(one, &mut world, &mut dice, now);
+                }
+                world.withdraws();
+                for put in put.iter_mut().filter(|put| put.goes_on.is_none()) {
+                    put.went |= all.iter().any(|one| one.id == put.to && one.skipped);
+                }
+                if dice.one_in(2) {
+                    answers(&mut world, &mut dice, &mut put);
+                }
+                let cannot = all.iter().filter(|one| !one.starts);
+                let cannot = cannot.map(|one| (account(one.id), "starts none".to_owned()));
+                let order = world.of_launch().without(cannot.collect());
+                let list = accounts::accounts(&world.snapshot);
+                let times = (at(now), level);
+                let by_budget = match launches(times, &order, &list, &all) {
+                    Ok(launch) => launch.by_budget,
+                    Err(no) => no.by_budget,
+                };
+                let order = order.beside(level, &by_budget);
+                let became = launches(times, &order, &list, &all);
+
+                let page = |reached_alone| Page {
+                    all: &all,
+                    put: &put,
+                    rule,
+                    now,
+                    reached_alone,
+                };
+                let mut says = page(false).says();
+                let eases = level == Level::Advise;
+                if eases && says.on.is_none() {
+                    says = page(true).says();
+                }
+                let of = Of(&all);
+                let of = |id: &str| of.of(account(id));
+                // Nobody is asked about a budget before it is reached where the work may go on under it.
+                says.asks = says.asks.filter(|(left, _)| {
+                    !eases || of(left).used(now) >= 90 || of(left).is_spent(true)
+                });
+                // What is all held for other work starts nothing for a while.
+                says.on = says
+                    .on
+                    .filter(|on| !of(on).has_cap || of(on).left(true) > 0);
+
+                let on = became.as_ref().ok().map(|launch| {
+                    let PlacementFields::Chosen {
+                        account: Some(AccountRef::Listed { account: on }),
+                        ..
+                    } = &*launch.placement
+                    else {
+                        panic!("no account: {:?}", launch.placement);
+                    };
+                    Of(&all).of(*on).id
+                });
+                let question = order.asks(at(now), &|one| Of(&all).of(one.id).allowed);
+                let asks = question.as_ref().map(|question| {
+                    let to = question.move_to.unwrap_or_else(|| panic!("a step"));
+                    (Of(&all).of(question.used_up).id, Of(&all).of(to).id)
+                });
+                let words = became.as_ref().err().map(|no| &no.words);
+                let shown = format!(
+                    "seed {seed} at {now}: {rule} {level:?}\n{put:#?}\n{all:#?}\n{words:?}"
+                );
+                assert_eq!(Says { on, asks }, says, "{shown}");
+                started += usize::from(on.is_some());
+                paid += usize::from(on == Some(PAID));
+                if let (Some(question), Some((left, to))) = (&question, asks) {
+                    asked += 1;
+                    let of_budget = question.window.is_none();
+                    let day = if now < MIDNIGHT { MIDNIGHT } else { 2_400 };
+                    let until = if of_budget { day } else { of(left).resets };
+                    assert_eq!(question.until, Some(at(until)), "{shown}");
+                    put.push(Put {
+                        left,
+                        to,
+                        of_budget,
+                        until,
+                        goes_on: None,
+                        went: false,
+                    });
+                    world.raises(question);
+                }
+            }
+        }
+        // The weeks hold some of each.
+        assert!(
+            started > 500 && paid > 50 && asked > 100,
+            "{started} {paid} {asked}"
+        );
     }
 }
