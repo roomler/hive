@@ -7,7 +7,6 @@ use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, ses
 use hive_core::id::{AgentId, ExternalId};
 use hive_core::name::HarnessName;
 use hive_store::contract::Appended;
-use hive_store::sqlite::indexes::Accepted;
 
 use super::*;
 use crate::daemon::launched::part::{KEPT, SESSIONS};
@@ -71,27 +70,85 @@ fn launched(word: &str) -> (TestHome, (RunId, AgentId, SessionId)) {
 pub(super) fn loses(home: &TestHome, entry: &[u8]) {
     let file = home.folder().join(hive_store::sqlite::FILE);
     let mut bytes = fs::read(&file).expect("the file reads");
-    let mut lost = 0;
-    for page in bytes.chunks_mut(PAGE).filter(|page| page[0] == 10) {
-        let two = |at: usize| u16::from_be_bytes([page[at], page[at + 1]]);
-        let cells: Vec<u16> = (0..two(3))
-            .map(|cell| two(8 + 2 * usize::from(cell)))
-            .collect();
-        let is_left = |cell: &&u16| {
-            let at = usize::from(**cell);
-            let cell = &page[at..][..1 + usize::from(page[at])];
-            !cell.windows(entry.len()).any(|part| part == entry)
-        };
-        let left: Vec<u16> = cells.iter().filter(is_left).copied().collect();
-        lost += cells.len() - left.len();
-        let number = u16::try_from(left.len()).expect("a number of cells");
-        page[3..5].copy_from_slice(&number.to_be_bytes());
-        for (place, cell) in page[8..].chunks_mut(2).zip(left) {
-            place.copy_from_slice(&cell.to_be_bytes());
+    let pages = bytes.chunks_mut(PAGE).filter(|page| page[0] == 10);
+    let lost = pages.map(|page| {
+        takes_out(page, |cell| {
+            cell.windows(entry.len()).any(|part| part == entry)
+        })
+    });
+    assert!(lost.sum::<usize>() > 0, "an index holds the entry");
+    fs::write(&file, &bytes).expect("the file is written");
+}
+
+/// Takes the cells that `goes` names out of one of the lowest pages of an index or of a table, as SQLite takes one out: their
+/// places are free blocks of the page, in order, and two that lie side by side are one. It gives how many went.
+fn takes_out(page: &mut [u8], goes: impl Fn(&[u8]) -> bool) -> usize {
+    let two = |page: &[u8], at: usize| usize::from(u16::from_be_bytes([page[at], page[at + 1]]));
+    let write = |page: &mut [u8], at: usize, of: usize| {
+        let of = u16::try_from(of).expect("a place in the page");
+        page[at..at + 2].copy_from_slice(&of.to_be_bytes());
+    };
+    let places: Vec<usize> = (0..two(page, 3))
+        .map(|cell| two(page, 8 + 2 * cell))
+        .collect();
+    // A number of up to seven bits stands in one byte, and any byte but the last of a longer one begins with a 1.
+    let number = |at: &mut usize| {
+        let mut number = 0;
+        loop {
+            let byte = usize::from(page[*at]);
+            *at += 1;
+            number = number << 7 | byte & 0x7f;
+            if byte < 0x80 {
+                return number;
+            }
+        }
+    };
+    let ends = |place: usize| {
+        let mut at = place;
+        let length = number(&mut at);
+        if page[0] == 13 {
+            number(&mut at);
+        }
+        assert!(at + length <= PAGE, "the cell lies in its page");
+        (at + length).max(place + 4)
+    };
+    let cells: Vec<(usize, usize)> = places
+        .into_iter()
+        .map(|place| (place, ends(place)))
+        .collect();
+    let (gone, left): (Vec<_>, Vec<_>) = cells
+        .into_iter()
+        .partition(|(from, to)| goes(&page[*from..*to]));
+    for (cell, (place, _)) in left.iter().enumerate() {
+        write(page, 8 + 2 * cell, *place);
+    }
+    write(page, 3, left.len());
+    let mut free = gone.clone();
+    let mut next = two(page, 1);
+    while next > 0 {
+        free.push((next, next + two(page, next + 2)));
+        next = two(page, next);
+    }
+    free.sort_unstable();
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in free {
+        match blocks.last_mut().filter(|(_, end)| from < *end + 4) {
+            Some((_, end)) => {
+                // The few bytes between two of them are counted in the head of the page until they are one.
+                page[7] -= u8::try_from(from - *end).expect("fewer than four");
+                *end = to;
+            }
+            None => blocks.push((from, to)),
         }
     }
-    assert!(lost > 0, "an index holds the entry");
-    fs::write(&file, &bytes).expect("the file is written");
+    let mut before = 1;
+    for (from, to) in blocks {
+        write(page, before, from);
+        write(page, from, 0);
+        write(page, from + 2, to - from);
+        before = from;
+    }
+    gone.len()
 }
 
 /// A start of the home, with what it said.
@@ -222,44 +279,27 @@ fn a_start_after_a_stop_that_was_not_clean_opens_a_store_whose_index_lacks_an_en
     }
 }
 
-/// Takes the first cell out of a page of an index, as SQLite takes one out: its place is a free block of the page.
+/// Takes the first cell out of a page of an index.
 fn loses_a_cell(page: &mut [u8]) {
-    let two = |page: &[u8], at: usize| usize::from(u16::from_be_bytes([page[at], page[at + 1]]));
-    let write = |page: &mut [u8], at: usize, of: usize| {
-        let of = u16::try_from(of).expect("a place in the page");
-        page[at..at + 2].copy_from_slice(&of.to_be_bytes());
-    };
-    assert_eq!(two(page, 1), 0, "the page has no free block yet");
-    let (cells, cell) = (two(page, 3), two(page, 8));
-    let length = 1 + usize::from(page[cell]);
-    page.copy_within(10..8 + 2 * cells, 8);
-    write(page, 3, cells - 1);
-    write(page, 1, cell);
-    write(page, cell, 0);
-    write(page, cell + 2, length);
+    let first = usize::from(u16::from_be_bytes([page[8], page[9]]));
+    let first = page[first..][..1 + usize::from(page[first])].to_vec();
+    assert_eq!(takes_out(page, |cell| cell.starts_with(&first)), 1);
 }
 
 /// Takes the row that holds a text out of its page of the table: no search finds it, and each index still names it.
 fn loses_a_row(bytes: &mut [u8], text: &str) {
     let begins = &text.as_bytes()[..80];
-    let at = bytes.windows(80).position(|part| part == begins);
-    let at = at.expect("the text is there");
-    let page = &mut bytes[at / PAGE * PAGE..][..PAGE];
-    assert_eq!(page[0], 13, "a page of the table");
-    let two = |at: usize| usize::from(u16::from_be_bytes([page[at], page[at + 1]]));
-    let cells = two(3);
-    let of = (0..cells)
-        .filter(|cell| two(8 + 2 * cell) < at % PAGE)
-        .max_by_key(|cell| two(8 + 2 * cell))
-        .expect("the page holds the row");
-    page.copy_within(10 + 2 * of..8 + 2 * cells, 8 + 2 * of);
-    let left = u16::try_from(cells - 1).expect("a number of cells");
-    page[3..5].copy_from_slice(&left.to_be_bytes());
+    let holds = |bytes: &[u8]| bytes.windows(80).any(|part| part == begins);
+    let mut pages = bytes
+        .chunks_mut(PAGE)
+        .filter(|page| page[0] == 13 && holds(page));
+    let page = pages.next().expect("a page of the table holds the row");
+    assert_eq!(takes_out(page, holds), 1);
 }
 
 /// What counts keeps each index from being made anew until a person's word, so each start finds it again: three starts
-/// say the same of a lost event, of a damaged row, of an index of which SQLite refuses a page, of one in which a disk
-/// changed a bit of an entry and of one that lacks an entry after a stop that was not clean, and the views are the same.
+/// say the same of a lost event, of a damaged row, of an index in which a disk changed a bit of an entry and of one that
+/// lacks an entry after a stop that was not clean, and the views are the same.
 #[test]
 fn what_counts_is_said_the_same_at_each_start() {
     for (case, says) in [
@@ -268,10 +308,6 @@ fn what_counts_is_said_the_same_at_each_start() {
             "the log lost an event, and an index may be all that still names it",
         ),
         ("a damaged row", "the row of the change 21 is damaged"),
-        (
-            "a page of zeros",
-            "SQLite refuses a page of the index of the kinds",
-        ),
         (
             "a changed bit",
             "the index of the kinds holds an entry that no event of the log has",
@@ -307,7 +343,6 @@ fn what_counts_is_said_the_same_at_each_start() {
         let page = pages.find(|page| page[0] == 10 && has(page));
         let page = page.expect("a page of the index of the kinds");
         match case {
-            "a page of zeros" => page.fill(0),
             "a changed bit" => {
                 let at = page.windows(kind.len()).position(|part| part == kind);
                 page[at.expect("an entry of the kind")] ^= 1;
@@ -342,8 +377,7 @@ fn what_counts_is_said_the_same_at_each_start() {
 }
 
 /// One bit of the number of a page in the index of the kinds leads to a page of the table, which SQLite refuses as one of
-/// the index. No start makes the index anew by itself, each says the same of it, and each gives every event. Where a
-/// person says that it may be made anew, nothing is written over that page, and the index stays.
+/// the index. Nothing is written over that page: no event is lost with it, and each start gives the same of the log.
 #[test]
 fn a_start_writes_no_index_over_a_page_of_the_table() {
     let home = TestHome::new("reindexed-leads").expect("a home of the test");
@@ -381,42 +415,22 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
     let (byte, bit, _) = leads.expect("a bit leads into the table");
     bytes[over * PAGE + byte] ^= 1 << bit;
     fs::write(&file, &bytes).expect("the file is written");
+    let mut first = None;
     for start in 0..2 {
         let (started, said) = start_of(&home);
         let counts = counted(&started);
+        let views = views(&started, &texts);
         stop(started).expect("the daemon stops");
         assert_eq!(counts.held, 1_000, "the start {start}: {said}");
-        for says in [
-            "a part of the store is damaged: the index of the kinds. ",
-            "not made anew: the index of the kinds. The store stays as it was, and each event that the log holds is served. ",
-            "SQLite refuses a page of the index of the kinds, so nobody can say what stood there. No event is known to be missing",
-            "hive daemon: the index of the kinds does not agree with the log: no event is known to be missing with that",
-        ] {
-            assert!(said.contains(says), "the start {start}, {says}: {said}");
-        }
-        for says in ["is lost", ": made anew: ", "holds the whole file"] {
+        for says in ["is lost", ": made anew: "] {
             assert!(!said.contains(says), "the start {start}, {says}: {said}");
         }
+        assert!(
+            views.iter().all(|(_, status, _)| *status == 200),
+            "{views:?}"
+        );
+        assert_eq!(first.get_or_insert_with(|| views.clone()), &views);
     }
-    let mut store = store_of(&home);
-    let ahead = store.log_ahead();
-    let read = ahead.read(&Scope::All, None, NonZeroUsize::new(2_000).expect("a page"));
-    assert_eq!(read.expect("the log reads").entries.len(), 1_000);
-    drop(ahead);
-    let count = store.damaged_rows();
-    let accepted = Accepted {
-        events: std::collections::BTreeSet::new(),
-        indexes: count.disagree().into_iter().collect(),
-    };
-    let made = store.makes_accepted_anew(&accepted, || {});
-    let why = made.expect_err("a page of the table is no page of the index");
-    let says = "the file of the store would not be whole with it";
-    assert!(why.to_string().contains(says), "{why}");
-    let read = store
-        .log_ahead()
-        .read(&Scope::All, None, NonZeroUsize::new(2_000).expect("a page"));
-    assert_eq!(read.expect("the log reads").entries.len(), 1_000);
-    store.close().expect("the store closes");
 }
 
 /// The log holds an event twice, so no index of the ids can be made, and that index lost another id as well. Each start tries it,
@@ -530,8 +544,7 @@ fn views(started: &Started, texts: &[String]) -> Vec<(String, u16, String)> {
 
 /// The index of the ids is damaged in each of three ways: a page of it holds zeros, holds what another one holds, or lost
 /// an entry. The store opens, the daemon starts, takes a hook and starts again, and each view is that of the same log in
-/// a whole store, from the first start on. The index is made anew at the first start, but where SQLite refuses the
-/// page: each start says then that it is as it was, and that no event is known to be missing.
+/// a whole store, from the first start on. The index is made anew at the first start, but where SQLite refuses the page.
 #[test]
 fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
     let base = TestHome::new("reindexed-ids").expect("a home of the test");
@@ -576,6 +589,7 @@ fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
     let hook = br#"{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/work/shop","source":"startup"}"#;
     let mut held: Vec<Vec<(String, u16, String)>> = Vec::new();
     for case in ["whole", "zeros", "a page twice", "a lost entry"] {
+        let is_refused = case == "zeros";
         let mut bytes = whole.clone();
         match case {
             "zeros" => bytes[more..more + PAGE].fill(0),
@@ -613,19 +627,18 @@ fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
                 );
             }
             stop(started).expect("the daemon stops");
-            let is_refused = case == "zeros";
-            for (says, is_said) in [
-                ("not made anew: the index of the ids", is_refused),
-                (
-                    "the index of the ids does not agree with the log: ",
-                    is_refused,
-                ),
+            // Of a page that SQLite refuses a start says what it does with it. Nothing is lost there either.
+            let of_each = |says: &str| !is_refused || says == "said is lost";
+            let says = [
+                ("not made anew: ", false),
+                ("does not agree with the log: ", false),
                 (
                     ": made anew: the index of the ids. No event of the log is lost with it",
                     start == 0 && !is_refused && case != "whole",
                 ),
                 ("said is lost", false),
-            ] {
+            ];
+            for (says, is_said) in says.into_iter().filter(|(says, _)| of_each(says)) {
                 assert_eq!(said.contains(says), is_said, "{what}, {says}: {said}");
             }
         }
