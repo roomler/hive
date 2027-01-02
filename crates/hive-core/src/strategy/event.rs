@@ -38,7 +38,7 @@ use crate::event::{
 use crate::id::{AccountId, AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
-use crate::spine::TurnEndCause;
+use crate::spine::{AgentOutcome, TurnEndCause};
 use crate::time::Duration;
 
 /// A count of tokens in a context, as a harness reports one.
@@ -97,10 +97,7 @@ fn spine_kinds() -> Vec<Generator> {
         });
     vec![
         kind(agent_started()),
-        kind(
-            (every(), proptest::option::of(worker()))
-                .prop_map(|(outcome, worker)| agent::Finished::of(outcome, worker)),
-        ),
+        kind(agent_finished()),
         kind(session_started()),
         kind(session_launched()),
         kind(session_reported()),
@@ -137,6 +134,19 @@ fn spine_kinds() -> Vec<Generator> {
             on: turn::ReportOn::Started {},
         })),
         kind(placement_decided()),
+    ]
+}
+
+/// The end of an agent: now and then that of a worker of which nobody knows who stopped it, and never
+/// that of a stopped worker that names its actor, which no writer makes.
+fn agent_finished() -> impl Strategy<Value = agent::Finished> {
+    prop_oneof![
+        1 => worker().prop_map(agent::Finished::stopped_by_unknown),
+        3 => (every(), proptest::option::of(worker()))
+            .prop_map(|(outcome, worker)| {
+                let worker = worker.filter(|_| outcome != AgentOutcome::Stopped);
+                agent::Finished::of(outcome, worker)
+            }),
     ]
 }
 

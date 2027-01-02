@@ -1479,6 +1479,7 @@ pub(crate) const CASES: &[Case] = &[
         "outcome",
         &["stopped"],
         &[
+            By::Nobody,
             By::Person,
             By::OwnAgent,
             By::OtherAgent,
@@ -1487,6 +1488,7 @@ pub(crate) const CASES: &[Case] = &[
         ],
     ),
     ("agent.finished", "outcome", &["closed"], &[By::Nobody]),
+    ("agent.finished", "stopped_by", &["unknown"], &[By::Nobody]),
     (
         "session.ended",
         "cause",

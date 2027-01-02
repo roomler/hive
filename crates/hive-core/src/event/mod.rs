@@ -971,6 +971,9 @@ pub enum EventError {
     /// What goes on after a turn that did not finish, or that names its kinds out of their order or one
     /// twice.
     GoesOn,
+    /// That nobody knows who stopped an agent, said of one that was not stopped or that Hive started, or
+    /// beside an actor. Also an end that is made of a stopped worker of a harness and names its actor.
+    StoppedBy,
 }
 
 impl fmt::Display for EventError {
@@ -1025,6 +1028,9 @@ impl fmt::Display for EventError {
             ),
             Self::GoesOn => f.write_str(
                 "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds",
+            ),
+            Self::StoppedBy => f.write_str(
+                "that nobody knows who stopped an agent is said of a stopped worker of a harness, and beside no actor. An end of such a worker that names who stopped it is not made in the first version, which the second would replace: who knows it writes it in a later version of the kind",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(
@@ -1214,6 +1220,9 @@ impl EventError {
             ),
             Self::GoesOn => Across(
                 "what goes on after a turn is said of one that finished, each kind of work once and in the order of the kinds, a rule across two fields and an order across the items of a list",
+            ),
+            Self::StoppedBy => Across(
+                "that nobody knows who stopped an agent is said of a stopped worker of a harness, and beside no actor, a rule across two fields and the actor",
             ),
             Self::Defined => Across(
                 "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",
