@@ -609,6 +609,28 @@ pub struct SessionView {
     /// says nothing.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub run_by_hive: bool,
+    /// Since when a process that Hive did not start is in a session in which Hive had one, as where the person opened
+    /// it in a terminal beside the process of Hive, or took it into one after that process was gone. It is the first
+    /// start that the log holds of such a process behind the last end. The field is left out again once an end of the
+    /// session follows, as where the person leaves that terminal, and once the server found the other process gone.
+    ///
+    /// It says what the log was told and proves nothing of now. It is left out of a session in which Hive never had a
+    /// process, whoever runs it. Its absence is no proof that nobody else is in the session: where two terminals are open
+    /// and one of them is closed, it is left out though the other one stays. A server of a revision before 57 never says
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_since: Option<Timestamp>,
+    /// Whether the session is one that `sessions.continue` may take: one that Hive did not launch. One that Hive launched
+    /// has a budget and a role, and this server does not go on with it. A client offers the act for no session without
+    /// this field, and goes by it and not by the placement: where the router decided in shadow or as advice, a session
+    /// that Hive launched is placed as it was observed.
+    ///
+    /// It is no promise. It does not say whether the session ended, and the server judges each call as it comes. It can
+    /// refuse one for another reason, as where something still runs in the session, where its agent goes on in another
+    /// one, or where it is of another machine or of a harness that this server starts no process of. The field is left
+    /// out where it is `false`. A server of a revision before 57 never says it, so a client offers nothing there.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub goes_on_in_hive: bool,
 }
 
 impl SessionView {

@@ -169,6 +169,11 @@ fn log_folder(scenario: &Scenario) -> PathBuf {
     fixtures().join("log")
 }
 
+/// What a session of the views says since the golden log was written: that Hive goes on with it, as it ended and the person
+/// started it. The log is never written again, and the contract grows by fields that a reader may miss, so the views are
+/// held to the log without it.
+const GAINED: &str = r#","goes_on_in_hive":true"#;
+
 #[test]
 fn the_bench_plays_the_skeleton_into_its_golden_log() {
     let scenario = scenario();
@@ -195,9 +200,14 @@ fn the_bench_plays_the_skeleton_into_its_golden_log() {
         findings.join("\n")
     );
     let folder = log_folder(&scenario);
+    let views = build::views_text(&log);
+    assert!(
+        views.contains(GAINED),
+        "Hive goes on with the session of the person once it ended"
+    );
     for (file, text) in [
         (EVENTS, build::events_text(&log)),
-        (VIEWS, build::views_text(&log)),
+        (VIEWS, views.replace(GAINED, "")),
     ] {
         hold::golden(&folder.join(file), text.as_bytes()).unwrap_or_else(|why| panic!("{why}"));
     }

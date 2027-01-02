@@ -154,6 +154,7 @@
               "money": 420000,
               "unpriced": 0
             },
+            "goes_on_in_hive": true,
             "idle_for": "person",
             "project": "01a1b016-1680-7003-8001-000000000000",
             "requests": 1,
@@ -213,6 +214,7 @@
               "money": 90000,
               "unpriced": 0
             },
+            "goes_on_in_hive": true,
             "idle_for": null,
             "project": "01a1b016-1680-7003-8001-000000000000",
             "requests": 1,

@@ -616,12 +616,64 @@ fn a_list_leaves_out_the_empty_runs_and_counts_them_page_by_page() {
     hold(&Every(memory), "from whole lists");
 }
 
+/// Hive goes on with each session of the log but the one that it launched, and again with one that it went on with. The
+/// router said nothing of that launch, so its placement is observed as that of every other one, and the launch alone
+/// tells it.
+#[test]
+fn a_session_says_whether_hive_goes_on_with_it() {
+    let world = World::default();
+    let followers = followed(&store_of(lines()));
+    let page = got(
+        &over(&followers, &world, None),
+        "sessions.list",
+        "limit=1000",
+    );
+    let items = page["items"].as_array().expect("the sessions");
+    let launched = (RUNS_OF_LOG.iter()).position(|what| *what == What::Launched);
+    let (_, _, session) = ids(launched.expect("one that Hive launched"), What::Launched);
+    let (own, others): (Vec<&Value>, Vec<&Value>) =
+        (items.iter()).partition(|item| item["session"]["id"] == json!(session));
+    assert_eq!(own.len(), 1);
+    assert!(own[0]["session"]["placement"]["reason"].is_null());
+    assert!(own[0]["goes_on_in_hive"].is_null(), "{}", own[0]);
+    assert!(!others.is_empty());
+    for item in others {
+        assert_eq!(item["goes_on_in_hive"], json!(true), "{item}");
+    }
+    // Hive went on with one of the person's. It did not launch it for that, so it goes on with it again.
+    let turn = (RUNS_OF_LOG.iter()).position(|what| *what == What::Turn);
+    let (_, _, session) = ids(turn.expect("one of the person"), What::Turn);
+    let mut lines = lines();
+    let ended = (lines.iter())
+        .find(|line| line.contains("session.ended") && line.contains(&session.to_string()));
+    let mut resumed: Value = serde_json::from_str(ended.expect("its end")).expect("a line");
+    resumed["id"] = json!(id::<hive_core::event::EventId>(0x30001));
+    resumed["at"] = json!("2030-01-07T09:00:01.000Z");
+    resumed["source"] = json!("hive");
+    resumed["actor"] = json!({"kind": "person", "person": id::<hive_core::id::PersonId>(2)});
+    resumed["kind"] = json!("session.resumed");
+    resumed["data"] = json!({"rotation": null, "placement": null});
+    lines.push(resumed.to_string());
+    let followers = followed(&store_of(lines));
+    let page = got(
+        &over(&followers, &world, None),
+        "sessions.list",
+        "limit=1000",
+    );
+    let item = (page["items"].as_array().expect("the sessions").iter())
+        .find(|item| item["session"]["id"] == json!(session))
+        .expect("the session of the person");
+    assert_eq!(item["run_by_hive"], json!(true), "{item}");
+    assert_eq!(item["goes_on_in_hive"], json!(true), "{item}");
+}
+
 /// A session that Hive launched is run by Hive, and no other one of the log is. Once the person takes it into a
-/// terminal, it is theirs, and Hive's again once Hive goes on with it at their word.
+/// terminal, it is theirs, and Hive's again once Hive goes on with it at their word. It says since when somebody else
+/// is in it, and no more once an end follows.
 #[test]
 fn a_session_says_whether_the_last_process_on_it_is_one_of_hive() {
     let world = World::default();
-    let run_by_hive = |lines: Vec<String>| -> Vec<Value> {
+    let whose = |lines: Vec<String>| -> Vec<Value> {
         let followers = followed(&store_of(lines));
         let page = got(
             &over(&followers, &world, None),
@@ -629,15 +681,25 @@ fn a_session_says_whether_the_last_process_on_it_is_one_of_hive() {
             "limit=1000",
         );
         let items = page["items"].as_array().expect("the sessions").iter();
-        let said = items.filter(|item| !item["run_by_hive"].is_null());
-        said.map(|item| json!([item["session"]["id"], item["run_by_hive"]]))
-            .collect()
+        let said = items.filter(|item| {
+            let of_hive = [&item["run_by_hive"], &item["taken_since"]];
+            of_hive.iter().any(|said| !said.is_null())
+        });
+        said.map(|item| {
+            json!([
+                item["session"]["id"],
+                item["run_by_hive"],
+                item["taken_since"]
+            ])
+        })
+        .collect()
     };
     let launched = (RUNS_OF_LOG.iter()).position(|what| *what == What::Launched);
     let (_, _, session) = ids(launched.expect("one that Hive launched"), What::Launched);
-    let hives = vec![json!([session, true])];
+    let hives = vec![json!([session, true, null])];
+    let taken = |second: u32| json!(format!("2030-01-07T09:00:{second:02}.000Z"));
     let mut lines = lines();
-    assert_eq!(run_by_hive(lines.clone()), hives, "Hive launched it");
+    assert_eq!(whose(lines.clone()), hives, "Hive launched it");
     let ended = lines
         .iter()
         .find(|line| line.contains("session.ended") && line.contains(&session.to_string()));
@@ -645,20 +707,20 @@ fn a_session_says_whether_the_last_process_on_it_is_one_of_hive() {
     let mut then = |number: u32, kind: &str, source: &str, actor: Value| {
         let mut line = ended.clone();
         line["id"] = json!(id::<hive_core::event::EventId>(0x30000 + number));
-        line["at"] = json!(format!("2030-01-07T09:00:{number:02}.000Z"));
+        line["at"] = taken(number);
         (line["source"], line["actor"]) = (json!(source), actor);
         if kind == "session.resumed" {
             line["kind"] = json!(kind);
             line["data"] = json!({"rotation": null, "placement": null});
         }
         lines.push(line.to_string());
-        run_by_hive(lines.clone())
+        whose(lines.clone())
     };
     let none = Vec::<Value>::new();
     let person = json!({"kind": "person", "person": id::<hive_core::id::PersonId>(2)});
     assert_eq!(
         then(1, "session.resumed", "hook", Value::Null),
-        none,
+        [json!([session, null, taken(1)])],
         "in a terminal"
     );
     assert_eq!(
@@ -680,6 +742,25 @@ fn a_session_says_whether_the_last_process_on_it_is_one_of_hive() {
         then(5, "session.ended", "hook", Value::Null),
         hives,
         "it ended as one of Hive"
+    );
+    let person = json!({"kind": "person", "person": id::<hive_core::id::PersonId>(2)});
+    assert_eq!(then(6, "session.resumed", "hive", person), hives, "anew");
+    assert_eq!(
+        then(7, "session.resumed", "hook", Value::Null),
+        hives,
+        "the hook of that process"
+    );
+    for (second, what) in [(8, "a terminal beside it"), (9, "a second one")] {
+        assert_eq!(
+            then(second, "session.resumed", "hook", Value::Null),
+            [json!([session, true, taken(8)])],
+            "{what}"
+        );
+    }
+    assert_eq!(
+        then(10, "session.resumed", "hive", Value::Null),
+        hives,
+        "Hive's process is alone in it"
     );
 }
 
