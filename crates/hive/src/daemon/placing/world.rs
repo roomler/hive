@@ -28,6 +28,7 @@ use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::{Hosting, Project, ProjectFields, Trigger};
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Root};
+use hive_registry::kinds::accounts::ACCOUNTS_FILE;
 use hive_registry::kinds::{self, prices, project};
 use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_router::rules::stood::Stood;
@@ -281,6 +282,25 @@ impl World {
         self.writes("projects/shop/project.toml", &declares(1, limits));
     }
 
+    /// Writes the accounts file with the API account 1, its profile of Claude Code and this budget of a day, in
+    /// micro-dollars, where it has one. Before it stands the API account 2 with a budget of its own. That one has no
+    /// profile, so no launch goes there.
+    pub fn lists(&self, budget: Option<u64>) {
+        let budget = budget.map_or_else(String::new, |micros| {
+            let (dollars, rest) = (micros / 1_000_000, micros % 1_000_000);
+            format!("budget_per_day_usd = \"{dollars}.{rest:06}\"\n")
+        });
+        let spare = format!(
+            "[[account]]\nid = \"{}\"\nname = \"spare\"\nprovider = \"anthropic\"\nkind = \"api\"\nkey = \"vault:orchard/spare\"\nbudget_per_day_usd = 900\n\n",
+            account_id(2)
+        );
+        let text = format!(
+            "{spare}[[account]]\nid = \"{}\"\nname = \"api\"\nprovider = \"anthropic\"\nkind = \"api\"\nkey = \"vault:orchard/api\"\n{budget}\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/.claude-api\"\n",
+            account_id(1)
+        );
+        self.writes(ACCOUNTS_FILE, &text);
+    }
+
     /// What a model costs, in micro-dollars.
     pub fn price(&self, family: &str) -> u64 {
         cost_of(&self.prices(), &model(family), at(0))
@@ -326,17 +346,23 @@ impl World {
         list.expect("the shipped prices load").table
     }
 
-    /// The person's list: the API account 1.
+    /// The person's list: the API account 2, and behind it the API account 1.
     pub fn accounts() -> Vec<Account> {
-        let account = Account::new(AccountFields {
-            id: account_id(1),
-            name: "api".parse().expect("a name"),
-            provider: "anthropic".parse().expect("a provider"),
-            kind: AccountKind::Api,
-            fingerprint: Some(fingerprint()),
-            tags: Vec::new(),
-        });
-        vec![account.expect("an account of a test")]
+        let listed = |n: u8, name: &str, fingerprint| {
+            let made = Account::new(AccountFields {
+                id: account_id(n),
+                name: name.parse().expect("a name"),
+                provider: "anthropic".parse().expect("a provider"),
+                kind: AccountKind::Api,
+                fingerprint,
+                tags: Vec::new(),
+            });
+            made.expect("an account of a test")
+        };
+        vec![
+            listed(2, "spare", None),
+            listed(1, "api", Some(fingerprint())),
+        ]
     }
 
     /// The log, but for the starts of the runs `without`.

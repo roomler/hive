@@ -6,15 +6,16 @@
 //!   between ([`Told::after`]). A run that was taken into another one keeps a budget of its own, so that a command
 //!   which names the same run changes the same budget, and that budget holds the run which counts for it
 //!   ([`super::worker`]).
-//! - **What still holds the work** are the caps that stand beside this one, of commands and of project
-//!   files: of a project those of each project above it and those of its own files, and of a run those of
+//! - **What still holds the work** are the caps that stand beside this one, of commands and of files:
+//!   of a project those of each project above it and those of its own files, and of a run those of
 //!   each run above it and of each project that holds its work, by the same line as a worker is weighed by
-//!   ([`super::line`]). An account has none here: the file of the accounts may set a budget of a day for one, and
-//!   nothing holds it yet, so it is no cap that holds the work. What comes to hold it names it here as well.
+//!   ([`super::line`]). Of an account it is the budget of a day that the accounts file sets for it
+//!   ([`super::listed`]).
 //! - **What could not be asked** is said by the file. One that never read is said as that, and one that
 //!   reads and disagrees with another one as a project of which nobody knows what stands above it. The file of a
 //!   checkout that did not answer since the daemon started counts as one that never read, for the project to
-//!   which the home holds it ([`Grounds::unread`]), also where another file gives that project.
+//!   which the home holds it ([`Grounds::unread`]), also where another file gives that project. The accounts file
+//!   counts as never read where it stands and never loaded.
 //! - **What was not asked yet.** The file that sets a cap may lie in a checkout, which the daemon reads once it asks the
 //!   place of a run there ([`super::learning`]), and any checkout may declare any project. The budget of a run or
 //!   of a project is set at once all the same, since a folder may never answer, as on a drive that is away, and the
@@ -56,7 +57,7 @@ use hive_core::cost::Money;
 use hive_core::event::budget::{BudgetPlace, BudgetUnit, Set};
 use hive_core::event::needs::Withdrawn;
 use hive_core::event::{Data, Event, ReadEvent};
-use hive_core::id::{NodeId, ProjectId, RunId, SessionId};
+use hive_core::id::{AccountId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::placement::AccountRef;
 use hive_core::spine::Project;
@@ -76,6 +77,7 @@ use super::door::Door;
 use super::files::{Grounds, Stands};
 use super::learning::Unlearned;
 use super::line::Lines;
+use super::listed::{never_read, of_account};
 use super::runs::Runs;
 use super::worker::limits;
 use crate::daemon::inbox::serve::{At, read};
@@ -266,26 +268,32 @@ struct Changed {
     place: BudgetOf,
     cap: Option<Money>,
     accounts: Vec<Account>,
-    /// The caps of project files that stand at the same place.
+    /// The caps of files that stand at the same place.
     of_files: Vec<(CapPlace, Money)>,
     /// Whether every place and every checkout was asked whose files may set one more, and each file read.
     is_asked: bool,
 }
 
-/// Whether each project file was read that may set a cap: none never read, and none lies in a folder that was not
-/// asked.
+/// Whether each file was read that may set a cap: none never read, and none lies in a folder that was not asked.
 fn is_all_read(unweighed: &[Unasked]) -> bool {
     !unweighed.iter().any(|one| {
         matches!(
             one,
-            Unasked::ProjectFile { .. } | Unasked::RunFolder { .. } | Unasked::Other
+            Unasked::ProjectFile { .. }
+                | Unasked::AccountsFile { .. }
+                | Unasked::RunFolder { .. }
+                | Unasked::Other
         )
     })
 }
 
-/// The place and the cap of one that a project file sets.
+/// The place and the cap of one that a file sets.
 fn of_a_file(one: StillBinds) -> Option<(CapPlace, Money)> {
-    matches!(one.stands, CapStands::ProjectFile { .. }).then_some((one.place, one.cap))
+    let is_of_a_file = matches!(
+        one.stands,
+        CapStands::ProjectFile { .. } | CapStands::AccountsFile { .. }
+    );
+    is_of_a_file.then_some((one.place, one.cap))
 }
 
 impl Changed {
@@ -474,7 +482,10 @@ fn holds_beside(
             own.unwrap_or_default()
         }
         BudgetOf::Project { project } => held.over(project),
-        BudgetOf::Account { .. } => Vec::new(),
+        BudgetOf::Account { account } => {
+            found.of_the_accounts(snapshot, account);
+            Vec::new()
+        }
     };
     found.given(held, &projects);
     found.away(away, &projects);
@@ -530,6 +541,18 @@ impl Found {
             let file = file.to_owned();
             self.binds(place, per, cap, CapStands::ProjectFile { file });
         }
+    }
+
+    /// The cap that the accounts file sets for `account`, where it sets one, or the file where it never read.
+    fn of_the_accounts(&mut self, snapshot: &Snapshot, account: AccountId) {
+        if let Some((cap, file)) = of_account(snapshot, account) {
+            let stands = CapStands::AccountsFile {
+                file: file.to_owned(),
+            };
+            self.binds(CapPlace::Account { account }, CapPer::Day, cap, stands);
+        }
+        let never = never_read(snapshot).map(str::to_owned);
+        (self.unweighed).extend(never.map(|file| Unasked::AccountsFile { file }));
     }
 
     fn binds(&mut self, place: CapPlace, per: CapPer, cap: Money, stands: CapStands) {

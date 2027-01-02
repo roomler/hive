@@ -19,7 +19,7 @@ use super::super::budgets::Told;
 use super::super::desk::{Back, Desk, Went};
 use super::super::door::testing::WAY_OUT;
 use super::super::world::{
-    World, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
+    World, account_id, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
 };
 use super::*;
 use crate::accounts::known::Look;
@@ -514,6 +514,170 @@ fn what_is_held_for_a_launch_ends_with_its_first_request_and_with_its_end() {
         !next(&|of, by| of == session && by != agent, &|of| of != session),
         "{RULES}"
     );
+}
+
+/// The person's order of `accounts`, where the accounts file of the world lists them.
+fn listed_in(world: &World, accounts: &[Account]) -> OfOrder {
+    let (using, limits, skips) = (Using::default(), Readings::default(), Skips::default());
+    let listed = limits::Known {
+        accounts,
+        profiles: &[],
+    };
+    let look = Look::new(at(0), &using, listed, &limits, &skips);
+    let known = crate::accounts::known::Known::at(&look, &Inbox::new());
+    let harness = hive_claude::adapter::harness();
+    let person = Some(std::path::Path::new("/home/someone"));
+    let file = OfFile::read(&world.registry().current(), &harness, person, &|_| None);
+    OfOrder::new(known, file, node(), harness).expect("the file loads")
+}
+
+/// The person's order of the accounts of the world, in which the launch goes to the API account 1.
+fn the_api(world: &World) -> OfOrder {
+    listed_in(world, &World::accounts())
+}
+
+/// A launch on the API account 1, so many minutes after the start of the world.
+fn on_the_api(
+    desk: &Desk,
+    world: &World,
+    (n, level): (u8, Level),
+    minutes: i64,
+) -> Result<Launch, NoLaunch> {
+    let facts = known(world, &launch(n), minutes);
+    let placed = desk.launch(
+        (&facts, level),
+        &mut the_api(world),
+        |_, _| false,
+        |_| false,
+    );
+    placed.map(|(launch, _)| launch)
+}
+
+/// A world with the API account 1, this budget of its day, and what work on it has spent.
+fn on_a_budget(name: &str, cap: u64, spent: Vec<(u8, Timestamp, u64)>) -> World {
+    let mut world = World::new(name);
+    world.account = Some(AccountRef::Listed {
+        account: account_id(1),
+    });
+    world.lists(Some(cap));
+    world.spent = spent;
+    world
+}
+
+fn micros(micros: u64) -> Left {
+    Left::Within(Money::from_micros(micros).expect("an amount of a test"))
+}
+
+/// The budget of the accounts file is what the session gets as its cap, and refuses the launch where it is reached.
+#[test]
+fn the_budget_of_the_accounts_file_holds_a_launch_on_its_account() {
+    let cap = 60_000_000;
+    for level in [Level::Advise, Level::Enforce] {
+        let launched = |world: &World| on_the_api(&Desk::default(), world, (1, level), 10);
+        let world = on_a_budget("launch-accounts-file", cap, vec![(11, at(6), 7)]);
+        let launch = launched(&world).expect("it is placed");
+        assert_eq!(launch.left, micros(cap - 7), "{level:?}: {RULES}");
+
+        let world = on_a_budget("launch-accounts-reached", cap, vec![(11, at(6), cap)]);
+        let no = launched(&world).expect_err("its budget is reached");
+        let record = no.record.expect("the refusal of a budget is recorded");
+        assert!(
+            matches!(record.bound.place, BoundPlace::Account { .. }),
+            "{level:?}"
+        );
+    }
+    let world = on_a_budget("launch-accounts-shadow", cap, Vec::new());
+    let shadow = world.asks(|around| {
+        let facts = facts(&launch(1), &world.place(), (at(10), Level::Shadow), around);
+        let facts = facts.expect("the facts of a test");
+        facts.outcome(Level::Shadow, &the_api(&world), &Holds::default())
+    });
+    let no = shadow.0.expect_err("nothing would keep the session to it");
+    assert!(
+        no.words.contains("the budget of the account's day holds"),
+        "{}",
+        no.words
+    );
+}
+
+/// Where a request stands in the day of the account whose cost nobody knows or can estimate, nobody knows what is
+/// left, and the launch says so and what helps. It is that day's alone.
+#[test]
+fn what_was_spent_on_an_account_and_nobody_knows_leaves_nobody_knowing_what_is_left() {
+    let mut world = on_a_budget("launch-accounts-unknown", 60_000_000, Vec::new());
+    world.unpriced = vec![(12, 2, at(6))];
+    let left = |minutes| {
+        let launch = on_the_api(&Desk::default(), &world, (1, Level::Enforce), minutes);
+        launch.expect("it is placed").left
+    };
+    let Left::Unknown(words) = left(10) else {
+        panic!("somebody knows: {RULES}");
+    };
+    assert!(
+        words.contains("the budget of the account's day whose cost nobody knows"),
+        "{words}"
+    );
+    assert_eq!(left(MIDNIGHT), micros(60_000_000), "{RULES}");
+}
+
+/// The first minute of the next day, in the minutes of the world, which begins at nine.
+const MIDNIGHT: i64 = 15 * 60;
+
+/// A day's budget is whole again at midnight, and the amount that a session was launched with stays what it was. A
+/// clock that is set back over midnight finds the day before as it was left, so that day is not spent twice.
+#[test]
+fn the_budget_of_an_account_goes_by_the_day_of_the_daemon_and_a_clock_set_back_gives_no_day_twice()
+{
+    let cap = 60_000_000;
+    let world = on_a_budget("launch-midnight", cap, vec![(11, at(6), cap - 9_000_000)]);
+    let desk = Desk::default();
+    let left = |n, minutes| {
+        let launch = on_the_api(&desk, &world, (n, Level::Advise), minutes);
+        launch.map(|launch| launch.left)
+    };
+    let before = left(1, MIDNIGHT - 1).expect("there is money left");
+    assert_eq!(before, micros(9_000_000), "{RULES}");
+    // The first session is not asked again, so it may spend its amount beside the whole cap of the next day.
+    let later = MIDNIGHT + 30;
+    assert_eq!(left(2, later).expect("a new day"), micros(cap), "{RULES}");
+
+    let world = on_a_budget("launch-set-back", cap, vec![(11, at(6), cap)]);
+    let left = |minutes| {
+        let launch = on_the_api(&Desk::default(), &world, (1, Level::Advise), minutes);
+        launch.map(|launch| launch.left).ok()
+    };
+    for (minutes, wanted) in [
+        (MIDNIGHT - 1, None),
+        (MIDNIGHT, Some(micros(cap))),
+        // The clock is set back by two minutes.
+        (MIDNIGHT - 2, None),
+    ] {
+        assert_eq!(left(minutes), wanted, "{minutes}: {RULES}");
+    }
+}
+
+/// Of launches at one moment each sees what is held for those before it, which is the price of their models and not
+/// the amount that they were given. So three of them may spend nearly three times the cap together, and the page of
+/// cost says so. Where the cap is no more than that price, the second one waits.
+#[test]
+fn launches_at_one_moment_see_what_is_held_for_each_other_and_each_gets_the_rest() {
+    let cap = 60_000_000;
+    let world = on_a_budget("launch-at-once", cap, Vec::new());
+    let held = world.price("sonnet");
+    assert!(held > 0 && held * 2 < cap, "{held}");
+    let desk = Desk::default();
+    for (n, before) in (1..).zip(0..3) {
+        let launch = on_the_api(&desk, &world, (n, Level::Enforce), 10).expect("it is placed");
+        assert_eq!(launch.hold.map(Money::micros), Some(held), "{RULES}");
+        assert_eq!(launch.left, micros(cap - before * held), "{RULES}");
+    }
+
+    let world = on_a_budget("launch-the-last", held, Vec::new());
+    let desk = Desk::default();
+    let enforce = |n| on_the_api(&desk, &world, (n, Level::Enforce), 10);
+    assert_eq!(enforce(1).expect("the first").left, micros(held), "{RULES}");
+    let no = enforce(2).expect_err("all of it is held for the first");
+    assert_eq!(Kind::of(&no), Kind::Held, "{}", no.words);
 }
 
 /// In shadow the routes alone choose where no budget holds the launch, and one that a budget holds is refused,

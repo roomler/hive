@@ -1,5 +1,7 @@
 //! The caps that the answer of the command names, and the sessions that a budget holds or may hold.
 
+use std::path::Path;
+
 use hive_core::clock::SeededEntropy;
 use hive_core::event::{
     EventFields, EventId, EventKey, Kind as _, KindName, ReportKey, Source, agent, run, session,
@@ -61,6 +63,10 @@ fn beside_away(
         parts.reverse();
         parts.join("/")
     };
+    let name_of = |file: &str| {
+        let name = Path::new(file).file_name().expect("the name of a file");
+        name.to_str().expect("a text").to_owned()
+    };
     let binds = binds.iter().map(|one| {
         let place = match one.place {
             CapPlace::Run { run } => {
@@ -71,6 +77,10 @@ fn beside_away(
                 let named = (0..40).find(|n| project_id(*n) == project);
                 format!("project {}", named.expect("a project of the test"))
             }
+            CapPlace::Account { account } => {
+                assert!(account == account_id(1), "the account of the test");
+                "account 1".to_owned()
+            }
             ref other => panic!("{other:?} holds no work of the test"),
         };
         let is_per_run = matches!(one.place, CapPlace::Run { .. });
@@ -79,12 +89,14 @@ fn beside_away(
         let stands = match &one.stands {
             CapStands::Command {} => "by command".to_owned(),
             CapStands::ProjectFile { file } => end(file),
+            CapStands::AccountsFile { file } => name_of(file),
             other => panic!("{other:?} is no place of a cap of the test"),
         };
         format!("{place}: {} {stands}", one.cap.micros() / 1_000_000)
     });
     let unweighed = unweighed.iter().map(|one| match one {
         Unasked::ProjectFile { file } => format!("never read: {}", end(file)),
+        Unasked::AccountsFile { file } => format!("never read: {}", name_of(file)),
         Unasked::ProjectAbove { file } => format!("nobody knows above: {}", end(file)),
         Unasked::RunAbove {} => "a run above".to_owned(),
         Unasked::ProjectUnknown { project } => {
@@ -203,6 +215,86 @@ fn the_answer_names_every_other_cap_that_holds_all_the_work_of_the_place() {
     ] {
         let found = beside(&world, place);
         assert_eq!(found, (binds.to_vec(), Vec::new()), "{place:?}: {RULES}");
+    }
+}
+
+/// Beside the budget of an account stands the one of its day in the accounts file, and where that file never loaded
+/// nobody knows whether it sets one.
+#[test]
+fn the_budget_of_the_accounts_file_is_named_beside_that_of_a_command() {
+    let world = capped("setting-accounts");
+    let purse = BudgetOf::Account {
+        account: account_id(1),
+    };
+    for (cap, binds) in [
+        (
+            Some(60_000_000),
+            vec!["account 1: 60 accounts.toml".to_owned()],
+        ),
+        (None, Vec::new()),
+    ] {
+        world.lists(cap);
+        assert_eq!(beside(&world, purse), (binds, Vec::new()), "{RULES}");
+    }
+    world.lists(Some(60_000_000));
+    let (binds, _) = beside(&world, of_project(1));
+    assert!(
+        !binds.iter().any(|one| one.contains("account")),
+        "{binds:?}"
+    );
+
+    world.writes("accounts.toml", "[[account]]\nid = \n");
+    let (binds, unweighed) = beside(&world, purse);
+    assert_eq!(binds, Vec::<String>::new(), "{RULES}");
+    assert_eq!(unweighed, ["never read: accounts.toml"], "{RULES}");
+    let (_, unweighed) = found_beside(&world, purse, &[]);
+    assert!(!is_all_read(&unweighed), "{RULES}");
+}
+
+/// The item of a reached budget of an account stays while the accounts file still sets the cap that it names.
+#[test]
+fn what_was_reached_on_an_account_stays_while_its_file_sets_the_same_cap() {
+    let listed = AccountRef::Listed {
+        account: account_id(1),
+    };
+    for (in_the_file, goes) in [
+        (Some(15_000_000), false),
+        (Some(20_000_000), true),
+        (None, true),
+    ] {
+        let world = World::new("setting-account-reached");
+        world.lists(in_the_file);
+        let place = BudgetOf::Account {
+            account: account_id(1),
+        };
+        let (binds, unweighed) = found_beside(&world, place, &[]);
+        let (tree, told) = (world.tree(), world.told());
+        let runs = Runs {
+            tree: &tree,
+            told: &told,
+        };
+        let changed = Changed {
+            place,
+            cap: Some(dollars(99)),
+            accounts: World::accounts(),
+            of_files: binds.into_iter().filter_map(of_a_file).collect(),
+            is_asked: is_all_read(&unweighed),
+        };
+        let mut reached = reached_of(14).into_fields();
+        reached.run = None;
+        let Data::BudgetReached(budget) = &mut reached.data else {
+            panic!("the event of a reached budget");
+        };
+        budget.budget = BudgetPlace::Account {
+            account: listed.clone(),
+        };
+        budget.day = Some(hive_core::event::budget::BudgetDay {
+            from: at(0),
+            until: at(60),
+        });
+        let reached = Event::new(reached).expect("an event of an account");
+        let is_over = changed.takes_away(&reached, runs);
+        assert_eq!(is_over, goes, "{in_the_file:?}: {RULES}");
     }
 }
 

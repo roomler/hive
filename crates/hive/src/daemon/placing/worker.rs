@@ -9,7 +9,8 @@
 //!   (`super::budgets`), also of one that the tree forgot since it folded, and of each project that holds
 //!   it (`super::line`), by the files and by the project tree, so that a budget holds the work by either;
 //! - **the budgets** are those that the person set by a command (`super::budgets`), the cap of a day
-//!   of each project file of the line, and the cap of a run of the files of each run's own project;
+//!   of each project file of the line, the cap of a run of the files of each run's own project, and the cap of a
+//!   day of each account in the accounts file (`super::listed`), which holds the work on that account;
 //! - **what was spent** is read only where one of those budgets holds the work: every line of cost for the
 //!   budget of a run, and else those of the day of the spawn. The start of a run is no bound for its lines,
 //!   since a request may be older: a run opens at the first event of its session that comes;
@@ -90,6 +91,7 @@ use super::files::Stands;
 use super::item::Estimated;
 use super::kept::{Asked, Kept};
 use super::line::Lines;
+use super::listed::of_accounts;
 use super::prices::Prices;
 use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
@@ -369,6 +371,7 @@ pub fn weighing(
     let mut budgets = known.budgets(around.accounts, holds);
     budgets.extend(around.gives);
     budgets.extend(of_days(&files));
+    budgets.extend(of_accounts(snapshot));
     for one in runs {
         // The cap of a run stands in the files of the projects that hold its own work.
         let of = (*one == run).then_some(project);
@@ -1130,6 +1133,49 @@ mod tests {
                 panic!("{what}: {reached:?}");
             };
             assert_eq!(refusal.run, run, "{what}");
+        }
+    }
+
+    /// The budget of a day that the accounts file sets for an account holds the work on it, as one that a command
+    /// sets there, and the tighter of the two binds. A session on another account, or on one that nobody knows, is not
+    /// held by it.
+    #[test]
+    fn a_budget_of_the_accounts_file_holds_the_worker_on_its_account_alone() {
+        let on = |n: u8| {
+            Some(AccountRef::Listed {
+                account: account_id(n),
+            })
+        };
+        let mut world = World::new("placing-accounts-file");
+        world.account = on(1);
+        let (deep, standard) = (world.price("opus"), world.price("sonnet"));
+        world.spent = vec![(11, at(6), 7)];
+        world.lists(None);
+        assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Deep), "no budget");
+        for (cap, wanted) in [
+            (deep + 7, Some(Tier::Deep)),
+            (deep + 6, Some(Tier::Standard)),
+            (7, None),
+        ] {
+            world.lists(Some(cap));
+            assert_eq!(tier(&of_reviewer(&world)), wanted, "{cap}: {RULES}");
+        }
+
+        let by_command = |cap| {
+            let account = on(1).expect("an account");
+            vec![(BudgetPlace::Account { account }, None, cap)]
+        };
+        for (in_the_file, of_the_command) in [(deep + 7, standard + 7), (standard + 7, deep + 7)] {
+            world.lists(Some(in_the_file));
+            world.set = by_command(of_the_command);
+            assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Standard), "{RULES}");
+        }
+
+        world.set = Vec::new();
+        world.lists(Some(1));
+        for other in [on(2), None] {
+            world.account = other;
+            assert_eq!(tier(&of_reviewer(&world)), Some(Tier::Deep), "{RULES}");
         }
     }
 

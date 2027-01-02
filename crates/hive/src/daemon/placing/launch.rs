@@ -31,6 +31,10 @@
 //!   the default profile takes a session only where an account of the list names it. Where no account takes the
 //!   session, the refusal says why of each, and a question of the order is raised in the inbox beside it
 //!   ([`Became::asks`]). No session starts on the account that the question is about before the answer.
+//! - **The budget of an account** holds the launch that the order places on it, whether a command set it or the
+//!   accounts file (`super::listed`). It is one of the day of the launch, by the clock of the daemon: what was spent
+//!   before midnight counts in no launch after it, and a clock that is set back over midnight finds the day before as
+//!   it was left.
 //! - **The hold** is taken in the step that places the launch (`super::desk::Desk::launch`), in the name of
 //!   its session and its agent. It ends with the first request of them that is counted, with their end, with a
 //!   launch that did not begin, or by its time. It is in memory, so a daemon that starts holds nothing.
