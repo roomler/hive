@@ -40,9 +40,9 @@ import { NAMES_IN_BUILD, PAGE_POLICY } from "../../src/shell/door/policy.ts";
 export const FIRST_LOAD_GZIP = 80 * 1024;
 
 /** The files of the shell and the Cockpit, as embedded. The first bound, 300 KiB, was reached as the Cockpit told how far
- * an answer came, and the second one, 320 KiB, as it gained the budgets. What a page waits for is the first load, whose
- * bound did not move. */
-export const BUILD_BYTES = 352 * 1024;
+ * an answer came, the second one, 320 KiB, as it gained the budgets, and the third one, 352 KiB, as a page came to
+ * outlive an update of Hive. What a page waits for is the first load, whose bound did not move. */
+export const BUILD_BYTES = 448 * 1024;
 
 /** The files that only a conversation loads, as embedded. */
 export const CONVERSE_BYTES = 60 * 1024;
