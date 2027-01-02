@@ -2,8 +2,8 @@
 //! requests with and without the harness's id, calls, decisions, turns, ends of sessions, raises,
 //! answers, expiries, withdrawals and deferrals are read through the index and through the walk
 //! that the inbox made before it, and both give the same items that wait, the same requests that
-//! wait for an item, the same raises, the same things due, the same next deadline and the same answered
-//! permissions whose request waits still.
+//! wait for an item, the same raises, the same things due, the same next deadline, the same answered
+//! permissions whose request waits still, and the same items about a limit.
 
 use hive_core::event::EventId;
 use hive_core::needs::NeedsYouKind;
@@ -74,7 +74,7 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
             7..=9 => {
                 let place = draw.of(&[At::Installation, At::Session(s), At::Turn(s, t)]);
                 // A failure sits at the session that crashed.
-                let (place, kind) = match (draw.below(4), requests.last()) {
+                let (place, kind) = match (draw.below(5), requests.last()) {
                     (0, Some(request)) => {
                         (place, json!({"kind": "permission", "request": request}))
                     }
@@ -82,6 +82,10 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
                     (2, _) => (
                         At::Session(s),
                         json!({"kind": "failure", "cause": {"kind": "crashed"}}),
+                    ),
+                    (3, _) => (
+                        place,
+                        json!({"kind": "limit", "used_up": null, "move_to": null, "window": null}),
                     ),
                     _ => (place, question()),
                 };
@@ -166,6 +170,13 @@ fn answered_walked(inbox: &Inbox) -> Vec<Entry> {
     entries
 }
 
+/// The items about a limit, as the walk over every item gives them.
+fn limits_walked(inbox: &Inbox) -> Vec<Entry> {
+    let mut entries = inbox.entries();
+    entries.retain(|entry| matches!(entry.raised.kind, NeedsYouKind::Limit { .. }));
+    entries
+}
+
 /// What falls due, as the walk over every item gave it.
 fn due_walked(inbox: &Inbox, now: Timestamp) -> Vec<Due> {
     waiting_walked(inbox)
@@ -219,7 +230,7 @@ fn done_walked(inbox: &Inbox, idles: &Idles) -> Vec<Option<hive_core::id::Sessio
 /// log: equal, over logs of many seeds and of each length up to the whole.
 #[test]
 fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
-    let mut waited = (0, 0, 0, 0, 0);
+    let mut waited = (0, 0, 0, 0, 0, 0);
     for seed in 0..80 {
         let (log, requests) = generated(seed, 160);
         for length in [20, 60, 100, 160] {
@@ -234,6 +245,12 @@ fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
             assert_eq!(
                 answered,
                 answered_walked(&inbox),
+                "seed {seed}, {length} events"
+            );
+            let limits = inbox.limits();
+            assert_eq!(
+                limits,
+                limits_walked(&inbox),
                 "seed {seed}, {length} events"
             );
             let unasked: Vec<EventId> = inbox.unasked().iter().map(|asked| asked.event).collect();
@@ -280,14 +297,35 @@ fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
             waited.2 += inbox.entries().len() - waiting.len();
             waited.3 += due(&inbox, at(170)).len();
             waited.4 += answered.len();
+            waited.5 += limits.len();
         }
     }
-    // The logs hold every case: items that wait and that closed, requests that wait, things due, and
-    // permissions that were answered while their request waits.
+    // The logs hold every case: items that wait and that closed, requests that wait, things due,
+    // permissions that were answered while their request waits, and items about a limit.
     assert!(
-        waited.0 > 100 && waited.1 > 20 && waited.2 > 100 && waited.3 > 20 && waited.4 > 20,
+        waited.0 > 100 && waited.1 > 20 && waited.2 > 100 && waited.3 > 20,
         "{waited:?}"
     );
+    assert!(waited.4 > 20 && waited.5 > 100, "{waited:?}");
+}
+
+/// An item about a limit stands once among those, by its earliest raise, also where that comes after a later
+/// one, and not where the earliest raise is about something else.
+#[test]
+fn an_item_about_a_limit_stands_where_its_earliest_raise_puts_it() {
+    let limit = || json!({"kind": "limit", "used_up": null, "move_to": null, "window": null});
+    let raise = |minute, n, kind| raised(minute, n, At::Installation, kind, None);
+    let of = |log: &[String]| {
+        let limits = inbox_of(log).limits();
+        let ids = limits.iter().map(|entry| entry.raised.id);
+        ids.collect::<Vec<_>>()
+    };
+    let mut log = vec![raise(5, 1, limit()), raise(3, 2, limit())];
+    assert_eq!(of(&log), [item(2), item(1)]);
+    log.push(raise(2, 1, limit()));
+    assert_eq!(of(&log), [item(1), item(2)]);
+    log.push(raise(1, 2, question()));
+    assert_eq!(of(&log), [item(1)]);
 }
 
 /// The index depends only on the set of events: a generated log, taken in any order, gives the

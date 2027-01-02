@@ -43,7 +43,8 @@
 //! over what stands, never over every item ever raised: the items that wait, by their numbers, the
 //! permissions that were answered and whose request has not ended, which the daemon gives to the
 //! sessions that asked ([`super::give`]), and the requests that no item is about and that have not
-//! ended. Each index is a function of the set of events, as the rest of the state is.
+//! ended. The items about a limit are indexed as well, whether they wait or not, since each launch asks for
+//! them by the order of the person's accounts. Each index is a function of the set of events, as the rest of the state is.
 //!
 //! The inbox parts its state by group ([`Parted`]): as a group folds, it forgets the items of the
 //! group that no longer wait and what it holds of the sessions of the group, the requests, the
@@ -307,6 +308,8 @@ pub struct Inbox {
     /// The items about a permission that have an answer in force and whose request has not ended, in
     /// the order of their numbers.
     answered: BTreeSet<(Timestamp, NeedsYouId)>,
+    /// The items about a limit, in the order of their numbers.
+    limits: BTreeSet<(Timestamp, NeedsYouId)>,
     /// The requests that no item is about and that have not ended, by time and then by id.
     open: BTreeSet<(Timestamp, EventId)>,
     /// What it holds of each session.
@@ -407,6 +410,13 @@ impl Inbox {
     pub fn waiting(&self) -> Vec<Entry> {
         self.waits
             .iter()
+            .filter_map(|(_, item)| self.entry(*item))
+            .collect()
+    }
+
+    /// The items about a limit, whether they wait or not, in the order of their numbers.
+    pub fn limits(&self) -> Vec<Entry> {
+        (self.limits.iter())
             .filter_map(|(_, item)| self.entry(*item))
             .collect()
     }
@@ -837,8 +847,7 @@ impl Inbox {
             if let Ok(place) = self.order.binary_search(&(at, item.id)) {
                 self.order.remove(place);
             }
-            self.waits.remove(&(at, item.id));
-            self.answered.remove(&(at, item.id));
+            self.unindexed(at, item.id);
         }
         if let Some(at) = after
             && let Err(place) = self.order.binary_search(&(at, item.id))
@@ -995,8 +1004,7 @@ impl Inbox {
             self.items.remove(&item);
         }
         if let Some(at) = before {
-            self.waits.remove(&(at, item));
-            self.answered.remove(&(at, item));
+            self.unindexed(at, item);
         }
         // An item whose place stays is not moved: that would shift the rest of the list for each item.
         if before != after {
@@ -1014,8 +1022,15 @@ impl Inbox {
         self.rewait(item);
     }
 
-    /// Puts an item in the index of what waits and in that of what was answered, or takes it out, as
-    /// where it stands says.
+    /// Takes an item that was raised at `at` out of each index of items.
+    fn unindexed(&mut self, at: Timestamp, item: NeedsYouId) {
+        self.waits.remove(&(at, item));
+        self.answered.remove(&(at, item));
+        self.limits.remove(&(at, item));
+    }
+
+    /// Puts an item in each index of items or takes it out of it, as what it is about and where it stands
+    /// say.
     fn rewait(&mut self, item: NeedsYouId) {
         #[cfg(test)]
         REWAITED.with(|count| count.set(count.get() + 1));
@@ -1028,6 +1043,8 @@ impl Inbox {
         };
         let entry = parts.entry();
         let answered = entry.as_ref().is_some_and(|entry| self.goes_on(entry));
+        let of_a_limit = (entry.as_ref())
+            .is_some_and(|entry| matches!(entry.raised.kind, NeedsYouKind::Limit { .. }));
         if entry.is_some_and(|entry| entry.state().waits()) {
             self.waits.insert((at, item));
         } else {
@@ -1037,6 +1054,11 @@ impl Inbox {
             self.answered.insert((at, item));
         } else {
             self.answered.remove(&(at, item));
+        }
+        if of_a_limit {
+            self.limits.insert((at, item));
+        } else {
+            self.limits.remove(&(at, item));
         }
     }
 
@@ -1103,8 +1125,7 @@ impl Inbox {
             self.items.insert(item, kept);
         }
         if let Some((&(at, _), _)) = parts.raises.first_key_value() {
-            self.waits.remove(&(at, item));
-            self.answered.remove(&(at, item));
+            self.unindexed(at, item);
         }
         for raise in parts.raises.values() {
             if let Some(of) = raise
@@ -1168,6 +1189,7 @@ impl Inbox {
             order: _,
             waits: _,
             answered: _,
+            limits: _,
             // Where the session itself went from.
             of_session: _,
             kept: _,
@@ -1373,6 +1395,7 @@ impl Parted for Inbox {
             order: _,
             waits: _,
             answered: _,
+            limits: _,
             // With each session, in `forget_session`.
             open: _,
             of_session: _,
