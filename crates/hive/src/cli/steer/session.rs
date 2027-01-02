@@ -330,7 +330,7 @@ pub(super) fn judged(
 ///
 /// Where no answer came, or one that does not say what became of the command, the daemon may have taken it.
 /// `may_stand` is said then beside the fault, for a command that does its work twice where it is sent twice.
-pub(super) fn sent(
+pub(in crate::cli) fn sent(
     call: &mut Call<'_, '_>,
     route: &'static str,
     commanded: io::Result<Commanded>,
@@ -364,7 +364,7 @@ pub(super) fn told(
 }
 
 /// Asks `question` on the standard error, and reads the answer: `true` for `y` or `yes`.
-pub(super) fn confirmed(call: &mut Call<'_, '_>, question: &str) -> bool {
+pub(in crate::cli) fn confirmed(call: &mut Call<'_, '_>, question: &str) -> bool {
     let _ = write!(call.errors, "{question}");
     let _ = call.errors.flush();
     let line = first_line(call.input);
