@@ -829,6 +829,46 @@ fn the_home_keeps_whether_a_hook_named_a_process() {
     }
 }
 
+/// A process that went on in another session is in the one of before no more, also after a restart and a hook of between
+/// its start and its end that comes late, until a hook of it says that it came back. A file of an earlier build does not say
+/// that it left, so it counts as one that did not.
+#[test]
+fn the_home_keeps_who_left_a_session() {
+    for (what, is_told, is_in) in [
+        ("as this build writes it", true, false),
+        ("as an earlier one did", false, true),
+    ] {
+        let (home, told) = (home(), Arc::new(Told::default()));
+        told.runs(41, 7);
+        let session = draw_session(1);
+        let in_it = [Process { id: 41, made: 7 }];
+        let mut watched = start(&home, &told);
+        watched.watch(&[session], 41, minute(-5));
+        assert_eq!(watched.are_in(session), in_it, "{what}");
+        watched.left(session, 41, minute(-2));
+        watched.reported_end(session, 41, minute(-2));
+        assert_eq!(watched.are_in(session), [], "{what}");
+        if !is_told {
+            let text = std::fs::read_to_string(file(&home)).expect("the file");
+            let mut older: serde_json::Value = serde_json::from_str(&text).expect("it reads");
+            let naming = older.pointer_mut("/named/0");
+            let naming = naming.and_then(serde_json::Value::as_object_mut);
+            let took = naming.expect("an entry").remove("left");
+            assert!(took.is_some_and(|left| !left.is_null()), "the premise");
+            std::fs::write(file(&home), older.to_string()).expect("a file of before");
+        }
+        let mut then = start(&home, &told);
+        assert_eq!(then.are_in(session).len(), usize::from(is_in), "{what}");
+        then.watch(&[session], 41, minute(-3));
+        assert_eq!(then.are_in(session).len(), usize::from(is_in), "{what}");
+        then.watch(&[session], 41, minute(1));
+        let mut later = start(&home, &told);
+        for watched in [&mut then, &mut later] {
+            assert_eq!(watched.are_in(session), in_it, "{what}: it came back");
+        }
+    }
+}
+
 /// A harness that nobody names acts after a start of the daemon, before the file of the home reads. Once it
 /// does, it says that a hook named another harness, so the last act counts, but where a start that names its
 /// harness came after it.
@@ -1993,6 +2033,8 @@ fn an_entry_that_names_no_harness_leaves_the_file_at_the_start() {
     late.watch(&[two], 41, minute(1));
     let naming = Naming {
         since: minute(0),
+        last: minute(0),
+        left: None,
         shown: Shown::Unsaid,
         by_a_hook: false,
     };

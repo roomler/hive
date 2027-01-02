@@ -180,6 +180,7 @@ use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
 use serde::Deserialize;
 
+use super::launched::keeper::Record;
 use super::launched::part::Begins;
 use super::sources::Deadline;
 use super::spool::Note;
@@ -907,6 +908,14 @@ pub trait Launches: Send + Sync {
     /// process its harness is, or the log holds that it did not begin (`Launched::beginning`). None where that is not
     /// known.
     fn beginning(&self) -> BTreeMap<SessionId, Begins> {
+        BTreeMap::new()
+    }
+
+    /// Those of `sessions` that the part holds and whose harness runs, each with the process that it is
+    /// ([`Versions::runs`](super::launched::part::Versions::runs)). It asks the system, so the hub is asked for
+    /// nothing meanwhile.
+    fn runs(&self, sessions: &BTreeSet<SessionId>) -> BTreeMap<SessionId, Record> {
+        let _ = sessions;
         BTreeMap::new()
     }
 

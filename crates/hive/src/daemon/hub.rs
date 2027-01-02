@@ -495,6 +495,8 @@ pub struct Hub<S: Store> {
     /// What wakes the task that runs the passes of the writer of shadow mode
     /// ([`Hub::shadow_notice`]).
     shadow_notice: Arc<Notify>,
+    /// What asks for a look at the processes of Hive whose session counts as ended ([`runs_on`]).
+    looks_soon: Arc<Notify>,
     ingest: Ingest,
     projects: Vec<Project>,
     adapters: Vec<Arc<dyn Adapter>>,
@@ -2881,6 +2883,7 @@ where
             viewed: Arc::default(),
             shadow_due: false,
             shadow_notice: Arc::default(),
+            looks_soon: Arc::default(),
             projects: vec![unfiled(parts.ingest.home().unfiled)],
             ingest: parts.ingest,
             adapters: parts.adapters,
@@ -5819,6 +5822,10 @@ where
             self.diagnostics
                 .say(withheld_line(harness.as_str(), &withheld));
         }
+        let mut events = observed.events.iter();
+        if events.any(|event| matches!(event.data, Data::PermissionRequested(_))) {
+            self.looks_soon.notify_one();
+        }
         // The harness that Hive started says its own folder, as a hook does.
         let through = through
             .resolving(&self.resolve)
@@ -7077,6 +7084,7 @@ where
             let harness = &adapter.declaration().harness;
             self.look_at(back, harness, &body, Box::new(gives))
         });
+        let looks_soon = Arc::clone(&self.looks_soon);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let stated = stated_by();
             let mut taking = taking;
@@ -7497,6 +7505,16 @@ where
                 .filter(|event| matches!(event.data, Data::SessionEnded(_)))
                 .filter_map(|event| Some((event.session?, event.at)))
                 .collect();
+            if !ended.is_empty() {
+                looks_soon.notify_one();
+            }
+            let who = whose_end::Who {
+                launches: launches.as_deref(),
+                watch: &watch,
+                tree: &viewed.tree,
+                sources: (hub_clock.as_ref(), hub_entropy.as_ref()),
+            };
+            let runs_on = whose_end::placed(&mut events, process, &who, (writer, view))?;
             // Those that a harness ended which nobody names, and those in which one acts, by a hook that says so
             // (`watch.rs`, An act that names no harness).
             let (over, unnamed): (Vec<SessionId>, Vec<SessionId>) = (sessions.iter().copied())
@@ -7526,6 +7544,7 @@ where
                 if let Some(called) = process {
                     watch.watch(&sessions, called, fired);
                     for &(session, at) in &ended {
+                        watch.left(session, called, fired);
                         watch.reported_end(session, called, at);
                     }
                 }
@@ -7703,6 +7722,7 @@ where
             events.extend(told);
             events.extend(decisions);
             events.extend(by_the_shim);
+            events.extend(runs_on);
             // A session that starts below a checkout has the registry add the checkout before
             // its run is filed (`Checkouts`).
             let declarations = {
@@ -10919,10 +10939,12 @@ mod let_go;
 pub(super) mod order;
 pub mod over;
 pub mod own;
+pub mod runs_on;
 pub mod search;
 mod spawned;
 mod turn;
 mod waiting;
+mod whose_end;
 
 #[cfg(test)]
 pub(crate) mod asked;
