@@ -61,7 +61,7 @@ const within = (temporary) => ({ exists: (p) => !path.relative(temporary, p).sta
  * has ended. A stand-in that does not rest within two minutes of the real clock fails the session,
  * and the clock ends the pseudo-terminal first, which would keep the tests running.
  * `started` is given the pseudo-terminal, and `sent` holds what the session wrote, each with how long after the
- * last text of the screen it did. Where `late` is given, its file is made once its time has passed since the
+ * last text of the screen it did. `type` writes to the stand-in beside the session, as what makes it draw. Where `late` is given, its file is made once its time has passed since the
  * stand-in asked for the second command, and the time then stands until the stand-in has done what it does at it.
  * @param {string} log the file to which the stand-in says that it rests
  * @param {{ file: string, time: number } | null} late
@@ -114,7 +114,7 @@ function movedClock(log, late) {
     } while (!over && !rests());
     now += ms;
   };
-  return { clock: { now: () => now, after }, started, sent };
+  return { clock: { now: () => now, after }, started, sent, type: (/** @type {string} */ keys) => void child?.stdin?.write(keys) };
 }
 
 /**
@@ -123,10 +123,11 @@ function movedClock(log, late) {
  * `loose` is given, the session is given it, and a session that throws gives what it threw as
  * `failed`, with no ending. With `moved` the session goes by a clock of its own ([`movedClock`]), `took` is
  * the time of that clock, and `sent` what it says of the keys; `late` goes by that clock alone. With `stands`
- * the real time stands for the session once it ends the pseudo-terminal by force, until that has ended.
+ * the real time stands for the session once it ends the pseudo-terminal by force, until that has ended, and
+ * for two minutes at most, so that one that does not end fails the test and does not keep it running.
  * @param {import("node:test").TestContext} t
  * @param {{ mode: string, script?: import("./session.mjs").Prompt[], bounds?: Partial<typeof BOUNDS>, cap?: number,
- *   read?: (bench: import("./bench.mjs").Bench) => Promise<import("./session.mjs").Reading>, deaf?: boolean, more?: string[], command?: string,
+ *   read?: (bench: import("./bench.mjs").Bench, moved: ReturnType<typeof movedClock> | null) => Promise<import("./session.mjs").Reading>, deaf?: boolean, more?: string[], command?: string,
  *   again?: string, againCall?: string, againAt?: "answer", late?: number, allowed?: boolean, redraw?: string, screens?: import("./session.mjs").Screen[], own?: (words: string, log: () => any[]) => boolean, loose?: Set<string>,
  *   leaves?: number, exits?: number, drawLate?: number, moves?: boolean, stuck?: boolean, refused?: string, moved?: boolean, stands?: boolean }} how
  */
@@ -151,7 +152,7 @@ async function sitting(t, how) {
   const moved = how.moved ? movedClock(log, how.late ? { file: path.join(temporary, "late"), time: how.late } : null) : null;
   /** @type {number | null} */
   let stood = null;
-  const stands = { now: () => stood ?? Date.now(), after: CLOCK.after };
+  const stands = { now: () => (stood === null ? Date.now() : Math.max(stood, Date.now() - 120_000)), after: CLOCK.after };
   const started = Date.now();
   /** @type {import("./session.mjs").Ending | null} */
   let ending = null;
@@ -166,7 +167,7 @@ async function sitting(t, how) {
       env,
       recording: bench.recording,
       cap: how.cap ?? SESSION_CAP,
-      read: () => read(bench),
+      read: () => read(bench, moved),
       prompts: how.script ?? prompts({ file: READ_FILE, second: COUNTED_FILE }),
       clock: moved?.clock ?? stands,
       force: how.stands ? (child) => {
@@ -690,6 +691,23 @@ test("a point of the hooks that never comes ends the session as a still screen t
   assert.match(STILL, /a point of the hooks that never came/);
 });
 
+test("a text that the harness draws puts the bound of a still screen off, so that a harness at work is none", async (t) => {
+  const quiet = { stillScreen: 1_500, step: 60_000 };
+  const script = [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }];
+  /** When the stand-in was last made to draw, by the clock of the session. */
+  let last = 0;
+  const sat = await sitting(t, { mode: "ready", script, moved: true, bounds: quiet, read: async (_, moved) => {
+    if (moved && moved.clock.now() < 10_000) {
+      moved.type("Go on.\r");
+      last = moved.clock.now();
+    }
+    return { statusLine: null, hive: null };
+  } });
+  assert.deepEqual(sat.ending, { ended: "still", step: "read", awaited: "NeverAPoint", code: 1 });
+  assert.ok(last >= 8_000, `it drew until ${last} ms`);
+  assert.ok(sat.took >= last + quiet.stillScreen, `the screen was still from its last text on alone, and the session ended at ${sat.took} ms`);
+});
+
 /** The keys that the stand-in got at its screens, in their order. */
 const keysOf = (/** @type {any[]} */ log) => log.filter((line) => line.event === "key").map((line) => `${line.screen}: ${line.key}`);
 
@@ -795,7 +813,8 @@ test("every wait of a session ends at its bound, and the failure names the step 
   assert.deepEqual(start.ending, { ended: "bound", step: "start", awaited: "SessionStart", code: 1 }, "the wait for the start of the harness");
   const quiet = await sitting(t, { mode: "silent", bounds: { firstScreen: 3_000, stillScreen: 500 } });
   assert.deepEqual(quiet.ending, { ended: "bound", step: "start", awaited: "SessionStart", code: 1 }, "a harness that shows nothing yet is slow to start, and shows no question");
-  const step = await sitting(t, { mode: "ready", script: never, bounds: { step: 2_000 } });
+  // By the clock that moves only while the stand-in rests, since a screen that comes late is none at the end of a short step.
+  const step = await sitting(t, { mode: "ready", script: never, moved: true, bounds: { step: 2_000, stillScreen: 60_000 } });
   assert.deepEqual(step.ending, { ended: "bound", step: "read", awaited: "NeverAPoint", code: 1 }, "the wait for the end of a step");
   assert.ok(step.screen, "a session that its bound ends says what its screen showed");
   assert.equal(quiet.screen, undefined, "and one that showed nothing names no screen");
