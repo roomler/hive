@@ -350,10 +350,15 @@ pub enum Pending {
     },
     /// A stop that the next prompt of the person took back, until that prompt is over. Nothing does it. Where steer off
     /// keeps the prompt from the session, it is a stop again. However else the prompt ends, the file goes, and before
-    /// that of the prompt, so that none stays without its prompt.
+    /// that of the prompt, so that none stays without its prompt. An older build, which does not read it, lets the prompt
+    /// alone go. So it names its prompt and counts beside that one alone: a later prompt gives no stop back that it did
+    /// not take back.
     TakenBack {
         /// The event that records the stop.
         event: EventId,
+        /// The event that records the prompt. `None` in a file of the build that did not name it, which counts for nothing.
+        #[serde(default)]
+        by: Option<EventId>,
     },
 }
 
@@ -361,7 +366,9 @@ impl Pending {
     /// The event that records the command.
     pub fn event(&self) -> EventId {
         match self {
-            Self::Prompt { event, .. } | Self::Stop { event } | Self::TakenBack { event } => *event,
+            Self::Prompt { event, .. } | Self::Stop { event } | Self::TakenBack { event, .. } => {
+                *event
+            }
         }
     }
 }
@@ -2386,29 +2393,63 @@ fn keeps_a_prompt(folder: &Path) -> bool {
     }
 }
 
-/// The stops that are kept before the prompt of a person in the file `prompt`, each with its file, in their order, as they
-/// are kept: one that the prompt took back ([`Pending::TakenBack`]), or a [`Pending::Stop`] that it goes ahead of and
-/// did not come to yet. The prompts of a session are over one after the other, so none is of an earlier one. A file that
-/// does not read as a command is none.
+/// The stops that are kept before the prompt of a person in the file `prompt`, each with its file, in their order.
+#[derive(Default)]
+struct StopsBefore {
+    /// As they are kept: one that a prompt took back which is kept as well ([`Pending::TakenBack`]), or a
+    /// [`Pending::Stop`] that the prompt goes ahead of and did not come to yet.
+    stand: Vec<(PathBuf, Pending)>,
+    /// The files of those that were taken back by a prompt that is kept no more, or that they do not name.
+    over: Vec<PathBuf>,
+}
+
+/// The stops before the file `prompt`. A file that does not read as a command is none.
 ///
 /// # Errors
 ///
 /// Where the system does not give a file now.
-fn stops_before(prompt: &Path) -> io::Result<Vec<(PathBuf, Pending)>> {
+fn stops_before(prompt: &Path) -> io::Result<StopsBefore> {
     let places = prompt.parent().map_or_else(Vec::new, places_in);
-    let mut stops = Vec::new();
-    for (_, path) in places.into_iter().take_while(|(_, path)| path != prompt) {
+    let (mut stops, mut prompts) = (Vec::new(), BTreeSet::new());
+    // The prompt as well, which a stop before it may name.
+    let own = places.iter().position(|(_, path)| path == prompt);
+    for (_, path) in (places.into_iter()).take(own.map_or(usize::MAX, |own| own + 1)) {
         let bytes = match fs::read(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             read => read?,
         };
-        if let Ok(stop @ (Pending::Stop { .. } | Pending::TakenBack { .. })) =
-            serde_json::from_slice(&bytes)
-        {
-            stops.push((path, stop));
+        match serde_json::from_slice(&bytes) {
+            Ok(Pending::Prompt { event, .. }) => _ = prompts.insert(event),
+            Ok(stop) => stops.push((path, stop)),
+            Err(_) => {}
         }
     }
-    Ok(stops)
+    let stands = |(_, stop): &(PathBuf, Pending)| match stop {
+        Pending::TakenBack { by, .. } => by.is_some_and(|by| prompts.contains(&by)),
+        _ => true,
+    };
+    let (stand, over): (Vec<_>, Vec<_>) = stops.into_iter().partition(stands);
+    Ok(StopsBefore {
+        stand,
+        over: over.into_iter().map(|(path, _)| path).collect(),
+    })
+}
+
+/// The files that go once the prompt of a person in the file `prompt` is over, in the order in which they go: each stop
+/// that was taken back before it, and the prompt last. So a daemon that is killed between two leaves no such stop
+/// without its prompt.
+///
+/// # Errors
+///
+/// Where the system does not give a file now.
+fn files_of(prompt: &Path) -> io::Result<Vec<PathBuf>> {
+    let StopsBefore { stand, over } = stops_before(prompt)?;
+    let is_back = |stop: &Pending| matches!(stop, Pending::TakenBack { .. });
+    let back = stand.into_iter().filter(|(_, stop)| is_back(stop));
+    let mut files = over;
+    files.extend(back.map(|(path, _)| path));
+    files.push(prompt.to_owned());
+    Ok(files)
 }
 
 /// The command kept in the file `path`.
@@ -4070,7 +4111,8 @@ impl Worker {
                 let over = (self.writer).stop_over(session, holding.kept.agent, act.record.event);
                 over.map_err(|error| io::Error::other(error.to_string()))?;
             }
-            rewritten(&path, &Pending::TakenBack { event })?;
+            let by = Some(act.record.event);
+            rewritten(&path, &Pending::TakenBack { event, by })?;
             self.diagnostics.say(format!(
                 "launched: the stop of the session {session} is given up: the person prompted the session after it"
             ));
@@ -4092,7 +4134,8 @@ impl Worker {
             .pending
             .as_deref()
             .filter(|_| matches!(act.what, What::Prompt(.., true)));
-        for (path, stop) in prompt.map(stops_before).transpose()?.unwrap_or_default() {
+        let before = prompt.map(stops_before).transpose()?.unwrap_or_default();
+        for (path, stop) in before.stand {
             let event = stop.event();
             let kept = match stop {
                 Pending::TakenBack { .. } => rewritten(&path, &Pending::Stop { event }),
@@ -4439,19 +4482,15 @@ impl Worker {
         let Some(pending) = &act.pending else {
             return;
         };
-        let back = match act.what {
-            What::Prompt(.., true) => stops_before(pending),
-            _ => Ok(Vec::new()),
+        let files = match act.what {
+            What::Prompt(.., true) => files_of(pending),
+            _ => Ok(vec![pending.clone()]),
         };
-        let removed = back.and_then(|stops| {
-            let is_back = |stop: &Pending| matches!(stop, Pending::TakenBack { .. });
-            let back = stops.iter().filter(|(_, stop)| is_back(stop));
-            back.map(|(path, _)| path)
-                .chain([pending])
-                .try_for_each(|path| match fs::remove_file(path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    removed => removed,
-                })
+        let removed = files.and_then(|files| {
+            (files.iter()).try_for_each(|path| match fs::remove_file(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            })
         });
         if let Err(error) = removed {
             self.diagnostics.say(format!(
@@ -6470,6 +6509,40 @@ mod tests {
                 "{case}: look at stop_meant in crates/hive/src/daemon/launched/part.rs"
             );
         }
+    }
+
+    /// Once a prompt is over, the stops that were taken back before it go, also one that no prompt kept there took back,
+    /// and its own file goes last. One that no prompt went ahead of stays. Of those, a stop counts beside its prompt alone.
+    #[test]
+    fn the_file_of_a_prompt_goes_after_those_of_the_stops_that_it_took_back() {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let event = |number: u8| EventId::new(at, [number; hive_core::id::RANDOM_BYTES]);
+        let back = |number, by: Option<u8>| Pending::TakenBack {
+            event: event(number),
+            by: by.map(event),
+        };
+        let home = hive_testkit::runner::home::Home::new("launched-files-of").expect("a folder");
+        let folder = home.folder().join(PENDING);
+        fs::create_dir_all(&folder).expect("the folder of the commands");
+        let keep = |pending: &Pending| keep_pending(&folder, pending).expect("it is kept");
+        let unnamed = keep(&back(1, None));
+        let gone = keep(&back(2, Some(9)));
+        let [one, two] = [3, 4].map(|stop| keep(&back(stop, Some(6))));
+        let stop = keep(&Pending::Stop { event: event(5) });
+        let prompt = keep(&Pending::Prompt {
+            event: event(6),
+            text: "Go on.".into(),
+            prompt: ExternalId::from_reported("p1").expect("an id"),
+            person: true,
+        });
+        let files = files_of(&prompt).expect("they read");
+        assert_eq!(
+            files,
+            [&unnamed, &gone, &one, &two, &prompt].map(Clone::clone)
+        );
+        let before = stops_before(&prompt).expect("they read");
+        let stand: Vec<_> = before.stand.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(stand, [one, two, stop]);
     }
 
     /// The thread of a session that says that it has nothing left stays where it was given a command

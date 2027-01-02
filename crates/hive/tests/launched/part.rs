@@ -6602,9 +6602,19 @@ fn a_session_rests_neither_before_a_prompt_that_waits_nor_after_its_process() {
         event: EventId::new(at(), [3; RANDOM_BYTES]),
     };
     let stop = serde_json::to_vec(&stop).expect("a command kept");
-    for (bytes, expected) in [(&stop[..], Busy::Stopped), (b"{", Busy::Prompted)] {
+    // One that a prompt took back which is gone, as an older build leaves it, is neither a stop nor a prompt.
+    let back = Pending::TakenBack {
+        event: EventId::new(at(), [3; RANDOM_BYTES]),
+        by: Some(EventId::new(at(), [4; RANDOM_BYTES])),
+    };
+    let back = serde_json::to_vec(&back).expect("a command kept");
+    for (bytes, expected) in [
+        (&stop[..], Some(Busy::Stopped)),
+        (b"{", Some(Busy::Prompted)),
+        (&back, None),
+    ] {
         std::fs::write(&kept, bytes).expect("the command kept");
-        assert_eq!(rests.busy(session), Some(expected));
+        assert_eq!(rests.busy(session), expected);
     }
     std::fs::remove_file(&kept).expect("it was there");
     becomes(None);
