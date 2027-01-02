@@ -79,7 +79,7 @@ fn launches(
 }
 
 /// The folder of the one session of `home`.
-fn folder_of(home: &Home) -> PathBuf {
+pub(super) fn folder_of(home: &Home) -> PathBuf {
     let mut folders = std::fs::read_dir(home.folder().join(SESSIONS))
         .into_iter()
         .flatten()

@@ -6,6 +6,7 @@ use hive::daemon::launched::keys::{KeyOf, Records};
 use hive_claude::launch::env::{API_KEY, KeyValue};
 use hive_core::event::secret::{Delivery, Used};
 
+use super::unstarted::folder_of;
 use super::*;
 
 /// Where the rules are stated.
@@ -223,8 +224,8 @@ fn a_session_whose_harness_has_its_key_from_elsewhere_is_ended_and_the_log_says_
         daemon.diagnosed().contains(&says)
     });
     daemon.within("the log has its end", || !ends(&daemon).is_empty());
-    let folder = kept_folders(home.folder()).remove(&session);
-    let folder = folder.expect("the folder");
+    // The part may have let the session go by now, and then nothing in the folder says whose it is.
+    let folder = folder_of(&home);
     daemon.within("its keeper goes", || !folder.join(REACH).exists());
     drop(launched);
 }
