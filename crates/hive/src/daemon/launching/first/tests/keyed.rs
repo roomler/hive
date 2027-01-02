@@ -11,7 +11,7 @@ use hive_testkit::canary::Canary;
 use hive_vault::backends::{BackendError, Secret};
 use hive_vault::vault::{Add, Vault};
 
-use super::super::keyed::Opens;
+use super::super::keyed::{Opens, in_no_project};
 use super::*;
 use crate::daemon::launched::conversation::testing::others_may_write;
 use crate::daemon::launched::keys::KeyOf;
@@ -93,6 +93,16 @@ impl Keyed {
 
     /// The same under the handle `at`.
     fn stores_at(&self, at: &str, value: &str, delivery: Delivery, projects: Reach<ProjectId>) {
+        let scope = Scope {
+            projects,
+            roles: Reach::Every {},
+            nodes: Reach::Every {},
+        };
+        self.stores_under(at, value, delivery, scope);
+    }
+
+    /// The same for the uses that `scope` covers.
+    fn stores_under(&self, at: &str, value: &str, delivery: Delivery, scope: Scope) {
         let vault = self.vault();
         let handle = Handle::try_from(at.to_owned()).expect("a handle");
         if vault.record(&handle).expect("the book reads").is_some() {
@@ -103,11 +113,7 @@ impl Keyed {
             handle,
             backend: None,
             delivery: Some(delivery),
-            scope: Scope {
-                projects,
-                roles: Reach::Every {},
-                nodes: Reach::Every {},
-            },
+            scope,
         };
         vault
             .add(add, Secret::new(value.as_bytes().to_vec()))
@@ -143,6 +149,13 @@ impl Keyed {
     fn starts(&self) -> io::Result<PathBuf> {
         let first = self.first();
         starts(&first, &self.placed(&first))
+    }
+
+    /// Why no session of any project gets the key, by the files and the vault of now.
+    fn in_no_project(&self) -> Option<String> {
+        let (first, id) = (self.first(), BY_KEY.parse().expect("the account"));
+        let of = listed(&first.snapshot(), id).expect("the account").clone();
+        in_no_project(&of, node(0x11), &first.vault)
     }
 
     /// What the harness is given, and the events that were written before.
@@ -213,6 +226,10 @@ fn a_launch_on_an_account_that_pays_by_a_key_needs_the_handle_of_the_file_and_th
             "{no}"
         );
         keyed.holds_none(&no);
+        // Whoever lists the accounts says the same where it is so for each project, and nothing of this one alone.
+        let listed = keyed.in_no_project();
+        let of_each = !says.contains("the project");
+        assert_eq!(listed.is_some_and(|why| no.contains(&why)), of_each, "{no}");
     };
     let every = || Reach::Every {};
 
@@ -225,12 +242,35 @@ fn a_launch_on_an_account_that_pays_by_a_key_needs_the_handle_of_the_file_and_th
 
     keyed.stores(&keyed.key(), Delivery::Helper, every());
     refused("has the delivery helper");
+    let (role, other) = ("reviewer".to_owned(), node(0x12));
+    let role = vec![role.try_into().expect("a role")];
+    for (roles, nodes, says) in [
+        (
+            Reach::Only { only: role },
+            Reach::Every {},
+            "its scope names roles",
+        ),
+        (
+            Reach::Every {},
+            Reach::Only { only: vec![other] },
+            "its scope does not cover this one",
+        ),
+    ] {
+        let scope = Scope {
+            projects: every(),
+            roles,
+            nodes,
+        };
+        keyed.stores_under(HANDLE, &keyed.key(), Delivery::Environment, scope);
+        refused(says);
+    }
     let farm = Reach::Only {
         only: vec![project(FARM)],
     };
     keyed.stores(&keyed.key(), Delivery::Environment, farm);
     refused("its scope does not cover the project");
     keyed.stores(&keyed.key(), Delivery::Environment, every());
+    assert_eq!(keyed.in_no_project(), None);
     let given = keyed.starts().expect("each word is there");
     assert_eq!(given, keyed.here.person().join(".claude-key"));
 

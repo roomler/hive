@@ -84,7 +84,7 @@ use hive_core::id::{ExternalId, SessionId};
 use hive_core::name::HarnessName;
 use hive_store::contract::{Entry, Reader, Scope};
 
-pub use self::first::instead_of_the_accounts;
+pub use self::first::{in_its_place, instead_of_the_accounts};
 use super::defined::OfFiles;
 use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
@@ -108,7 +108,7 @@ pub mod named;
 pub mod off;
 mod texts;
 
-pub use first::uncounted;
+pub use first::{no_key, uncounted};
 
 /// The words of this program before the word of the mode `keep`.
 const DAEMON: &str = "daemon";

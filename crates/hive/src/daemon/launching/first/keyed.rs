@@ -32,8 +32,8 @@ use hive_claude::launch::control::{account, settings};
 use hive_claude::launch::env::{API_KEY, KeyValue};
 use hive_claude::launch::profile::keeps_the_way;
 use hive_core::event::secret::{Delivery, DenyReason};
-use hive_core::handle::Handle;
-use hive_core::id::{AccountId, ProjectId};
+use hive_core::handle::{Handle, Reach};
+use hive_core::id::{AccountId, NodeId, ProjectId};
 use hive_core::place::{Folder, Spelling, System};
 use hive_core::placement::AccountRef;
 use hive_registry::file::Root;
@@ -42,6 +42,7 @@ use hive_registry::registry::{Origin, Snapshot};
 use hive_registry::tree::line::{NotKnown, Work};
 use hive_registry::tree::seal;
 use hive_vault::deliver::{Ask, VariableName};
+use hive_vault::handles::Record;
 use hive_vault::scope::{Line, Step, Tree, UseOf, allows};
 use hive_vault::vault::Vault;
 
@@ -102,6 +103,59 @@ pub(super) fn handle_of(of: &accounts::Listed) -> io::Result<&Handle> {
         },
         Ok,
     )
+}
+
+/// The handle of the account `of`, which pays by a key, with what the book of the vault of `node` holds of it, as far as a
+/// session of each project needs it. `vault` opens the vault for the book, which reads no value.
+///
+/// # Errors
+///
+/// Why no session gets that key, whatever its project is.
+fn in_the_book<'a>(
+    of: &'a accounts::Listed,
+    node: NodeId,
+    vault: &Opens,
+) -> io::Result<(&'a Handle, Record)> {
+    let (name, handle) = (of.account.name.as_str(), handle_of(of)?);
+    let vault = vault(By::Book);
+    let vault = vault.or_else(|why| not(closed(name, handle, Some(&why.to_string()))))?;
+    let record = vault.map(|vault| vault.record(handle)).transpose();
+    let record = record.or_else(|why| not(closed(name, handle, Some(&said(&why)))))?;
+    let Some(record) = record.flatten() else {
+        return not(closed(name, handle, None));
+    };
+    if record.delivery != Delivery::Environment {
+        return not(format!(
+            "The account {name} pays by an API key, and its handle {of} has the delivery {}, where a session gets its key by environment. Take it out with hive secrets remove {of} and store the key again with --delivery environment.",
+            delivered_by(record.delivery),
+            of = handle.as_str()
+        ));
+    }
+    // A session that Hive launches has no role.
+    let refuses = if record.node != node || !record.scope.nodes.covers(&node) {
+        Some(DenyReason::Node {})
+    } else if !matches!(record.scope.roles, Reach::Every {}) {
+        Some(DenyReason::Role {})
+    } else {
+        None
+    };
+    refuses.map_or_else(
+        || Ok((handle, record)),
+        |reason| not(denied(name, handle, &reason)),
+    )
+}
+
+/// Why no session gets the key of the account `of`, which pays by one, on this node, whatever its project is, in words that
+/// follow the name of the account. It asks the book of the vault of the home, which holds no value. Whether the key
+/// reaches a project, only a launch there says ([`First::gets_no_key`]).
+pub fn no_key(files: &OfFiles, of: &accounts::Listed) -> Option<String> {
+    in_no_project(of, files.node(), &of_the_home(files))
+}
+
+/// What [`no_key`] says, by the vault that `vault` opens.
+pub(super) fn in_no_project(of: &accounts::Listed, node: NodeId, vault: &Opens) -> Option<String> {
+    let why = in_the_book(of, node, vault).err()?;
+    Some(behind(of.account.name.as_str(), &why))
 }
 
 /// The checkout in which a folder lies, as the snapshot spells it, or as the disk does where the snapshot does not hold
@@ -255,7 +309,8 @@ impl First {
         (project, folder): (ProjectId, &Folder),
         profile: &Path,
     ) -> io::Result<()> {
-        let (name, handle) = (of.account.name.as_str(), handle_of(of)?);
+        let name = of.account.name.as_str();
+        handle_of(of)?;
         let used = UseOf {
             node: self.files.node(),
             tree: Tree::default(),
@@ -263,20 +318,7 @@ impl First {
             role: None,
             actor: None,
         };
-        let vault = (self.vault)(By::Book);
-        let vault = vault.or_else(|why| not(closed(name, handle, Some(&why.to_string()))))?;
-        let record = vault.map(|vault| vault.record(handle)).transpose();
-        let record = record.or_else(|why| not(closed(name, handle, Some(&said(&why)))))?;
-        let Some(record) = record.flatten() else {
-            return not(closed(name, handle, None));
-        };
-        if record.delivery != Delivery::Environment {
-            return not(format!(
-                "The account {name} pays by an API key, and its handle {of} has the delivery {}, where a session gets its key by environment. Take it out with hive secrets remove {of} and store the key again with --delivery environment.",
-                delivered_by(record.delivery),
-                of = handle.as_str()
-            ));
-        }
+        let (handle, record) = in_the_book(of, self.files.node(), &self.vault)?;
         if let Err(reason) = allows(handle, &record.node, &record.scope, &used) {
             return not(denied(name, handle, &reason));
         }

@@ -108,7 +108,7 @@ use crate::setup::shell::quoted;
 
 mod keyed;
 
-pub use keyed::uncounted;
+pub use keyed::{no_key, uncounted};
 
 /// The seams of the first case, over what the definition files say.
 pub struct First {
@@ -253,13 +253,18 @@ impl Placing for ByTheRouter {
 /// Why nobody knows which accounts are listed, where a folder stands in the place of the accounts file. The registry reads
 /// files alone and says nothing of it, so the list would count as an empty one.
 pub fn instead_of_the_accounts(files: &OfFiles, snapshot: &Snapshot) -> Option<String> {
-    let file = files.home().join(accounts::ACCOUNTS_FILE);
-    (accounts::of(snapshot).is_none() && file.is_dir()).then(|| {
+    in_its_place(files, snapshot).map(|file| {
         format!(
             "Hive launches nothing here yet: a folder stands in the place of the accounts file {}, so nobody knows on which account this session may start. Once it is moved away you can launch this again.",
             file.display()
         )
     })
+}
+
+/// The path of the accounts file where a folder stands there and no file was read.
+pub fn in_its_place(files: &OfFiles, snapshot: &Snapshot) -> Option<PathBuf> {
+    let file = files.home().join(accounts::ACCOUNTS_FILE);
+    (accounts::of(snapshot).is_none() && file.is_dir()).then_some(file)
 }
 
 /// The program of the harness that was found on this node, where Hive can start it by itself: a script of
