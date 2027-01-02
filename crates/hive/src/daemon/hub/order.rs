@@ -6,8 +6,17 @@
 //! projections. The name of what a lock holds says its place in the order, and a lock that is not named is one of the
 //! small ones, which are held for a moment. So a lock that a job holds over its work has to be named here.
 //!
-//! In a release build nothing of it is left: a place out of the order does there what it did before, which is nothing
-//! as long as no other thread comes by the other way. A panic would end a request for a danger that is not there yet,
+//! It does not see these, which stand by reading alone:
+//!
+//! - A call on the hub that waits for what a job holds across its work. A hub that writes its store itself runs its jobs
+//!   inside a call on it, and the check does not tell the two apart.
+//! - A lock that is taken by its own `lock()`. So do most of the jobs with the writer's view, and the few places whose
+//!   guard goes out of the hub module or stands in a struct by its type: the lines of `spawned.rs`, and the rows and the
+//!   keys of `fold.rs`.
+//! - The locks of the other modules.
+//!
+//! In a release build nothing of it is left, and a lock costs there what it does without it: a place out of the order
+//! does what it did before, which is nothing as long as no other thread comes by the other way. A panic would end a request for a danger that is not there yet,
 //! and a line in the log of the daemon would need a lock itself and be read by nobody in time. The tests come by the
 //! same places, so they are where it is to be found.
 
@@ -23,9 +32,12 @@ thread_local! {
 
 /// The place of a lock in the order of `turn.rs`, by its numbers there.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(super) enum Rank {
+pub(in crate::daemon) enum Rank {
+    /// That a thread acts toward a session by steer (`steered.rs`). The turn off waits for it, so it is no lock that
+    /// others wait under: who waits for it, or takes it, has nothing, and who has it waits for nothing.
+    Act = 0,
     /// What a job of the writer holds across its work.
-    OfAJob = 1,
+    OfAJob,
     /// The turn at the projections, where the jobs of the writer run on a thread of their own.
     Turn,
     Hub,
@@ -56,12 +68,13 @@ impl Rank {
 }
 
 /// Panics where this thread has anything that comes after `rank` in the order, or `rank` itself.
-pub(super) fn comes_to(rank: Rank) {
+pub(in crate::daemon) fn comes_to(rank: Rank) {
     if !cfg!(debug_assertions) {
         return;
     }
     HAS.with_borrow(|has| {
         let out_of_order = has.iter().find(|had| match (rank, had) {
+            (_, Rank::Act) => true,
             // One small lock under another is no wait for work.
             (Rank::Small, _) => false,
             // A hub that writes its store itself runs its jobs inside a call on it.
@@ -85,11 +98,11 @@ pub(super) fn as_another<T>(what: impl FnOnce() -> T) -> T {
 }
 
 /// That this thread has a lock, until this goes. It stays on its thread.
-pub(super) struct Mark(Rank, PhantomData<*const ()>);
+pub(in crate::daemon) struct Mark(Rank, PhantomData<*const ()>);
 
 impl Mark {
     /// This thread has the lock at `rank` from now on.
-    pub(super) fn at(rank: Rank) -> Self {
+    pub(in crate::daemon) fn at(rank: Rank) -> Self {
         if cfg!(debug_assertions) {
             HAS.with_borrow_mut(|has| has.push(rank));
         }
@@ -117,7 +130,12 @@ pub(super) struct Locked<'a, T> {
 impl<'a, T> Locked<'a, T> {
     /// What `locks` gives, which waits for a lock over a `T`.
     pub(super) fn by(locks: impl FnOnce() -> MutexGuard<'a, T>) -> Self {
-        let rank = Rank::of::<T>();
+        // The name of a type is read and compared, which a release build has no use for.
+        let rank = if cfg!(debug_assertions) {
+            Rank::of::<T>()
+        } else {
+            Rank::Small
+        };
         comes_to(rank);
         Self {
             held: locks(),
@@ -166,7 +184,8 @@ mod tests {
     /// Whoever has `has` may not wait for what comes before it, nor for the same once more.
     #[test]
     fn a_wait_out_of_the_order_panics_where_it_begins() {
-        let [job, turn, hub, projections, small] = [
+        let [act, job, turn, hub, projections, small] = [
+            Rank::Act,
             Rank::OfAJob,
             Rank::Turn,
             Rank::Hub,
@@ -186,6 +205,13 @@ mod tests {
             (small, turn, false),
             (small, hub, false),
             (small, projections, false),
+            (act, act, false),
+            (act, job, false),
+            (act, hub, false),
+            (act, small, false),
+            (job, act, false),
+            (hub, act, false),
+            (small, act, false),
         ] {
             let waits = || catch_unwind(AssertUnwindSafe(|| comes_to(rank))).is_ok();
             let mark = Mark::at(has);
@@ -201,7 +227,7 @@ mod tests {
             answered: tokio::sync::oneshot::channel().1,
             by_key: None,
             turns_off: false,
-            soon: false,
+            soon: None,
             ahead: None,
         }
     }

@@ -87,6 +87,7 @@ use hive_store::contract::{Entry, Reader, Scope};
 use super::defined::OfFiles;
 use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
+use super::launched::acts::Acting;
 use super::launched::commands::LaunchSeams;
 use super::launched::keeper::{ERRORS, REACH, TREE};
 use super::launched::part::{
@@ -186,6 +187,10 @@ impl Lets for Still {
 
     fn command(&self) -> bool {
         self.0.upgrade().is_some_and(|writer| writer.steers())
+    }
+
+    fn acts(&self, session: SessionId) -> Option<Acting> {
+        self.0.upgrade()?.acts(session).map(Acting::with)
     }
 }
 
@@ -852,6 +857,32 @@ mod tests {
     /// The text of a version.
     fn text(version: Option<HarnessVersion>) -> Option<String> {
         version.map(|version| version.as_str().to_owned())
+    }
+
+    /// The part has a guard of the daemon over each act toward a session, and none is given once steer is off, nor by a
+    /// daemon that is gone. The turn off waits for those that are out (`steered.rs`).
+    #[test]
+    fn the_part_acts_under_a_guard_that_a_turn_off_waits_for() {
+        let Hubbed { hub, .. } = hub_with(7, |mut parts, token| {
+            parts.door.steer = true;
+            let given = hub::Given {
+                token: Some(token),
+                ..hub::Given::default()
+            };
+            Hub::with(parts, given)
+        });
+        let steer = hub.lets_act().expect("steer is on");
+        let writer: Arc<dyn Write> = Arc::new(Through(Arc::new(Mutex::new(hub))));
+        let still = Still(Arc::downgrade(&writer));
+        let session = SessionId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
+        let acting = still.acts(session).expect("it may act");
+        assert_eq!(steer.sessions(), BTreeSet::from([session]));
+        drop(acting);
+        assert!(steer.sessions().is_empty(), "it is over with its guard");
+        steer.says();
+        assert!(still.acts(session).is_none(), "steer is off");
+        drop(writer);
+        assert!(still.acts(session).is_none(), "the daemon is gone");
     }
 
     /// A session that the home held as the daemon started is one that this home launched, before

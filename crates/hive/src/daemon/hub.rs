@@ -344,7 +344,7 @@ use super::sources::Hand;
 use super::spool::{self, Note};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
-use super::steered::{self, LastLook, NotTurned, WentOff, Withdrawn};
+use super::steered::{self, Knows, LastLook, NotTurned, WentOff, Withdrawn};
 use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
@@ -1415,8 +1415,9 @@ pub struct Waiting {
     by_key: Option<String>,
     /// Whether the job writes that the person turned steer off ([`Hub::steer`]).
     turns_off: bool,
-    /// Whether the request waits for the job for a short time alone (`steered.rs`, What a turn off waits for).
-    soon: bool,
+    /// Where the request waits for the job for a short time alone (`steered.rs`, What a turn off waits for), that which
+    /// says what is on its way into a session then.
+    soon: Option<Withdrawn>,
     /// The log, to read ahead of the lock of the hub once the job is kept (`ahead.rs`), where the
     /// store went to a keeper.
     ahead: Option<Arc<Ahead>>,
@@ -1509,7 +1510,12 @@ impl Waiting {
 
     /// Whether the request is answered soon, whatever keeps its job ([`Hub::steer_is_late`]).
     pub fn is_soon(&self) -> bool {
-        self.soon
+        self.soon.is_some()
+    }
+
+    /// What says what is on its way into a session as such a request is answered.
+    pub fn withdrawn(&self) -> Option<Withdrawn> {
+        self.soon.clone()
     }
 
     /// Waits for the answer of the job, on the runtime of the socket, and then for the read of what
@@ -3429,7 +3435,7 @@ where
             answered,
             by_key: None,
             turns_off: false,
-            soon: false,
+            soon: None,
             ahead,
         })
     }
@@ -6609,7 +6615,7 @@ where
         }
         let Some(home) = self.home.clone() else {
             return Served::Whole(if turns_off {
-                off_not_written(ErrorCode::Internal)
+                self.off_at_once(off_not_written(ErrorCode::Internal))
             } else {
                 server::refuse(ErrorCode::Internal)
             });
@@ -6651,10 +6657,10 @@ where
         match self.hand_off(job) {
             Ok(waiting) => Served::Waits(Waiting {
                 turns_off,
-                soon: turn != Some(true),
+                soon: (turn != Some(true)).then(|| self.withdrawn.clone()),
                 ..waiting
             }),
-            Err(not) if turns_off => Served::Whole(off_unwritten(&not)),
+            Err(not) if turns_off => Served::Whole(self.off_at_once(off_unwritten(&not))),
             Err(not) => Served::Whole(not_written(&not)),
         }
     }
@@ -6672,7 +6678,8 @@ where
                 let is_known =
                     held.is_some() && (are_kept || !steered::launched_one(&self.projections()));
                 let launched = by_the_log.launched(held);
-                self.says_steer(&stands, (&launched, is_known))
+                let knows = if is_known { Knows::All } else { Knows::NotAll };
+                self.says_steer(&stands, (&launched, knows))
             }
             Err(NotTurned::NoPlace) => refused(
                 ErrorCode::CommandRefused,
@@ -6682,9 +6689,15 @@ where
         }
     }
 
+    /// The answer `answer` to a turn off that waits for nothing, with what is on its way into a session by now.
+    fn off_at_once(&self, mut answer: Answer) -> Answer {
+        self.withdrawn.still_out_beside(&mut answer.body);
+        answer
+    }
+
     /// The answer that says how steer `stands` by the log, with the sessions that Hive launched and whether they
     /// are known.
-    fn says_steer(&self, stands: &steered::Stands, launched: (&[SessionId], bool)) -> Answer {
+    fn says_steer(&self, stands: &steered::Stands, launched: (&[SessionId], Knows)) -> Answer {
         let mut headers = headers(200, &[]);
         headers.push(("Content-Type", "application/json".to_owned()));
         let said = steered::said(self.door.steer, stands, self.start_took, launched);
@@ -6700,7 +6713,7 @@ where
     /// otherwise that the log does not hold the turn off, or does not say how steer stands. It takes no projections.
     pub fn steer_is_late(&self, stands: Option<steered::Stands>, turns_off: bool) -> Answer {
         match stands {
-            Some(stands) => self.says_steer(&stands, (&[], false)),
+            Some(stands) => self.says_steer(&stands, (&[], Knows::Late)),
             None if turns_off => off_not_written(ErrorCode::Busy),
             None => refused(
                 ErrorCode::Busy,
@@ -9281,7 +9294,13 @@ where
 
     /// Whether steer is on in this daemon, and the person did not turn it off.
     pub fn steer_is_on(&self) -> bool {
-        self.door.steer && !self.withdrawn.holds()
+        self.lets_act().is_some()
+    }
+
+    /// What gives the guard of each act by steer, where it is on ([`Withdrawn::acts`]).
+    pub fn lets_act(&self) -> Option<Withdrawn> {
+        let is_on = self.door.steer && !self.withdrawn.holds();
+        is_on.then(|| self.withdrawn.clone())
     }
 
     /// Brings the projections up to the log, and settles what they took of the sessions with no end
@@ -10810,7 +10829,7 @@ pub(crate) mod testing {
 mod fold;
 mod follow;
 mod let_go;
-mod order;
+pub(super) mod order;
 pub mod over;
 pub mod search;
 mod spawned;
@@ -11887,7 +11906,7 @@ mod tests {
                 answered,
                 by_key: None,
                 turns_off: false,
-                soon: false,
+                soon: None,
                 ahead: Some(Arc::clone(&hub.ahead)),
             }
             .kept_now();
@@ -11926,7 +11945,7 @@ mod tests {
             answered,
             by_key: None,
             turns_off: false,
-            soon: false,
+            soon: None,
             ahead: Some(Arc::clone(&hub.ahead)),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

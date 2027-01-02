@@ -370,7 +370,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
             by: None,
             latest: None,
         };
-        serde_json::to_vec(&said(holds, &stands, None, (&[], true))).expect("a body")
+        serde_json::to_vec(&said(holds, &stands, None, (&[], Knows::All))).expect("a body")
     };
     let advises = |holds, off| told(&body(holds, off)).map(|told| told.advice.is_some());
     assert_eq!(advises(false, Some(Why::Never)), None);
@@ -393,7 +393,7 @@ fn a_command_tells_how_steer_stands_once_the_person_turned_it() {
         by: Some(person()),
         latest: Some(at(2)),
     };
-    let body = serde_json::to_vec(&said(true, &turned, None, (&[], true))).expect("a body");
+    let body = serde_json::to_vec(&said(true, &turned, None, (&[], Knows::All))).expect("a body");
     let on = told(&body).expect("it is told");
     let whole = format!(
         "steer is on, turned on by the person {} at {}",
@@ -447,4 +447,105 @@ fn a_job_that_acted_goes_on_to_its_end_and_no_other_acts_after_a_turn_off() {
         assert_eq!(last.refused(), !goes_on, "{case}");
     }
     assert!(!WentOff::is(&StoreError::new("the disk is full")));
+}
+
+/// Each act toward a session has a guard of its own, two toward one session as well. None is given once steer is off, and
+/// the wait ends with the last that is out.
+#[test]
+fn a_guard_is_given_for_each_act_until_steer_goes_off() {
+    let steer = Withdrawn::default();
+    let session = SessionId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
+    let over = || {
+        let mut waits = core::pin::pin!(steer.acted());
+        let mut looks = core::task::Context::from_waker(core::task::Waker::noop());
+        waits.as_mut().poll(&mut looks).is_ready()
+    };
+    assert!(over(), "nothing is under way");
+    std::thread::scope(|scope| {
+        let (began, begins) = std::sync::mpsc::channel();
+        let goes = [(); 2].map(|()| {
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            let (began, steer) = (began.clone(), &steer);
+            scope.spawn(move || {
+                let acts = steer.acts(session);
+                began.send(acts.is_some()).expect("the test waits");
+                let _ = goes.recv();
+                drop(acts);
+                began.send(false).expect("the test waits");
+            });
+            assert!(begins.recv().expect("it begins"), "steer is on");
+            go
+        });
+        steer.says();
+        assert!(steer.acts(session).is_none(), "none begins once it is off");
+        for go in goes {
+            assert!(!over(), "one is under way");
+            assert_eq!(steer.sessions(), BTreeSet::from([session]));
+            drop(go);
+            begins.recv().expect("it ends");
+        }
+    });
+    assert!(over(), "both are over");
+    assert_eq!(still_out(&steer.sessions()), None);
+}
+
+/// What may still arrive stands beside how steer stands, or behind the message of a problem, and the rest of the answer
+/// stays as it is. Nothing is said of an act while steer is on, nor once none is under way.
+#[test]
+fn what_is_still_out_is_put_beside_the_answer() {
+    let steer = Withdrawn::default();
+    let session = SessionId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
+    let beside = |body: Value| -> Value {
+        let mut whole = body.to_string().into_bytes();
+        steer.still_out_beside(&mut whole);
+        serde_json::from_slice(&whole).expect("a body")
+    };
+    let stands = json!({"holds": false, "launched": ["one"], "still_out": null});
+    let problem = json!({"code": "busy", "message": "The log is late."});
+    let as_it_was = || {
+        assert_eq!(beside(stands.clone()), stands);
+        assert_eq!(beside(problem.clone()), problem);
+    };
+    let acting = steer.acts(session);
+    assert!(acting.is_some(), "steer is on");
+    as_it_was();
+    steer.says();
+    let out = still_out(&BTreeSet::from([session])).expect("one is out");
+    assert_eq!(
+        beside(stands.clone()),
+        json!({"holds": false, "launched": ["one"], "still_out": out})
+    );
+    assert_eq!(
+        beside(problem.clone()),
+        json!({"code": "busy", "message": format!("The log is late. {out}")})
+    );
+    drop(acting);
+    as_it_was();
+}
+
+/// Whoever acts waits for nothing, and whoever has a lock of the hub begins no act and waits for none to end. The check of
+/// the order sees each, in a debug build (`hub/order.rs`).
+#[cfg(debug_assertions)]
+#[test]
+fn an_act_has_its_place_in_the_order_of_the_locks() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let steer = Withdrawn::default();
+    let session = SessionId::new(Timestamp::MIN, [7; RANDOM_BYTES]);
+    let goes = |what: &dyn Fn()| catch_unwind(AssertUnwindSafe(what)).is_ok();
+    let (begins, waits) = (|| drop(steer.acts(session)), || comes_to(Rank::Small));
+    let hears = || {
+        let mut over = core::pin::pin!(steer.acted());
+        let mut looks = core::task::Context::from_waker(core::task::Waker::noop());
+        let _ = over.as_mut().poll(&mut looks);
+    };
+    let all = [&begins as &dyn Fn(), &waits, &hears];
+    assert_eq!(all.map(goes), [true; 3], "with nothing");
+    let acting = steer.acts(session);
+    assert_eq!(all.map(goes), [false; 3], "over an act");
+    drop(acting);
+    let has = Mark::at(Rank::Small);
+    assert!(!goes(&begins), "an act under a lock");
+    assert!(!goes(&hears), "a wait for the acts under a lock");
+    drop(has);
+    assert_eq!(all.map(goes), [true; 3], "once both are over");
 }

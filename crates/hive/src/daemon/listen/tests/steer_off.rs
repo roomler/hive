@@ -428,7 +428,7 @@ fn a_turn_off_beside_the_job_of_a_launch_ends_and_so_does_the_launch() {
 /// The job of a launch hangs, and the writer of the store with it. The person who turns steer off is answered all
 /// the same, that steer is off in this daemon and the log does not hold it yet, and so is who asks how it stands. A
 /// page is read meanwhile. Once the job goes on it does nothing, and neither does a launch that waits behind it. The log
-/// has the turn then.
+/// has the turn then. Both commands can go once steer is on again.
 #[test]
 fn a_launch_that_hangs_keeps_nobody_waiting_and_does_nothing_once_steer_is_off() {
     for (at, by_a_part) in [
@@ -484,6 +484,15 @@ fn a_launch_that_hangs_keeps_nobody_waiting_and_does_nothing_once_steer_is_off()
             let log = steered.asker.log();
             let launched = log.contains(&"session.launched".to_owned());
             assert!(!launched, "{at:?}: {log:?}: {RULES}");
+            // Neither counts as a command that was answered, so the same ones go once steer is on again: the one that
+            // was undone where it acts, and the one that was refused as its job began. Where a launch waits with its
+            // place, both ask for one name, which the one that was undone does not have any more.
+            lock(&steered.over.hub).steers();
+            for n in if at == At::Placed { 2..=2 } else { 1..=2 } {
+                steered.goes.send(()).expect("its job goes on");
+                let again = steered.asker.launches(n);
+                assert_eq!(again.0, 202, "{at:?}: {n}: {again:?}");
+            }
         }
         steered.ends(&["page", "off"], &said);
     }
@@ -511,8 +520,13 @@ fn a_turn_off_waits_for_nobody_who_has_the_projections() {
         }
         assert_eq!(off.0, 200, "{off:?}: {RULES}");
         let said: serde_json::Value = serde_json::from_str(&off.1).expect("how steer stands");
-        let flags = ["holds", "next", "launched_known"].map(|name| said[name].as_bool());
-        assert_eq!(flags, [Some(false); 3], "{said}: {RULES}");
+        let flags = ["holds", "next", "launched_known", "launched_late"];
+        let flags = flags.map(|name| said[name].as_bool());
+        assert_eq!(
+            flags,
+            [false, false, false, true].map(Some),
+            "{said}: {RULES}"
+        );
         return;
     }
 }
@@ -587,6 +601,144 @@ fn a_part_is_told_that_steer_went_off_between_its_record_and_its_act() {
         let has = log.contains(&"session.launched".to_owned());
         assert!(has, "{path:?}: what is recorded stays: {log:?}");
         steered.ends(&[], &BTreeMap::new());
+    }
+}
+
+/// The session toward which a part acts.
+fn acted_on() -> SessionId {
+    SessionId::new(Timestamp::MIN, [0x42; RANDOM_BYTES])
+}
+
+/// A part of the daemon of `steered` that acts toward a session by now, as it starts a process or writes a line
+/// (`launched/acts.rs`). The act is over once the sender goes, and the thread dies over it where `dies`.
+fn acts(steered: &Steered, dies: bool) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let part = Through(Arc::clone(&steered.over.hub));
+    let ((goes, go), (began, begins)) = (mpsc::channel::<()>(), mpsc::channel());
+    let acting = thread::spawn(move || {
+        let _acts = part.acts(acted_on()).expect("steer is on");
+        began.send(()).expect("the test waits");
+        let _ = go.recv();
+        assert!(!dies, "the premise: the part dies as it acts");
+    });
+    begins.recv_timeout(WAIT).expect("the act begins");
+    (goes, acting)
+}
+
+/// Steer goes off while a part acts toward a session. The turn off is answered once that is over, also where the thread
+/// that did it died, and none begins after it.
+#[test]
+fn a_turn_off_is_answered_once_what_is_under_way_to_a_session_is_over() {
+    for dies in [false, true] {
+        let steered = Steered::holding("http-off-act-ends", At::Never);
+        let (goes, acting) = acts(&steered, dies);
+        steered.turns_off_beside();
+        let none = Through(Arc::clone(&steered.over.hub)).acts(acted_on());
+        assert!(none.is_none(), "no act begins any more: {RULES}");
+        let early = steered.told.recv_timeout(SOON);
+        assert!(early.is_err(), "answered over an act: {early:?}: {RULES}");
+        drop(goes);
+        assert_eq!(acting.join().is_err(), dies);
+        let said = steered.all(1);
+        let off = said.get("off").cloned().unwrap_or_default();
+        steered.ends(&["off"], &said);
+        let whole: serde_json::Value = serde_json::from_str(&off.1).unwrap_or_default();
+        let told = (off.0, &whole["holds"], &whole["still_out"]);
+        let (no, null) = (serde_json::json!(false), serde_json::Value::Null);
+        assert_eq!(told, (200, &no, &null), "{dies}: {off:?}");
+    }
+}
+
+/// What the daemon says while the act toward [`acted_on`] hangs.
+fn one_is_out() -> String {
+    let session = acted_on();
+    format!("One act was already on its way and may still arrive: {session}.")
+}
+
+/// An act that hangs holds up nobody: the turn off is answered at its bound, and names the session that something may
+/// still reach. So it is where the log does not hold the turn either, since the job of a launch hangs, and where the
+/// queue behind that job has no room for the turn.
+#[test]
+fn a_turn_off_names_the_session_toward_which_an_act_hangs() {
+    let hangs = |at, most| {
+        let steered = Steered::within("http-off-act-hangs", at, most);
+        let (goes, acting) = acts(&steered, false);
+        let names: &[&str] = match at {
+            At::Placed | At::Acted => &["off", "launch"],
+            _ => &["off"],
+        };
+        if names.len() > 1 {
+            steered.launches(1);
+        }
+        if at == At::Acted {
+            let hands = || lock(&steered.over.hub).write(Box::new(|_| Ok(())));
+            let handed = std::iter::from_fn(|| hands().ok()).count();
+            assert!(handed > 0, "the premise: the queue took jobs");
+        }
+        steered.goes_on("off", |asker| asker.turns_off());
+        let mut said = steered.all(1);
+        let off = said.get("off").cloned().unwrap_or_default();
+        let is_on = Through(Arc::clone(&steered.over.hub)).steers();
+        drop(goes);
+        let _ = steered.goes.send(());
+        acting.join().expect("the act ends");
+        said.extend(steered.all(names.len() - 1));
+        steered.ends(names, &said);
+        assert!(off.1.contains(&one_is_out()), "{at:?}: {off:?}: {RULES}");
+        assert!(!is_on, "{at:?}: it is off all the same: {RULES}");
+        (off.0, off.1.contains(OFF_NOT_WRITTEN))
+    };
+    for at in [At::Placed, At::Acted] {
+        assert_eq!(hangs(at, SOON), (503, true), "{at:?}: {RULES}");
+    }
+    // A machine at other work may take longer than that to write the turn, and has the bound of the daemon then.
+    let written = match hangs(At::Never, SOON) {
+        (503, _) => hangs(At::Never, Bounds::DAEMON.steer),
+        written => written,
+    };
+    assert_eq!(written, (200, false), "{RULES}");
+}
+
+/// An act that hangs takes nothing from the answer: the sessions that Hive launched and that run on are named beside what
+/// may still arrive, and the daemon is not said to be late with them. Who asks how steer stands while the act hangs reads
+/// the same at once, and nothing of an act while steer is on, nor once the act is over.
+#[test]
+fn an_answer_names_those_that_run_on_beside_an_act_that_hangs() {
+    // A machine at other work may take longer than the first to write the turn, and has the bound of the daemon then.
+    for most in [SOON, Bounds::DAEMON.steer] {
+        let steered = Steered::within("http-off-act-names", At::Never, most);
+        let launched = steered.asker.launches(1);
+        assert_eq!(launched.0, 202, "the premise: {launched:?}");
+        let (goes, acting) = acts(&steered, false);
+        let asks = |method, path| {
+            let (status, body) = steered.asker.asks((method, path), "", "");
+            let said: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let names = ["launched", "launched_known", "launched_late", "still_out"];
+            (status, names.map(|name| said[name].clone()))
+        };
+        let on = asks("GET", STEER);
+        let off = asks("POST", STEER_OFF);
+        let stands = asks("GET", STEER);
+        drop(goes);
+        acting.join().expect("the act ends");
+        let over = asks("GET", STEER);
+        steered.ends(&[], &BTreeMap::new());
+        let is_late = [&on, &off, &stands, &over]
+            .iter()
+            .any(|(status, said)| *status == 503 || said[2] == true);
+        if is_late && most == SOON {
+            continue;
+        }
+        let one = on.1[0].clone();
+        assert_eq!(one.as_array().map(Vec::len), Some(1), "{on:?}: {RULES}");
+        let says = |out: serde_json::Value| (200, [one.clone(), true.into(), false.into(), out]);
+        let none = says(serde_json::Value::Null);
+        let out = says(one_is_out().into());
+        assert_eq!(
+            [on, off, stands, over],
+            [none.clone(), out.clone(), out, none],
+            "{RULES}"
+        );
+        return;
     }
 }
 
