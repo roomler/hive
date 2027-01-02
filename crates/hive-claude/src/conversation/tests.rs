@@ -468,6 +468,84 @@ fn a_compaction_is_its_boundary_and_its_summary() {
     }
 }
 
+/// The lines that the harness writes of a command that it runs by itself: the person reads the command as they typed
+/// it and the answer, and nothing of the marks. The same text from anybody else stands as it is.
+#[test]
+fn a_command_of_the_harness_reads_as_it_was_typed_and_answered() {
+    let of = |source: &str, text: &str| with(user_line(&json!(text)), "rowSource", json!(source));
+    let marked = |args: &str| {
+        format!(
+            "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>{args}</command-args>"
+        )
+    };
+    for (args, typed) in [
+        ("", "/compact"),
+        ("keep the apples", "/compact keep the apples"),
+        ("a </command-args> b", "/compact a </command-args> b"),
+    ] {
+        assert_eq!(
+            read_value(&of("local", &marked(args)), Whose::Session),
+            items_by(By::Unstated, [words(typed)])
+        );
+    }
+    let turned = "<command-message>tidy</command-message>\n<command-name>/tidy</command-name>";
+    assert_eq!(
+        read_value(&of("local", turned), Whose::Session),
+        items_by(By::Unstated, [words("/tidy")])
+    );
+    let printed = "<local-command-stdout>## Baskets\n\nFour.</local-command-stdout>";
+    for line in [
+        of("local", printed),
+        with(system_line("local_command"), "content", json!(printed)),
+    ] {
+        assert_eq!(
+            read_value(&line, Whose::Session),
+            items_by(By::Harness, [words("## Baskets\n\nFour.")])
+        );
+    }
+    let failed = "<local-command-stderr>No basket.</local-command-stderr>";
+    assert_eq!(
+        read_value(&of("local", failed), Whose::Session),
+        items_by(By::Harness, [words("No basket.")])
+    );
+    // What a compaction prints names each hook that ran, with its whole command.
+    let compacted = "<local-command-stdout>Compacted PreCompact [/work/hooks/count.mjs] completed successfully</local-command-stdout>";
+    let repeats = with(of("local", compacted), "repeatsCompactSummary", json!(true));
+    assert_eq!(
+        read_value(&repeats, Whose::Session),
+        items_by(By::Harness, [words("Compacted")])
+    );
+    let caveat = "<local-command-caveat>For the model.</local-command-caveat>";
+    let meta = |source: &str| with(of(source, caveat), "isMeta", json!(true));
+    assert_eq!(read_value(&meta("harness"), Whose::Session), Line::Passed);
+    assert_ne!(read_value(&meta("else"), Whose::Session), Line::Passed);
+    // Whoever types the marks hides nothing by them.
+    for text in [caveat, printed, compacted, &marked("")] {
+        for line in [
+            user_line(&json!(text)),
+            of("typed", text),
+            of("harness", text),
+        ] {
+            assert_eq!(
+                read_value(&line, Whose::Session),
+                items_by(By::Unstated, [words(text)]),
+                "{line}"
+            );
+        }
+    }
+    for text in [
+        "Count.",
+        "<command-name>tidy</command-name>",
+        "<command-name>/tidy",
+        &format!("{} more", marked("")),
+    ] {
+        assert_eq!(
+            read_value(&of("local", text), Whose::Session),
+            items_by(By::Unstated, [words(text)])
+        );
+    }
+}
+
 #[test]
 fn what_the_harness_says_to_the_person_is_given_as_its_words() {
     // What a command printed. Its line holds the record of the run.
@@ -484,15 +562,18 @@ fn what_the_harness_says_to_the_person_is_given_as_its_words() {
         read_value(&printed, Whose::Session),
         items_by(By::Harness, [words("It is done.")])
     );
-    // The command as it was typed, which reads as the same words in a `user` line do.
+    // The command as it was typed. A `user` line that the harness does not say it made is a prompt as it stands.
     let typed = json!("<command-name>/tidy</command-name>");
-    for line in [
-        with(system_line("local_command"), "content", typed.clone()),
-        user_line(&typed),
+    for (line, text) in [
+        (
+            with(system_line("local_command"), "content", typed.clone()),
+            "/tidy",
+        ),
+        (user_line(&typed), "<command-name>/tidy</command-name>"),
     ] {
         assert_eq!(
             read_value(&line, Whose::Session),
-            items_by(By::Unstated, [words("<command-name>/tidy</command-name>")])
+            items_by(By::Unstated, [words(text)])
         );
     }
     let hooks = |errors: Value, context: Value, reason: Value| {
