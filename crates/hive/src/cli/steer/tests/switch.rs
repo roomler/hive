@@ -19,8 +19,8 @@ use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{LEAST, MORE, question};
 use crate::cli::steer::switch::{
-    Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, RUNS_UNSAID, SHOWN, Said,
-    Switch, off, on, turn,
+    GOES_IN, Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, RUNS_UNSAID,
+    SHOWN, Said, Switch, off, on, turn,
 };
 use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::steered::OFF_NOT_WRITTEN;
@@ -551,6 +551,12 @@ fn off_says_whether_steer_is_on_still_where_the_daemon_does_not_take_it() {
         said.1["message"] = json!(format!("{OFF_NOT_WRITTEN} {STILL_OUT}"));
         Some(said)
     };
+    // One of another build says the same in other words, and what may still arrive behind them.
+    let of_another_build = || {
+        let mut said = not(503, "busy").expect("a problem");
+        said.1["message"] = json!(format!("Steer is off in this daemon. {STILL_OUT}"));
+        Some(said)
+    };
     for (answers, says) in [
         (vec![starts(), starts()], Some("take it as on")),
         (
@@ -561,8 +567,16 @@ fn off_says_whether_steer_is_on_still_where_the_daemon_does_not_take_it() {
             vec![failed(), stands(false, true)],
             Some("on again from its next start"),
         ),
-        (vec![failed(), stands(false, false)], None),
+        (
+            vec![failed(), stands(false, false)],
+            Some("Steer is off all the same"),
+        ),
+        (
+            vec![None, stands(false, false)],
+            Some("Steer is off all the same"),
+        ),
         (vec![unwritten(), failed()], None),
+        (vec![of_another_build(), failed()], None),
         (vec![unwritten_and_out(), failed()], None),
         (
             vec![unwritten(), stands(false, true)],
@@ -580,6 +594,7 @@ fn off_says_whether_steer_is_on_still_where_the_daemon_does_not_take_it() {
             "take it as on",
             "Steer is still on.",
             "on again from its next start",
+            "Steer is off all the same",
         ] {
             assert_eq!(
                 errors.contains(word),
@@ -611,6 +626,8 @@ fn off_goes_out_before_anything_is_asked_and_names_what_it_leaves_behind() {
             let is_named = errors.contains(SESSION) && errors.contains("hive steer stop --all");
             assert_eq!(is_named, !launched.is_empty(), "{errors}");
             assert_eq!(errors.contains(RUNS_UNKNOWN), !known, "{errors}");
+            let may_run = !launched.is_empty() || !known;
+            assert_eq!(errors.contains(GOES_IN), may_run, "{errors}");
             assert_eq!(errors.is_empty(), launched.is_empty() && known, "{errors}");
         }
     }
@@ -673,6 +690,8 @@ fn off_says_where_the_sessions_that_it_leaves_behind_are_not_known() {
             let is_said = errors.contains(words);
             assert_eq!(is_said, says == Some(words), "{answers:?}: {errors}");
         }
+        let goes_in = errors.contains(GOES_IN);
+        assert_eq!(goes_in, says.is_some(), "{answers:?}: {errors}");
     }
     // Each says how those that run are ended, with steer off as well.
     assert!(RUNS_UNKNOWN.contains("--session-id"));
@@ -691,6 +710,22 @@ fn off_says_what_may_still_arrive() {
     let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
     let said = format!("Steer is off. {STILL_OUT}\n");
     assert_eq!((code, output), (Code::Done, said), "{errors}");
+}
+
+/// The turn went out and its answer was lost, or was another fault. What the daemon says then of an act that hangs is said,
+/// and once, where the first words held it as well.
+#[test]
+fn off_says_what_may_still_arrive_where_the_first_answer_was_none() {
+    let mut unwritten = not(503, "busy").expect("a problem");
+    unwritten.1["message"] = json!(format!("{OFF_NOT_WRITTEN} {STILL_OUT}"));
+    for first in [None, not(500, "internal"), Some(unwritten)] {
+        let mut off = stands(false, false).expect("how it stands");
+        off.1["still_out"] = json!(STILL_OUT);
+        let daemon = Answers(RefCell::new(vec![first.clone(), Some(off)].into()));
+        let (code, _, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
+        assert_ne!(code, Code::Done, "{first:?}: {errors}");
+        assert_eq!(errors.matches(STILL_OUT).count(), 1, "{first:?}: {errors}");
+    }
 }
 
 /// Off asks nothing, on a terminal and in a script.
