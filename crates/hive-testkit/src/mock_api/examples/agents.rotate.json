@@ -1,0 +1,24 @@
+{
+  "route": "agents.rotate",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/agents/01a24a9e-0640-7007-8002-000000000000/rotate",
+    "body": {
+      "account": null,
+      "session": "01a24a9f-db00-7008-8002-000000000000",
+      "text": "Then go on with the next file.",
+      "tier": null,
+      "way": "handoff"
+    }
+  },
+  "answer": {
+    "status": 422,
+    "body": {
+      "cursor": null,
+      "error": "command_refused",
+      "message": "The setting steer of the installation is off, so this server rotates no agent.",
+      "parameter": null
+    }
+  }
+}

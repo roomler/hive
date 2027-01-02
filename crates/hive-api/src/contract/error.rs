@@ -154,7 +154,11 @@ pub struct Problem {
     pub error: ErrorCode,
     /// The same for a person, in one sentence.
     pub message: String,
-    /// The parameter that did not read, for `bad_parameter` and `cursor_malformed`.
+    /// The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field
+    /// of the body with which the person can have the same command taken, by giving it or by giving it another value,
+    /// such as `unknown_events`. It is `null` where no field of the body takes the refusal away, and where the server
+    /// does not name one. One field is named at a time, and a client shows the words of the message where it does not
+    /// know the name.
     pub parameter: Option<String>,
     /// The newest cursor of the store, for `cursor_unknown` of a cursor of the log, from which a client
     /// starts again. For one of a transcript it is `null`: the client loads the newest page.

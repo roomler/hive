@@ -1379,8 +1379,10 @@ mod tests {
             .map(|case| (case.on, case.method.as_str(), case.target.as_str()))
             .collect();
         let session = "019af463-8f9b-7004-8203-040506070809";
+        let agent = "019af463-8f9b-7003-8203-040506070809";
         let mut want = Vec::new();
         for (id, path) in [
+            ("agents.rotate", format!("/v1/agents/{agent}/rotate")),
             ("sessions.launch", "/v1/sessions".to_owned()),
             ("sessions.prompt", format!("/v1/sessions/{session}/prompt")),
             (
@@ -1388,6 +1390,10 @@ mod tests {
                 format!("/v1/sessions/{session}/interrupt"),
             ),
             ("sessions.stop", format!("/v1/sessions/{session}/stop")),
+            (
+                "sessions.continue",
+                format!("/v1/sessions/{session}/continue"),
+            ),
             ("messages.send", "/v1/messages".to_owned()),
         ] {
             want.push((id, "POST", path.clone()));

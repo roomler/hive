@@ -231,7 +231,8 @@
 //! which it serves nothing either, by 148 again, and the six of the tasks that Hive keeps and of the
 //! messages, of which it serves nothing either, by 451. The two events of the question of a session
 //! raised the two bounds by 245 and 80. The two of the lost events, of which the mock serves nothing either,
-//! raise the count by 150, and the first bound by 57 more, by which the margin had shrunk.
+//! raise the count by 150, and the first bound by 57 more, by which the margin had shrunk. The two commands of
+//! a rotation and the read beside them, of which it serves nothing, raised the first by 227.
 //!
 //! # The place of an ended stream
 //!
@@ -303,6 +304,7 @@ use hive_api::contract::project_moves::{MoveAccepted, MovePage};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::proposals::{ProposalPage, ProposalWhole, UnusedSets};
 use hive_api::contract::resource::Resource;
+use hive_api::contract::rotation::RotationView;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
@@ -331,7 +333,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_723;
+pub const RUN_CONNECTIONS_MOST: u64 = 12_950;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -3083,6 +3085,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "proposals.list" => through::<ProposalPage>(&body),
         "proposals.sets" => through::<UnusedSets>(&body),
         "proposals.get" => through::<One<ProposalWhole>>(&body),
+        "rotations.get" => through::<One<RotationView>>(&body),
         "transcripts.live" => {
             let frames = body
                 .as_array()
@@ -3394,6 +3397,31 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             "sessions.stop",
             post(&format!("/v1/sessions/{session}/stop"), None),
         ),
+        // The rotation of an agent and the return to a session that ended, refused in the same way.
+        (
+            "agents.rotate",
+            post(
+                &format!("/v1/agents/{}/rotate", agent("editor-1")),
+                Some(serde_json::json!({
+                    "session": last
+                        .agents
+                        .iter()
+                        .find(|view| view.agent.name.as_str() == "editor-1")
+                        .and_then(|view| view.current),
+                    "way": "handoff",
+                    "account": null,
+                    "tier": null,
+                    "text": "Then go on with the next file.",
+                })),
+            ),
+        ),
+        (
+            "sessions.continue",
+            post(
+                &format!("/v1/sessions/{session}/continue"),
+                Some(serde_json::json!({ "text": "Go on with the next file." })),
+            ),
+        ),
         // The conversations, which the mock does not serve unless it is started with them: each
         // example is 501 not_built.
         (
@@ -3405,6 +3433,11 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             get(format!("/v1/transcripts/{session}/live")),
         ),
         ("titles.list", get(format!("/v1/titles?session={session}"))),
+        // What a rotation would do, which the mock does not serve: the example is 501 not_built.
+        (
+            "rotations.get",
+            get(format!("/v1/rotations/{}", agent("editor-1"))),
+        ),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
         ("secrets.list", get("/v1/secrets".to_owned())),
@@ -3978,7 +4011,8 @@ mod tests {
                 "kept-tasks",
                 "messages",
                 "unknown-events",
-                "proposals"
+                "proposals",
+                "rotations"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -4008,7 +4042,8 @@ mod tests {
                 "kept-tasks",
                 "messages",
                 "unknown-events",
-                "proposals"
+                "proposals",
+                "rotations"
             ])
         );
         for (route, param) in [
@@ -4056,6 +4091,7 @@ mod tests {
                 "messages",
                 "project-moves",
                 "proposals",
+                "rotations",
                 "secrets",
                 "templates",
                 "unknown-events"
@@ -4771,13 +4807,14 @@ mod tests {
                         | Resource::KeptTasks
                         | Resource::UnknownEvents
                         | Resource::Proposals
+                        | Resource::Rotations
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks, unknown-events and proposals, which it leaves out: the command of messages is refused before that, as steer is off"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks, unknown-events, proposals and rotations, which it leaves out: the commands that need steer are refused before that, as steer is off"
         );
     }
 
