@@ -30,30 +30,60 @@ pub(super) enum Head {
     Of(String, Value),
 }
 
+/// A text with its head, as the lines stand.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum Parts<'a> {
+    /// The text has no head.
+    Bare(&'a str),
+    /// The head is not understood.
+    Unclear,
+    /// The lines of the head, each member of it by its name with its own lines, and the text behind it.
+    Whole {
+        head: Vec<&'a str>,
+        members: Vec<(&'a str, String)>,
+        text: &'a str,
+    },
+}
+
 /// Reads the head of a text.
 pub(super) fn read(bytes: &[u8]) -> Head {
+    match parts(bytes) {
+        Parts::Bare(_) => Head::Nothing,
+        Parts::Unclear => Head::Unclear,
+        Parts::Whole { head, members, .. } => acting(&head, members),
+    }
+}
+
+/// Takes the head of a text apart, and reads no value of it.
+pub(crate) fn parts(bytes: &[u8]) -> Parts<'_> {
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return Head::Unclear;
+        return Parts::Unclear;
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let blank = |sign: char| sign.is_whitespace() || sign.is_control() || sign == '\u{feff}';
     if !text.trim_start_matches(blank).starts_with(FENCE) {
-        return Head::Nothing;
+        return Parts::Bare(text);
     }
     let is_fence = |line: &str| line.trim_end_matches([' ', '\t', '\r']) == FENCE;
     let mut lines = text.split('\n');
-    if !lines.next().is_some_and(is_fence) {
-        return Head::Unclear;
+    let first = lines.next().unwrap_or_default();
+    if !is_fence(first) {
+        return Parts::Unclear;
     }
+    let mut behind = first.len() + 1;
     let mut head = Vec::new();
     while let Some(line) = lines.next() {
+        behind += line.len() + 1;
         if is_fence(line) {
             // A reader that wants a line between the two takes the text up to the next one for the head.
             let is_longer = head.is_empty() && lines.any(is_fence);
-            return if is_longer {
-                Head::Unclear
-            } else {
-                members(&head)
+            return match members(&head).filter(|_| !is_longer) {
+                Some(members) => Parts::Whole {
+                    head,
+                    members,
+                    text: text.get(behind..).unwrap_or_default(),
+                },
+                None => Parts::Unclear,
             };
         }
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -62,15 +92,15 @@ pub(super) fn read(bytes: &[u8]) -> Head {
                 || ['\u{2028}', '\u{2029}', '\u{feff}'].contains(&sign)
         };
         if line.contains(odd) {
-            return Head::Unclear;
+            return Parts::Unclear;
         }
         head.push(line);
     }
-    Head::Unclear
+    Parts::Unclear
 }
 
-/// The members of a head of these lines.
-fn members(head: &[&str]) -> Head {
+/// The members of a head of these lines, each with its own, or `None` where a line is that of none.
+fn members<'a>(head: &[&'a str]) -> Option<Vec<(&'a str, String)>> {
     let mut texts: Vec<(&str, String)> = Vec::new();
     for line in head {
         let is_of_the_last = line.is_empty() || line.starts_with([' ', '-', '#']);
@@ -81,21 +111,31 @@ fn members(head: &[&str]) -> Head {
             }
             (None, _) if line.is_empty() || line.starts_with('#') => {}
             (_, Some(name)) => texts.push((name, (*line).to_owned())),
-            (_, None) => return Head::Unclear,
+            (_, None) => return None,
         }
     }
+    Some(texts)
+}
+
+/// The value of the member `name` with these lines, or `None` where the reader of YAML does not take it.
+pub(crate) fn value(name: &str, text: &str) -> Option<Value> {
+    let mut options = serde_saphyr::Options::default();
+    options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
+    options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
+    options.reject_unsupported_tags = true;
+    let one = serde_saphyr::from_str_with_options::<Map<String, Value>>(text, options);
+    one.ok()?.remove(name)
+}
+
+/// What a head of these lines and these members sets beside [`CALM`].
+fn acting(head: &[&str], texts: Vec<(&str, String)>) -> Head {
     let mut members = Map::new();
     for (name, text) in texts {
         let is_calm = is_calm(CALM, name);
         if is_calm && !text.trim_end().contains('\n') {
             continue;
         }
-        let mut options = serde_saphyr::Options::default();
-        options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
-        options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
-        options.reject_unsupported_tags = true;
-        let one = serde_saphyr::from_str_with_options::<Map<String, Value>>(&text, options);
-        let Some(value) = one.ok().and_then(|mut one| one.remove(name)) else {
+        let Some(value) = value(name, &text) else {
             return Head::Unclear;
         };
         if !is_calm && members.insert(name.to_owned(), value).is_some() {
@@ -118,7 +158,7 @@ fn name_of(line: &str) -> Option<&str> {
 
 /// The rules of a list of tools, which is a text with commas or blanks between them, or a list of such. `None`
 /// where its brackets do not close, so that nobody can say where a rule ends.
-pub(super) fn rules(value: &Value) -> Option<Vec<String>> {
+pub(crate) fn rules(value: &Value) -> Option<Vec<String>> {
     let Value::Array(items) = value else {
         return rules_of(value.as_str()?);
     };

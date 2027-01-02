@@ -68,7 +68,7 @@ use super::root::{Disk, Files as _, is_unsure, place, repository_root, way};
 use crate::hooks::class::{TABLE, ToolClassName};
 use crate::setup::is_hives_own_handler;
 
-mod head;
+pub(crate) mod head;
 #[cfg(test)]
 mod tests;
 
@@ -276,7 +276,7 @@ fn look(
 }
 
 /// Where a name in a folder leads.
-enum Led {
+pub(crate) enum Led {
     Nothing,
     File(Spelling),
     Folder(Spelling),
@@ -284,7 +284,7 @@ enum Led {
 }
 
 /// Where `name` leads, which a file in `folder` may name.
-fn led(folder: &Spelling, name: &str) -> Led {
+pub(crate) fn led(folder: &Spelling, name: &str) -> Led {
     let Some(path) = folder.from_here(name) else {
         return Led::Unread;
     };
