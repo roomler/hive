@@ -1374,3 +1374,87 @@ fn a_launch_without_a_yes_to_the_events_that_are_lost_is_refused_with_their_numb
         assert!(no.record.is_none() && no.since.is_none());
     }
 }
+
+/// What the surfaces say of a budget is what becomes of a launch under it, for each place and at each level. The launch names no
+/// account, as the daemon makes it while it goes by no order of the accounts (`crate::daemon::placing::launch::NoneListed`).
+///
+/// A change by which a launch goes by that order holds the two rows of an account at `advise` and at `enforce` against a launch
+/// that names one: [`Desk::listed`] and [`Desk::own`] say so here.
+#[test]
+fn what_is_said_of_a_budget_is_what_becomes_of_a_launch() {
+    use hive_tui::actions::budget::{Launches, Place as Said, Router, row};
+    for (place, said) in [
+        (Place::Run(run()), Said::Run),
+        (Place::Project(project()), Said::Project),
+        (Place::Account(accounts()[0]), Said::Account),
+    ] {
+        for (level, router) in [
+            (Level::Shadow, Router::Shadow),
+            (Level::Advise, Router::Advise),
+            (Level::Enforce, Router::Enforce),
+        ] {
+            let starts = |spent| {
+                let desk = Desk {
+                    budgets: vec![place],
+                    ..Desk::budget(level, spent, 0)
+                };
+                desk.outcome().is_ok()
+            };
+            let does = match (starts(0), starts(100)) {
+                (true, true) => Launches::Go,
+                (true, false) => Launches::UntilUsedUp,
+                (false, false) => Launches::None,
+                (false, true) => panic!("{said:?} at {level:?}: it starts once it is used up"),
+            };
+            assert_eq!(
+                row(said, router).launches,
+                Some(does),
+                "{said:?} at {level:?}"
+            );
+        }
+    }
+}
+
+/// Where nobody knows what is left of a budget, its launch has no cap for the harness, and whoever makes it starts none.
+#[test]
+fn where_nobody_knows_what_is_left_the_surfaces_say_that_nothing_starts() {
+    use hive_tui::actions::budget::{Place as Said, Router, row};
+    for (level, router) in [
+        (Level::Advise, Router::Advise),
+        (Level::Enforce, Router::Enforce),
+    ] {
+        let desk = Desk {
+            of: Of {
+                open: Some((1, 0, None)),
+                ..Desk::budget(level, 10, 0).of
+            },
+            ..Desk::budget(level, 10, 0)
+        };
+        let left = desk.launched().left;
+        assert!(matches!(left, Left::Unknown(_)), "{level:?}: {left:?}");
+        let says = row(Said::Project, router).says;
+        assert!(
+            says.contains("none where nobody knows what is left"),
+            "{says}"
+        );
+    }
+}
+
+/// A session under way holds money that the spend does not say. The router gives a launch none of it, so the surfaces, which know
+/// the spend alone, call no amount left.
+#[test]
+fn where_a_session_under_way_holds_the_rest_of_a_cap_the_surfaces_call_no_amount_left() {
+    use hive_api::contract::views::CostSum;
+    use hive_tui::actions::budget::{NOT_COUNTING_HELD, Over, of_spent};
+    let spent = CostSum {
+        money: dollars(60),
+        unpriced: Count::ZERO,
+    };
+    let says = of_spent(dollars(100), Some(&spent), Over::Day);
+    let said = format!("Today it has spent $60.00, {NOT_COUNTING_HELD}.");
+    assert_eq!(says, said);
+    for level in [Level::Advise, Level::Enforce] {
+        let starts = |held| Desk::budget(level, 60, held).outcome().is_ok();
+        assert_eq!((starts(0), starts(40)), (true, false), "{level:?}: {says}");
+    }
+}
