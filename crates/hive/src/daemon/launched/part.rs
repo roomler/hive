@@ -721,6 +721,8 @@ pub(super) struct Running {
     pub(super) diagnostics: Diagnostics,
     /// The folder in which each launch is kept until it began ([`LAUNCHING`]).
     pub(super) launching: PathBuf,
+    /// What starts and follows the keepers.
+    spawn: Arc<KeeperSpawn>,
 }
 
 /// A session that the part holds.
@@ -833,10 +835,10 @@ pub struct Answers {
     shared: Arc<Shared>,
 }
 
-/// The versions of the harness with which the sessions of the part were launched, and the trees in
-/// which they stand: a handle for another part of the daemon, as [`Answers`] is. By it a hook that
-/// states a version is told from one that only says so, and its events carry the run and the agent
-/// of the launch, as those of the stream do.
+/// The versions of the harness with which the sessions of the part were launched, the trees in which they stand and
+/// which harness of them runs: a handle for another part of the daemon, as [`Answers`] is. By it a hook that states a
+/// version is told from one that only says so, and its events carry the run and the agent of the launch, as those of
+/// the stream do.
 #[derive(Clone)]
 pub struct Versions {
     shared: Arc<Shared>,
@@ -870,6 +872,35 @@ impl Versions {
         let (holding, ..) = named(&self.shared, session)?;
         let kept = &holding.kept;
         Some(Tree::new(kept.run, kept.agent, kept.session))
+    }
+
+    /// Those of `sessions` that the part holds and whose harness runs, each with the process that it is, by what the
+    /// system says now ([`harness_of`]).
+    ///
+    /// It is for an end in the log of which nobody knows whose it is. The person may open a session that Hive runs in
+    /// a terminal beside it, and the hook that tells the end of that terminal names no process. So a harness is named
+    /// here only where nothing that the part knows says that it ends: no stop is kept for it, and its stream is still
+    /// followed. Of one whose keeper said that it ended the system says so too. A harness that is about to end by
+    /// itself runs on for some seconds after its own hook told the end, and is named for as long: whoever asks looks
+    /// once more, later, and holds the two processes against each other.
+    ///
+    /// It asks the system and the disk with no lock held.
+    pub fn runs(&self, sessions: &BTreeSet<SessionId>) -> BTreeMap<SessionId, Record> {
+        let running = self.shared.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        let Some(spawn) = running.as_ref().map(|running| Arc::clone(&running.spawn)) else {
+            return BTreeMap::new();
+        };
+        drop(running);
+        let runs = |session: &SessionId| {
+            let holding = holding(&self.shared, *session)?;
+            let held = serde_json::from_str::<Held>(&holding.kept.reach).ok()?;
+            let follows = spawn.given(&held.process) == Some(Gave::Following);
+            let is_stopped = holding.stopped || stop_meant(&holding.folder).is_some();
+            let record = holding.harness.filter(|_| follows && !is_stopped)?;
+            (harness_of(&holding) == Found::Runs(record.harness)).then_some((*session, record))
+        };
+        sessions.iter().filter_map(runs).collect()
     }
 }
 
@@ -1880,6 +1911,7 @@ impl Part for Launched {
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
         };
+        let of_the_keepers = Arc::clone(&spawn);
         let worker = Arc::new(Worker {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
@@ -1960,6 +1992,7 @@ impl Part for Launched {
             _awake: [awake, looks, tells],
             diagnostics: with.diagnostics.clone(),
             launching,
+            spawn: of_the_keepers,
         });
         drop(running);
         // The listener before the attacher, whose readings of the streams have requests for it.
