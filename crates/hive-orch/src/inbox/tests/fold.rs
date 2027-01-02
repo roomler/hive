@@ -3,11 +3,15 @@
 //! that still waits with what its cause needs, and a restart over the log gives what was kept up.
 
 use core::num::NonZeroUsize;
+use std::collections::BTreeSet;
 
 use hive_core::clock::{Clock as _, SimulatedClock};
 use hive_core::id::{AgentId, RunId};
 use hive_core::time::Duration;
-use hive_store::log::fold::{EVERY_MS, FoldedWrite, Folding, Key, Mark, MemoryFolds};
+use hive_store::contract::{Entry, Projection as _, Reader as _, Scope};
+use hive_store::log::fold::{
+    EVERY_MS, FoldedWrite, Folding, Group, Key, Mark, MemoryFolds, Parted as _,
+};
 use hive_store::log::follow::{Followers, Refolding, refolded_as_followed};
 use hive_store::projections::tree::Tree;
 use serde_json::{Value, json};
@@ -438,6 +442,64 @@ fn a_group_that_comes_back_does_not_ask_again_what_was_answered() {
         );
         restarts(&whole);
     }
+}
+
+/// Takes the events of these texts as they come after what the inbox holds.
+fn takes(inbox: &mut Inbox, texts: &[String]) {
+    let mut store = store();
+    for text in texts {
+        store
+            .append(vec![text.clone()])
+            .expect("the store takes the text");
+    }
+    let most = NonZeroUsize::new(100).expect("more than none");
+    let page = store.reader().read(&Scope::All, None, most);
+    let page = page.expect("the store is read");
+    for event in page.entries.iter().filter_map(Entry::event) {
+        inbox.apply(event);
+    }
+}
+
+/// The index of the items about a limit follows a fold and a group that comes back: an item that went stands in
+/// it once, by the raise that is left or by the one that comes again, and never by one that went with its group.
+#[test]
+fn the_items_about_a_limit_follow_the_fold() {
+    let limit = || json!({"kind": "limit", "used_up": null, "move_to": null, "window": null});
+    let raise = |minute, n, place| raised(minute, n, place, limit(), None);
+    let log = [
+        raise(1, 1, At::Session(1)),
+        raise(2, 2, At::Session(1)),
+        raise(3, 2, At::Installation),
+        raise(4, 3, At::Session(2)),
+        raise(5, 4, At::Installation),
+        answered_at(6, 1, At::Session(1)),
+        answered_at(7, 3, At::Session(2)),
+    ];
+    let limits = |inbox: &Inbox| {
+        let limits = inbox.limits();
+        let ids = limits.iter().map(|entry| entry.raised.id);
+        ids.collect::<Vec<_>>()
+    };
+    let mut inbox = inbox_of(&log);
+    assert_eq!(limits(&inbox), [1, 2, 3, 4].map(item));
+    let mut group = Group::of(RunId::new(at(0), random(2, 1)));
+    group.sessions = [session(1), session(2)].into();
+    inbox.forget(&group);
+    inbox.folded();
+    assert_eq!(limits(&inbox), [2, 4].map(item), "those that wait stay");
+    // The items that went are raised again, each at a later time than before.
+    takes(
+        &mut inbox,
+        &[raise(8, 1, At::Installation), raise(9, 3, At::Installation)],
+    );
+    assert_eq!(limits(&inbox), [2, 4, 1, 3].map(item));
+
+    // The group of a raise comes back, so that the raise goes until it is taken again.
+    let mut inbox = inbox_of(&log);
+    assert!(inbox.step_back(&group, &BTreeSet::new()));
+    assert_eq!(limits(&inbox), [2, 4].map(item), "by what is left of each");
+    takes(&mut inbox, &log);
+    assert_eq!(limits(&inbox), [1, 2, 3, 4].map(item));
 }
 
 /// What was found of a secret goes with the item about it, which the person closed, while another item
