@@ -271,7 +271,7 @@ fn an_act_is_over_before_its_keeper_has_answered() {
 /// The person stopped a session, prompted it before the stop was carried out, and turned steer off before the prompt went
 /// out: right after the prompt went ahead of the stop, right before the one write of it, while its keeper took nothing, or
 /// while no daemon ran. The prompt took the stop
-/// back, and is not sent, so the stop is done, also where a later start of the daemon comes to it.
+/// back, and is not sent, so the stop is done, also where a later start of the daemon comes to it. So is each of two.
 #[test]
 fn a_prompt_that_steer_off_keeps_back_gives_the_stop_before_it_back() {
     for off in [
@@ -288,6 +288,7 @@ fn a_prompt_that_steer_off_keeps_back_gives_the_stop_before_it_back() {
             &daemon,
             launched,
             &[
+                ("sessions.stop", session, serde_json::json!({})),
                 ("sessions.stop", session, serde_json::json!({})),
                 ("sessions.prompt", session, text(COUNT)),
             ],
@@ -314,8 +315,8 @@ fn a_prompt_that_steer_off_keeps_back_gives_the_stop_before_it_back() {
             });
             assert_eq!(
                 left_pending(&folder),
-                2,
-                "{off}: the stop is kept beside it"
+                3,
+                "{off}: the stops are kept beside it"
             );
             if off == "over a restart" {
                 // The stop is given back at the next start, and that daemon ends as well before the keeper takes it.
@@ -323,7 +324,7 @@ fn a_prompt_that_steer_off_keeps_back_gives_the_stop_before_it_back() {
                 letting.says(Some(false));
                 again = asking_first(&home, &kit, &taken, 60_000, &letting);
                 daemon.start(&mut again);
-                daemon.within("the stop alone is kept", || left_pending(&folder) == 1);
+                daemon.within("the stops alone are kept", || left_pending(&folder) == 2);
                 drop(again);
                 std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
                 again = asking_first(&home, &kit, &taken, 60_000, &letting);
@@ -341,9 +342,64 @@ fn a_prompt_that_steer_off_keeps_back_gives_the_stop_before_it_back() {
             said.contains("the daemon lets no prompt into a session now"),
             "{off}: {said}"
         );
-        assert!(said.contains("is done after all"), "{off}: {said}");
+        let back = said.matches("is done after all").count();
+        assert_eq!(back, 2, "{off}: {said}");
         assert_eq!(replays(&folder, COUNT), 0, "{off}: {said}");
         assert_eq!(between.asked().len(), usize::from(is_cut), "{off}");
+    }
+}
+
+/// A stop that an earlier prompt took back is left in its file, as where an older build, which does not read it, let the
+/// prompt alone go. Or the file is of the build that did not name the prompt. The person used the session since, so a
+/// prompt that steer off keeps back gives no such stop back. It gives back the one that it took back itself.
+#[test]
+fn a_prompt_gives_no_stop_back_that_it_did_not_take_back() {
+    for (case, names) in [
+        ("no prompt", None),
+        ("one that is gone", Some("stop")),
+        ("the one behind it", Some("prompt")),
+    ] {
+        let home = Home::new("launched-part-acts-older").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        left_kept(
+            &daemon,
+            launched,
+            &[
+                ("sessions.stop", session, serde_json::json!({})),
+                ("sessions.prompt", session, text(COUNT)),
+            ],
+        );
+        let files = pending_files(&folder);
+        let [stop, prompt] = [0, 1].map(|at| -> serde_json::Value {
+            let kept = std::fs::read(&files[at]).expect("the file");
+            serde_json::from_slice(&kept).expect("it reads")
+        });
+        let mut back = serde_json::json!({"act": "taken_back", "event": stop["event"]});
+        // No prompt has the event of the stop, as none has that of one that is gone.
+        if let Some(names) = names {
+            back["by"] = if names == "stop" { &stop } else { &prompt }["event"].clone();
+        }
+        std::fs::write(&files[0], back.to_string()).expect("the file of the stop");
+        let taken = Arc::new(Taken::default());
+        let letting = Letting::new(Some(false));
+        let mut again = asking_first(&home, &kit, &taken, 60_000, &letting);
+        daemon.start(&mut again);
+        daemon.within("neither is kept", || left_pending(&folder) == 0);
+        let said = daemon.diagnosed();
+        let is_its_own = names == Some("prompt");
+        assert_eq!(
+            said.contains("is done after all"),
+            is_its_own,
+            "{case}: {said}"
+        );
+        if is_its_own {
+            daemon.within("the stop ends the session", || again.held().is_empty());
+        } else {
+            assert_eq!(again.held(), [session], "{case}: {said}");
+            assert!(folder.join(REACH).exists(), "{case}: {said}");
+        }
     }
 }
 
