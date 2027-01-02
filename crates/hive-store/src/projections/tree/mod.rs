@@ -220,6 +220,7 @@ pub mod activity;
 pub mod decisions;
 mod facts;
 pub mod fold;
+pub mod last;
 mod numbers;
 pub mod places;
 mod top;
@@ -244,6 +245,7 @@ use uuid::Uuid;
 use self::activity::{Activity, Ends, Idle, Online, State, StateAt};
 use self::facts::Facts;
 use self::fold::Named;
+use self::last::{Last, Mark};
 use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
 use self::top::Top;
@@ -388,6 +390,8 @@ pub struct Tree {
     placed: Map<SessionId, BTreeMap<Said, Placed>>,
     /// The time of the last resume of each session.
     resumed: Map<SessionId, Timestamp>,
+    /// What tells of each session that ended or was resumed whose process was the last one on it (`last.rs`).
+    last: Map<SessionId, Last>,
     /// The times of the last events of each session that went on, the latest first
     /// ([`Tree::last_on`]).
     went_on: Map<SessionId, Top<Timestamp>>,
@@ -695,10 +699,17 @@ impl Tree {
         }
     }
 
-    /// Whether Hive launched the session: the log holds its `session.launched`. The end of such a
-    /// session is seen by its launch, never presumed from a quiet transcript.
+    /// Whether the session is one that Hive launched, as the log holds its `session.launched`, or one that Hive goes on
+    /// with at somebody's word, for as long as its process is the last one on it (`last.rs`). The end of such a
+    /// session is seen by who holds its process, never presumed from a quiet transcript.
     pub fn launched(&self, session: SessionId) -> bool {
-        self.launched.contains_key(&session)
+        self.launched.contains_key(&session) || self.last.get(&session).is_some_and(Last::is_hives)
+    }
+
+    /// What the starts and the ends of the session say of its processes (`last.rs`), or `None` of one that the person
+    /// started and that neither ended nor was taken up again.
+    pub fn processes(&self, session: SessionId) -> Option<&Last> {
+        self.last.get(&session)
     }
 
     /// The run, the agent and the session of the id that a harness gave a session, where the log
@@ -1329,6 +1340,8 @@ impl Tree {
                     known &= self.session_ends.take_back((session, of), id, next);
                 }
                 self.session_ends.take((session, sort), said, end);
+                let last = self.last.entry(session).or_default();
+                last.take(Mark::End, event.at, event.id);
                 self.touch(session, &mut dirty);
                 known
             }
@@ -2979,6 +2992,10 @@ impl Projection for Tree {
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
         self.take_going_on(event, said.1, &mut dirty);
+        if let Some((session, mark)) = event.session.zip(Mark::of(event)) {
+            let last = self.last.entry(session).or_default();
+            last.take(mark, event.at, event.id);
+        }
         match &event.data {
             Data::SessionStarted(data) => self.names_harness(&data.harness, said.1),
             Data::SessionMet(data) => self.names_harness(&data.harness, said.1),
@@ -3055,6 +3072,7 @@ mod tests {
     use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up};
 
     mod fold;
+    mod gone_on;
     mod kept;
     mod lost;
     mod waits;
