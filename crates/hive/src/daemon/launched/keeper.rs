@@ -3,6 +3,8 @@
 //! The daemon starts a keeper for each session that it launches, detached from itself, and hands
 //! it what the session starts with ([`KeepSpec`]) on its standard input, which the keeper reads to
 //! its end before it starts anything: so a key of an API account is in no argument and no file.
+//! The name of the start stands before that, and the keeper takes it first ([`claim`]): it ends where the daemon called that
+//! start off.
 //! The keeper answers the daemon on a port of the loopback address, which it writes with a token
 //! and a proof key of its own in [`REACH`] in the session's folder, readable by its user alone, and
 //! as one line on its standard output for the daemon that started it, and then holds its own
@@ -117,10 +119,12 @@ use hive_api::contract::proof::{Nonce, ProofKey};
 use hive_claude::launch::rest;
 use hive_claude::launch::spawn::Untold;
 use hive_core::clock::Clock;
+use hive_core::event::EventId;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use super::acts::act;
+use super::claim;
 use super::start::{Input, Known, Start};
 use super::tree::{self, Bounds, Tree};
 use crate::daemon::home::{append_own, make_own_folder, write_own_file};
@@ -913,6 +917,32 @@ pub fn run(
     }
 }
 
+/// Writes what the daemon hands a keeper on its standard input: the name of the start, where it has one, which the keeper
+/// takes before it begins ([`claim`]), and `spec` behind it. So one that is cut anywhere is no start without a name.
+pub(super) fn hands(
+    to: &mut Wiped,
+    start: Option<EventId>,
+    spec: &KeepSpec,
+) -> serde_json::Result<()> {
+    if let Some(start) = start {
+        serde_json::to_writer(&mut *to, &start)?;
+    }
+    serde_json::to_writer(to, spec)
+}
+
+/// Reads what [`hands`] wrote. A daemon of a build before the names hands the spec alone.
+fn handed(text: &[u8]) -> serde_json::Result<(Option<EventId>, KeepSpec)> {
+    let mut values = serde_json::Deserializer::from_slice(text);
+    let start = if text.first() == Some(&b'"') {
+        Some(EventId::deserialize(&mut values)?)
+    } else {
+        None
+    };
+    let spec = KeepSpec::deserialize(&mut values)?;
+    values.end()?;
+    Ok((start, spec))
+}
+
 /// What [`run`] does, with its error.
 fn keep(
     mut input: impl Read,
@@ -922,13 +952,13 @@ fn keep(
 ) -> io::Result<Option<i32>> {
     let text = Wiped::read(&mut input);
     drop(input);
-    let mut spec = text.and_then(|text| {
-        serde_json::from_slice::<KeepSpec>(text.bytes())
-            .map_err(|error| super::unread_error(&error))
-    })?;
+    let (start_name, mut spec) =
+        text.and_then(|text| handed(text.bytes()).map_err(|error| super::unread_error(&error)))?;
     // Before anything starts: a session whose output cannot be masked is not begun.
     let keeping = Keeping::of(&spec.sought).map_err(|why| io::Error::other(why.to_string()))?;
     make_own_folder(&spec.folder)?;
+    // Before the first file of the session, so that a start that the daemon called off leaves nothing there.
+    let way = (start_name.map(|start| claim::takes(&spec.folder, start))).transpose()?;
     let path = spec.folder.join(STREAM);
     let mut stream = append_own(&path)?;
     let end = whole_lines(&mut stream)?;
@@ -946,6 +976,9 @@ fn keep(
     };
     let reached = serde_json::to_vec(&reach).map_err(io::Error::other)?;
     write_own_file(&spec.folder, REACH, &reached)?;
+    if let Some(way) = way {
+        way.over();
+    }
     tell_reach(&reached);
     wipe(reached);
     let known = |harness| {
@@ -2158,7 +2191,7 @@ fn replay(to: &mut impl Write, file: &mut File, from: u64, until: u64) -> io::Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
 
@@ -2172,7 +2205,7 @@ mod tests {
     }
 
     /// What a home without a vault hands a keeper.
-    fn sought() -> Sought {
+    pub(in crate::daemon::launched) fn sought() -> Sought {
         let (sanitizer, told, _) = guarding();
         told.guards(&[]);
         sanitizer.sought().expect("no vault is one that is read")
@@ -2239,6 +2272,25 @@ mod tests {
             let error = serde_json::from_value::<KeepSpec>(value).expect_err("no spec");
             assert!(!error.to_string().contains(wrong), "{error}");
         }
+    }
+
+    /// The name of a start goes before its spec: whatever arrives of both where the daemon ends in between begins nothing. The
+    /// spec alone is what a daemon of a build before the names hands.
+    #[test]
+    fn a_start_is_named_before_its_spec() {
+        let given = spec();
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let start = EventId::new(at, [3; hive_core::id::RANDOM_BYTES]);
+        let mut text = Wiped::default();
+        hands(&mut text, Some(start), &given).expect("a name and a spec");
+        let text = text.bytes();
+        assert_eq!(handed(text).ok(), Some((Some(start), given.clone())));
+        for end in 0..text.len() {
+            assert!(handed(&text[..end]).is_err(), "cut at {end}");
+        }
+        assert!(handed(&[text, b"{}"].concat()).is_err(), "more behind it");
+        let alone = serde_json::to_vec(&given).expect("a spec as JSON");
+        assert_eq!(handed(&alone).ok(), Some((None, given)));
     }
 
     /// The value of each variable of a spec is overwritten in full as the spec is let go.
