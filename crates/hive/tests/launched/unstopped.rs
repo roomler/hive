@@ -14,7 +14,7 @@ use super::*;
 pub(super) struct Told {
     memory: Arc<Memory>,
     pub(super) of: Mutex<Vec<NotStopped>>,
-    over: Mutex<Vec<EventId>>,
+    pub(super) over: Mutex<Vec<EventId>>,
     /// What the part said of the interrupts that did not arrive, and those that it said arrived.
     interrupts: Mutex<Vec<(EventId, Became)>>,
     arrived: Mutex<Vec<EventId>>,
@@ -22,7 +22,7 @@ pub(super) struct Told {
     waits: bool,
     later: Mutex<Vec<(NotStopped, Still)>>,
     /// Whether the log takes nothing of it, and how often it did not.
-    refuses: AtomicBool,
+    pub(super) refuses: AtomicBool,
     refused: AtomicUsize,
     /// Whether a job of the thread that does the commands of a session waits, while the others go on.
     holds: AtomicBool,
@@ -98,20 +98,20 @@ impl Told {
     }
 
     /// Runs the jobs that wait.
-    fn later(&self) {
+    pub(super) fn later(&self) {
         for (told, still) in std::mem::take(&mut *self.later.lock().expect("the list")) {
             self.takes(told, still);
         }
     }
 
     /// What the part found of the harness, in the order in which it said it.
-    fn found(&self) -> Vec<Harness> {
+    pub(super) fn found(&self) -> Vec<Harness> {
         let told = self.of.lock().expect("the list");
         told.iter().map(|told| told.harness).collect()
     }
 
     /// How many jobs wait.
-    fn waiting(&self) -> usize {
+    pub(super) fn waiting(&self) -> usize {
         self.later.lock().expect("the list").len()
     }
 }

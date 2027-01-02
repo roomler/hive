@@ -15,6 +15,7 @@ use super::unbriefed::{Hears, left, unprompted};
 use super::*;
 
 mod ends;
+mod given_up;
 mod starts;
 
 /// The document that the next session starts from.

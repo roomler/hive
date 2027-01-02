@@ -147,7 +147,7 @@ fn a_stop_of_the_person_stands_over_the_rotation_before_it() {
 
 /// From the moment at which the keeper is asked to end a session no prompt is taken, whatever it is ended for: the harness
 /// would be given it and end, and the next session would know nothing of it. The words name the session in which the agent
-/// goes on. A prompt that was checked before that moment is refused as it is recorded.
+/// goes on. A prompt that was checked before that moment is refused as it is recorded, also once the session was let go.
 #[test]
 fn a_prompt_is_refused_from_the_moment_at_which_the_keeper_is_asked_for_the_end() {
     for ended_by in ["a rotation", "its rest", "a stop"] {
@@ -156,8 +156,10 @@ fn a_prompt_is_refused_from_the_moment_at_which_the_keeper_is_asked_for_the_end(
         let kit = installed(home.folder());
         let (daemon, part, before, folder) = began(&home, &kit);
         let prompts = || recording(&part, "sessions.prompt", Some(before), &text(COUNT));
-        let checked = prompts()
-            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", words_of(&answer)));
+        let [checked, slower] = [(), ()].map(|()| {
+            prompts()
+                .unwrap_or_else(|answer| panic!("the prompt is refused: {}", words_of(&answer)))
+        });
         let held = EndHeld::before(&folder);
         let rotating = onward(&daemon, place(&daemon, None));
         let ended = match ended_by {
@@ -185,13 +187,17 @@ fn a_prompt_is_refused_from_the_moment_at_which_the_keeper_is_asked_for_the_end(
         daemon.within("the session is let go", || {
             part.held() == next.as_slice() && left_launching(home.folder()) == 0
         });
+        let refused = recorded_then(&daemon, slower, |_| ()).expect_err("nobody would be given it");
+        let words = words_of(&refused);
+        assert!(words.contains("has ended"), "{ended_by}: {words}");
+        assert_eq!(recorded(&daemon, "session.prompted"), 0, "{ended_by}");
         assert!(!daemon.diagnosed().contains("is not sent"), "{ended_by}");
     }
 }
 
 /// Where a try to end the session before fails and its harness runs, the rotation is over at once: the hub is told, as of
 /// any stop, which takes the end back and asks the person, and the next session does not begin. The session takes prompts
-/// again, and one of the person takes the stop away.
+/// again, and what the person was told goes with the first one of theirs. What becomes of the stop is in `given_up.rs`.
 #[test]
 fn a_session_before_that_does_not_stop_goes_on_and_the_next_one_is_given_up_at_once() {
     let home = Home::new("launched-rotate-runs-on").expect("a folder");
@@ -228,8 +234,10 @@ fn a_session_before_that_does_not_stop_goes_on_and_the_next_one_is_given_up_at_o
         .unwrap_or_else(|answer| panic!("the prompt is refused: {}", words_of(&answer)));
     std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
     daemon.within("the prompt reaches the session", || {
-        replays(&folder, COUNT) == 1 && left_pending(&folder) == 0
+        replays(&folder, COUNT) == 1
     });
+    let prompt = of_kind(&daemon, "session.prompted").remove(0).id;
+    assert!(told.over.lock().expect("the list").contains(&prompt));
     assert_eq!(part.held(), [before]);
     assert!(run_ends(&daemon).is_empty());
 }
@@ -270,6 +278,16 @@ fn a_next_session_waits_no_longer_than_its_bound() {
         let words = format!("the launch of the session {next} is not sent: {words}");
         daemon.within("why is said", || daemon.diagnosed().contains(&words));
         assert_eq!(part.held(), [before]);
+        if !is_left {
+            // The keeper holds the ask still, and nobody is sent on to the session that does not begin.
+            let prompted = daemon.ask(&part, "sessions.prompt", Some(before), &text(COUNT));
+            let words = words_of(&prompted.expect_err("the session is being ended"));
+            assert!(words.contains("is being ended"), "{words}");
+            assert!(!words.contains(&next.to_string()), "{words}");
+            let stopped = daemon.ask(&part, "sessions.stop", Some(next), &serde_json::json!({}));
+            stopped.expect_err("there is nothing to stop");
+            assert_eq!(ends_of(&daemon, next), [(EndCause::Lost {}, None)]);
+        }
         // What the end of the test ends its session by.
         std::fs::write(folder.join(TREE), tree).expect("the record of its tree");
         if let Some(own) = own.or_else(|| held.as_ref().map(|held| held.own.clone())) {
