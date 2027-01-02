@@ -257,29 +257,64 @@ pub struct Elsewhere {
     /// nobody sees, of any session.
     pub is_unlisted: bool,
     /// The sessions of the records that name this node and that the reader does not judge, each with the process ids
-    /// by which these records are named.
+    /// by which these records are named, and with the one that such a record holds where it is another.
     pub unjudged: BTreeMap<ExternalId, BTreeSet<u32>>,
 }
 
 /// What the records of the config dir `config` say of sessions that are open on another node than the one that `names`
 /// name, and of those on this one that the reader does not judge. A record of this node that reads says nothing here. A
 /// profile that holds no folder of records holds none.
+///
+/// It says what the records say, and not what runs. Two nodes of one profile name their records by the process ids alone,
+/// so the record of one takes the place of that of the other where the two ids are one, as they easily are in
+/// containers. And a release of the harness that writes no records leaves none.
 pub fn elsewhere(config: &Path, names: &[String]) -> Elsewhere {
+    let folder = config.join(FOLDER);
+    let before = lies_at(&folder);
     listed(config).map_or_else(
         |_| {
             // A link whose place is away is there, and so is what a share holds that is not.
-            let holds_none = is_gone(&fs::symlink_metadata(config.join(FOLDER)));
+            let holds_none = is_gone(&fs::symlink_metadata(&folder));
             Elsewhere {
                 is_unlisted: !(holds_none && config.is_dir()),
                 ..Elsewhere::default()
             }
         },
-        |listed| told_by(listed, names),
+        |listed| {
+            told_by(listed, names, || {
+                before.is_some() && lies_at(&folder) == before
+            })
+        },
     )
 }
 
+/// The folder that lies at `path` now, by the numbers with which the system tells it from another one, or `None` where
+/// none does. Where a share was taken away, another folder can lie at its place. On Windows the numbers say nothing: a
+/// folder that went has a number of its own there ([`is_gone`]).
+fn lies_at(path: &Path) -> Option<(u64, u64)> {
+    let folder = fs::metadata(path).ok()?;
+    folder.is_dir().then(|| numbers(&folder))
+}
+
+#[cfg(unix)]
+fn numbers(folder: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (folder.dev(), folder.ino())
+}
+
+#[cfg(not(unix))]
+const fn numbers(_: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
 /// The same of the records that the system listed, which are all of them where it came to the end of the folder.
-fn told_by((found, is_whole): (Listed, bool), names: &[String]) -> Elsewhere {
+/// `stands` says whether the folder that was listed still lies at its place.
+fn told_by(
+    (found, is_whole): (Listed, bool),
+    names: &[String],
+    stands: impl FnOnce() -> bool,
+) -> Elsewhere {
+    let mut is_one_gone = false;
     let mut elsewhere = Elsewhere {
         is_unlisted: !is_whole,
         ..Elsewhere::default()
@@ -288,6 +323,7 @@ fn told_by((found, is_whole): (Listed, bool), names: &[String]) -> Elsewhere {
         let read = file(&path);
         if read.is_none() && is_gone(&fs::symlink_metadata(&path)) {
             // The process ended since the folder was listed, and took its record with it.
+            is_one_gone = true;
             continue;
         }
         let bytes = read.unwrap_or_default();
@@ -298,7 +334,10 @@ fn told_by((found, is_whole): (Listed, bool), names: &[String]) -> Elsewhere {
             if record(&bytes, pid, names).is_err() {
                 match session {
                     Some(session) => {
-                        elsewhere.unjudged.entry(session).or_default().insert(pid);
+                        let held = fields.get("pid").and_then(Value::as_u64);
+                        let held = held.and_then(|held| u32::try_from(held).ok());
+                        let pids = elsewhere.unjudged.entry(session).or_default();
+                        pids.extend([Some(pid), held].into_iter().flatten());
                     }
                     None => {
                         elsewhere.unnamed.insert(pid);
@@ -312,10 +351,13 @@ fn told_by((found, is_whole): (Listed, bool), names: &[String]) -> Elsewhere {
             None => elsewhere.unnamed.insert(pid),
         };
     }
+    // Where the folder went with it, the record of a process that runs is gone as well.
+    elsewhere.is_unlisted |= is_one_gone && !stands();
     elsewhere
 }
 
-/// Whether the system says that no such file is there, by its answer `looked`. Every other error, as of a folder that
+/// Whether the system says that no such file is there, by its answer `looked`. Linux and macOS say so too where a folder
+/// above the file is not there, so whoever asks looks at the folder as well. Every other error, as of a folder that
 /// may be listed and not entered or of a share that broke off, says nothing of it.
 ///
 /// The number of the system is asked and not the kind of the standard library, which gives one kind to a file that is
