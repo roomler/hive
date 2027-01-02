@@ -178,6 +178,9 @@ impl Placing {
         projects: &[Project],
         stands: &Stands,
     ) -> MutexGuard<'_, Lines> {
+        // Not by [`lock`], whose guard is of the hub module alone: the judgement of a worker names this one by its type
+        // (`placing/setting.rs`). So the check of the order does not see it (`order.rs`). Under it that waits for none of
+        // the order.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let trees = world.projects.iter().map(|(_, tree)| tree.as_slice());
         if trees.len() == 0 {

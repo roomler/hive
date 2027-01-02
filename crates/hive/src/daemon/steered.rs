@@ -30,7 +30,7 @@
 //!
 //! # What a turn off waits for
 //!
-//! For nobody. It is said in a moment ([`Withdrawn`]), under the lock of the hub alone, and no lock is held for it
+//! For no work. It is said in a moment ([`Withdrawn`]), under the lock of the hub alone, and no lock is held for it
 //! over any work. Each job of the writer by steer looks at it as it begins, and a last time right where it acts
 //! ([`LastLook`]). So a job that runs as the person turns steer off is one of two:
 //!
@@ -46,15 +46,33 @@
 //! hands it a prompt or an answer (`launched/part.rs`). So the person finds a launch that was under way in one of
 //! three places: it was refused, with nothing of it in the log; it stands in the log with what became of it, that
 //! the daemon let no launch begin any more; or its session runs, and the answer to the turn off names it among those
-//! that run on (How it is turned). Between the last look of a part and its act lies a moment, in which it does not see
-//! a turn off: a process that starts, or a line that is written, in the same moment may still go out.
+//! that run on (How it is turned).
+//!
+//! The start of a process, and the write of a line to one, is an act of a moment outside the log. Each is done under
+//! a guard of its own ([`Withdrawn::acts`], `launched/acts.rs`). From the turn off on none is given any more, and its
+//! answer waits for those that are out. So once the person reads that steer is off, the daemon starts no session and gives
+//! none anything, also where a launch, a prompt or an answer waited for seconds or for a minute between the last look of
+//! the part and its act. Where an act hangs, the answer waits no longer than for anything else, and says which session
+//! something may still reach ([`still_out`]), beside all that it says else. Steer is off all the same.
+//!
+//! These still come after the answer:
+//!
+//! - **A stop and an interrupt that the log has before the turn.** They only take away, so they ask for no guard: a stop
+//!   is tried until the session has ended, an interrupt once.
+//! - **The harness of a start that was handed over.** Its keeper starts it by itself (`launched/keeper.rs`), and the daemon
+//!   ends a keeper that does not say within a minute where it is reached (`ANSWER_WAIT` of `launched/spawn.rs`). So the
+//!   harness comes up within about that time or not at all. It is given no brief, and is ended with its keeper. The
+//!   answer names its session among those that run on.
+//! - **A line that the keeper has.** It writes one at a time. The one that is under way is in the input of the harness, and
+//!   is read once the harness reads, however long that takes: that has no bound. One that waits behind it is given up
+//!   after half a minute (`SEND_WAIT` of `launched/keeper.rs`).
 //!
 //! The turn itself is a job of the writer, which comes after the one that runs. So its request waits for that, and for
 //! the projections to take it, no longer than the serving says (`listen.rs`, `Bounds::steer`): a job that hangs holds
 //! up the log and not the person, who reads then that steer is off in this daemon and that the log does not hold it
 //! yet ([`OFF_NOT_WRITTEN`]). The job stays in its line and writes the turn once it comes to it. Where the turn is
-//! written and the projections are late alone, the answer says so much, and that the launched sessions are not known. To
-//! ask how steer stands waits as long and no longer.
+//! written and the projections are late alone, the answer says so much, and that it did not come to the launched sessions
+//! in time (`launched_late`). To ask how steer stands waits as long and no longer.
 //!
 //! This is a guard and no wall. The log is a file of the home as well, and a process of the person's user
 //! that writes a store of SQLite can put a turn into it, which the next start reads.
@@ -80,7 +98,9 @@
 //! ([`ByTheLog::launched`]): with steer off nothing that is said through Hive reaches them. `launched_known` is false
 //! where the daemon does not know what it holds, as while the part that launches does not run, or where the folder
 //! of the sessions is away though the log holds one that Hive launched and that started ([`launched_one`]). A session whose
-//! stop is recorded and was not carried out may run then and is not among them.
+//! stop is recorded and was not carried out may run then and is not among them. It is false as well where the daemon did
+//! not come to them in time, whatever it knows, and `launched_late` tells the two apart. `still_out` says what may still
+//! arrive in a session after a turn off, and is `null` where nothing may.
 //!
 //! # The time of a turn
 //!
@@ -101,8 +121,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
@@ -116,8 +136,10 @@ use hive_store::log::follow::Followers;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::{Activity, State};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::hub::one_of;
+use super::hub::order::{Mark, Rank, comes_to};
 use super::unseen::Unended;
 
 /// What the daemon answers to a turn off that holds in it and that its log does not hold: its next start reads
@@ -128,18 +150,118 @@ pub const OFF_NOT_WRITTEN: &str = "Steer is off in this daemon, and the log does
 /// lock: whoever asks has the answer at once, and nobody waits for who asked (the module doc, What a turn off waits
 /// for).
 #[derive(Clone, Default, Debug)]
-pub struct Withdrawn(Arc<AtomicBool>);
+pub struct Withdrawn(Arc<Acts>);
+
+/// What [`Withdrawn`] shares.
+#[derive(Default, Debug)]
+struct Acts {
+    is_off: AtomicBool,
+    /// The session of each act that is under way.
+    under_way: Mutex<Vec<SessionId>>,
+    /// Told as one is over.
+    over: Notify,
+}
 
 impl Withdrawn {
-    /// The person turned it off.
+    /// The person turned it off. No act begins after it.
     pub fn says(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        let _none_begins = self.under_way();
+        self.0.is_off.store(true, Ordering::SeqCst);
     }
 
     /// Whether they did.
     pub fn holds(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.is_off.load(Ordering::SeqCst)
     }
+
+    /// The guard of one act toward the session `session`, and `None` once steer is off. It is taken right before the
+    /// act, by a thread that has no lock, which waits for none until it lets the guard go.
+    pub fn acts(&self, session: SessionId) -> Option<UnderWay> {
+        comes_to(Rank::Act);
+        let mut under_way = self.under_way();
+        if self.holds() {
+            return None;
+        }
+        under_way.push(session);
+        drop(under_way);
+        Some(UnderWay {
+            of: self.clone(),
+            session,
+            _mark: Mark::at(Rank::Act),
+        })
+    }
+
+    /// The sessions toward which an act is under way, each once.
+    pub fn sessions(&self) -> BTreeSet<SessionId> {
+        self.under_way().iter().copied().collect()
+    }
+
+    /// Waits until no act is under way. Whoever waits has no lock, since an act may take as long as it likes.
+    pub async fn acted(&self) {
+        loop {
+            comes_to(Rank::Act);
+            // Before the look, so that an act that ends right after it is heard.
+            let over = self.0.over.notified();
+            if self.under_way().is_empty() {
+                return;
+            }
+            over.await;
+        }
+    }
+
+    /// Puts what may still arrive in a session though the person turned steer off ([`still_out`]) into `body`, the answer
+    /// about the setting: beside how it stands, or behind the message of the problem that the log does not hold the turn.
+    /// The rest of the answer stays as it is.
+    pub fn still_out_beside(&self, body: &mut Vec<u8>) {
+        let Some(out) = self.holds().then(|| still_out(&self.sessions())).flatten() else {
+            return;
+        };
+        let Ok(mut said) = serde_json::from_slice::<serde_json::Map<String, Value>>(body) else {
+            return;
+        };
+        if let Some(Value::String(message)) = said.get_mut("message") {
+            *message = format!("{message} {out}");
+        } else {
+            said.insert("still_out".to_owned(), out.into());
+        }
+        *body = Value::Object(said).to_string().into_bytes();
+    }
+
+    fn under_way(&self) -> MutexGuard<'_, Vec<SessionId>> {
+        (self.0.under_way.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// That an act is under way, until this goes, also where its thread panics ([`Withdrawn::acts`]).
+pub struct UnderWay {
+    of: Withdrawn,
+    session: SessionId,
+    _mark: Mark,
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut under_way = self.of.under_way();
+        let at = under_way.iter().position(|one| *one == self.session);
+        at.map(|at| under_way.swap_remove(at));
+        drop(under_way);
+        self.of.0.over.notify_waiters();
+    }
+}
+
+/// What the person reads where the acts toward `sessions` were still under way as the turn off was answered, and `None`
+/// where none was.
+pub fn still_out(sessions: &BTreeSet<SessionId>) -> Option<String> {
+    let named = sessions.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let were = match named.len() {
+        0 => return None,
+        1 => "One act was already on its way",
+        _ => "Some acts were already on their way",
+    };
+    Some(format!(
+        "{were} and may still arrive: {}.",
+        named.join(", ")
+    ))
 }
 
 /// That a job by steer was not let to the log, since the person turned steer off before it acted.
@@ -490,14 +612,27 @@ pub fn turn(on: bool, stands: &Stands, turning: &Turning<'_>) -> Result<Option<E
     .map_err(|error| NotTurned::Store(StoreError::new(error)))
 }
 
+/// Whether an answer about the setting names every launched session that may run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Knows {
+    /// It does.
+    All,
+    /// The daemon does not know what it holds.
+    NotAll,
+    /// The daemon did not come to it in time, whatever it knows.
+    Late,
+}
+
 /// The body of an answer: `holds`, what the daemon holds, and `next`, what its next start reads, with
-/// `why`, `at` and `by`, `start_ms`, how long the start of the daemon took, `launched` and
-/// `launched_known`, whether the daemon says what it holds.
+/// `why`, `at` and `by`, `start_ms`, how long the start of the daemon took, `launched`,
+/// `launched_known`, whether the daemon says what it holds, and `launched_late`, whether it does not since it did not
+/// come to it in time. `still_out` says what may still arrive in a session after a turn off
+/// ([`Withdrawn::still_out_beside`]), and nothing here.
 pub fn said(
     holds: bool,
     stands: &Stands,
     took: Option<Duration>,
-    (launched, is_known): (&[SessionId], bool),
+    (launched, knows): (&[SessionId], Knows),
 ) -> Value {
     json!({
         "holds": holds,
@@ -507,7 +642,9 @@ pub fn said(
         "by": stands.by.map(|by| by.to_string()),
         "start_ms": took.map(Duration::as_millis),
         "launched": launched.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "launched_known": is_known,
+        "launched_known": knows == Knows::All,
+        "launched_late": knows == Knows::Late,
+        "still_out": null,
     })
 }
 

@@ -252,6 +252,7 @@ use super::placing::setting;
 use super::quiet::Look;
 use super::ruled::Launches;
 use super::sources::Deadline;
+use super::steered::UnderWay;
 use super::through::{Appends, JobDoor, LineRead};
 use crate::enforce::launch::NoLaunch;
 use crate::scheduler::Seams;
@@ -1186,6 +1187,12 @@ pub trait Write: Send + Sync {
         false
     }
 
+    /// The guard of one act by steer toward the session `session` ([`Withdrawn::acts`]), and `None` where steer is off.
+    fn acts(&self, session: SessionId) -> Option<UnderWay> {
+        let _ = session;
+        None
+    }
+
     /// A reader of the log of its own, for a part that reads it later than at its start
     /// ([`parts::Log`](super::parts::Log) is lent for the start alone).
     ///
@@ -1573,6 +1580,11 @@ where
 
     fn steers(&self) -> bool {
         with_the_turn(&self.0, |_| false, |hub| hub.steer_is_on())
+    }
+
+    fn acts(&self, session: SessionId) -> Option<UnderWay> {
+        // The hub is let go before the act.
+        with_the_turn(&self.0, |_| false, |hub| hub.lets_act())?.acts(session)
     }
 
     fn reader(&self) -> std::io::Result<Box<dyn Reader>> {

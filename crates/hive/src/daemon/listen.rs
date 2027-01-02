@@ -5297,17 +5297,18 @@ where
 
 /// The answer to a turn of steer off, or to the question how it stands, whose job `waiting` waits for: once the
 /// projections caught up with it, or after `most` with what is known by then (`steered.rs`, What a turn off waits
-/// for). The catch up goes on after that.
+/// for). The catch up goes on after that. A turn off waits for the acts that are under way as well, no longer in all. An
+/// answer that is ready by then is given as it is, with what may still arrive beside it.
 async fn answered_soon<S>(
     hub: Arc<Mutex<Hub<S>>>,
     waiting: Waiting,
-    most: Deadline,
+    mut most: Deadline,
 ) -> Option<Answer>
 where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
-    let turns_off = waiting.turns_off();
+    let (turns_off, withdrawn) = (waiting.turns_off(), waiting.withdrawn());
     let known: Arc<OnceLock<Option<steered::Stands>>> = Arc::default();
     let (says, after) = (Arc::clone(&known), Arc::clone(&hub));
     let whole = tokio::spawn(async move {
@@ -5315,14 +5316,26 @@ where
         let _ = says.set(kept.steer());
         on_the_hub_with(&after, kept, Hub::answer_kept).await
     });
-    tokio::select! {
+    let mut answer = tokio::select! {
         biased;
         answer = whole => answer.ok().flatten(),
-        () = most => {
+        () = &mut most => {
             let stands = known.get().copied().flatten();
             on_the_hub_alone(&hub, move |hub| hub.steer_is_late(stands, turns_off)).await
         }
+    }?;
+    if let Some(withdrawn) = withdrawn {
+        // What is on its way into a session goes there before the person reads that nothing does.
+        if turns_off {
+            tokio::select! {
+                biased;
+                () = withdrawn.acted() => {}
+                () = most => {}
+            }
+        }
+        withdrawn.still_out_beside(&mut answer.body);
     }
+    Some(answer)
 }
 
 /// What `reads` gives on a thread that may block, or what it has by `deadline`.

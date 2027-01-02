@@ -22,8 +22,9 @@
 //!
 //! Whoever waits for one of them has none that comes after it, and a job of the writer holds nothing but the first
 //! across its work. A debug build holds both where a lock is taken (`order.rs`), so a test that comes by a place
-//! that breaks the order is red for it. Whether the person turned steer off is no lock at all (`steered.rs`, What a
-//! turn off waits for). It was one of the small ones, and a job by steer held it across its work: the job waited for
+//! that breaks the order is red for it. A thread that acts toward a session by steer, which a turn off waits for, has
+//! none of them over its act and waits for none. Whether the person turned steer off is no lock at all (`steered.rs`,
+//! What a turn off waits for). It was one of the small ones, and a job by steer held it across its work: the job waited for
 //! the turn, and a turn off that had the turn and the hub waited for the job, so the daemon stood still for good. So
 //! it did where a part asked for it under the hub while a catch up that had the turn came for the hub.
 //!
