@@ -101,3 +101,54 @@ fn a_session_that_hive_launched_stays_launched() {
     assert!(launched(&log, ids), "{LAST}");
     assert!(!is_hives(&log), "it is in a terminal: {LAST}");
 }
+
+/// Hive goes on with a session that it did not launch, as often as it is asked. It goes on with none that it launched,
+/// whatever the router said of the launch and whether the log holds what it said.
+#[test]
+fn hive_goes_on_with_no_session_that_it_launched() {
+    const RULE: &str = "Tree::goes_on_in_hive in crates/hive-store/src/projections/tree/mod.rs";
+    let mut log = Log::new();
+    let own = log.by_hand(0, "by-hand");
+    let of = |log: &Log, ids: Ids| {
+        let (tree, _) = both(&log.texts);
+        let (_, placement) = tree.placements(ids.2).pop().expect("it started");
+        (tree.goes_on_in_hive(ids.2), placement.reason().is_some())
+    };
+    assert_eq!(of(&log, own), (true, false), "{RULE}");
+    log.end(10, own, EndCause::Closed {}, Source::Hook);
+    goes_on(&mut log, 20, own, true);
+    log.end(30, own, EndCause::Killed {}, Source::Hive);
+    assert_eq!(of(&log, own), (true, false), "once more: {RULE}");
+
+    let levels = [
+        ("nothing", None, false),
+        ("shadow", Some(Level::Shadow), false),
+        ("advice", Some(Level::Advise), false),
+        ("rule", Some(Level::Enforce), true),
+    ];
+    for (second, (what, level, is_chosen)) in (40..).step_by(10).zip(levels) {
+        let ids = log.by_hand(second, what);
+        log.begins(second, ids);
+        if let Some(level) = level {
+            let chosen = log.chosen(None, None, "model-one");
+            log.decided(second, ids, chosen, level);
+        }
+        let said = of(&log, ids);
+        assert_eq!(said, (false, is_chosen), "of the router, {what}: {RULE}");
+        log.end(second + 1, ids, EndCause::Closed {}, Source::Hook);
+        log.resumed(second + 2, ids, None);
+        assert!(!of(&log, ids).0, "the person took it up, {what}: {RULE}");
+    }
+
+    // A generation that continues another one, and a launch that the log lost.
+    let next = log.by_hand(90, "next");
+    log.launched(90, next, own.2);
+    assert!(!of(&log, next).0, "{RULE}");
+    let lost = log.by_hand(100, "lost");
+    let chosen = log.chosen(None, None, "model-one");
+    log.decided(100, lost, chosen, Level::Enforce);
+    assert_eq!(of(&log, lost), (false, true), "{RULE}");
+    let (tree, _) = both(&log.texts);
+    assert!(!tree.goes_on_in_hive(session_id(99)), "nobody started it");
+    check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+}
