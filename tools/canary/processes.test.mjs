@@ -4,6 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { ending, listing, naming, knownOf, running, runs, startInStat, starts, startsIn } from "./processes.mjs";
 import { startOf } from "./fixtures/stand-in/start.mjs";
 
@@ -64,6 +66,25 @@ test("the system says of a process the start that Hive writes, and ends it only 
   assert.equal(runs("win32", known, startsIn("win32", said(starts("win32", [known.id]))).get(known.id)), true, "another start ends nothing");
   said(ending(known));
   await ended;
+});
+
+test("a look at the processes of Windows reads no module of the machine but the one that it needs", { skip: process.platform === "win32" ? false : "the commands are of Windows" }, (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "canary-modules-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  // A module of the machine that has the commands of the looks as well: whoever looks for a command finds it first, and runs it.
+  fs.mkdirSync(path.join(folder, "Invented"));
+  fs.writeFileSync(path.join(folder, "Invented", "Invented.psm1"), ["Get-Process", "Get-CimInstance", "ForEach-Object"].map((name) => `function ${name} { Write-Output "an invented module" }\n`).join(""));
+  /** @type {Record<string, string | undefined>} */
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PSMODULEPATH"));
+  env.PSModulePath = folder;
+  const said = (/** @type {{ program: string, args: string[] }} */ { program, args }) => spawnSync(program, args, { encoding: "utf8", windowsHide: true, env, maxBuffer: 1 << 26 });
+  const control = said({ program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process"] });
+  // Where the machine runs no scripts PowerShell names the module, and does not load it.
+  assert.match(control.stdout + control.stderr, /invented/i, "a command that nothing loaded is looked for in the modules of the machine");
+  assert.ok(startsIn("win32", said(starts("win32", [process.pid])).stdout).get(process.pid), "the starts are said");
+  assert.match(said(listing("win32")).stdout, new RegExp(`^${process.pid} .*node`, "m"), "the processes are listed");
+  const none = said(ending({ role: "harness", id: process.pid, start: "1" }));
+  assert.deepEqual([none.status, none.stdout, none.stderr], [0, "", ""], "another start ends nothing, and the command ran");
 });
 
 test("the processes that name the bench are those with a folder of it in their command line, and not the canary's own, a keeper of Hive's, or those of another bench", () => {
