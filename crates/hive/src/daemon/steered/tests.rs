@@ -489,6 +489,44 @@ fn a_guard_is_given_for_each_act_until_steer_goes_off() {
     assert_eq!(still_out(&steer.sessions()), None);
 }
 
+/// Acts toward two sessions are under way as steer goes off. The person reads both, and once one is over the other one alone,
+/// by its own id.
+#[test]
+fn what_is_under_way_to_two_sessions_is_told_by_the_id_of_each() {
+    let steer = Withdrawn::default();
+    let sessions = [7, 8].map(|n| SessionId::new(Timestamp::MIN, [n; RANDOM_BYTES]));
+    std::thread::scope(|scope| {
+        let (told, tells) = std::sync::mpsc::channel();
+        let goes = sessions.map(|session| {
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            let (told, steer) = (told.clone(), &steer);
+            scope.spawn(move || {
+                let acts = steer.acts(session);
+                told.send(acts.is_some()).expect("the test waits");
+                let _ = goes.recv();
+                drop(acts);
+                told.send(false).expect("the test waits");
+            });
+            assert!(tells.recv().expect("it begins"), "steer is on");
+            go
+        });
+        steer.says();
+        let [first, second] = sessions;
+        let both =
+            format!("Some acts were already on their way and may still arrive: {first}, {second}.");
+        assert_eq!(still_out(&steer.sessions()), Some(both));
+        // The one that began last ends first.
+        let [goes_first, goes_second] = goes;
+        drop(goes_second);
+        tells.recv().expect("it ends");
+        let one = format!("One act was already on its way and may still arrive: {first}.");
+        assert_eq!(still_out(&steer.sessions()), Some(one));
+        drop(goes_first);
+        tells.recv().expect("it ends");
+    });
+    assert_eq!(still_out(&steer.sessions()), None);
+}
+
 /// What may still arrive stands beside how steer stands, or behind the message of a problem, and the rest of the answer
 /// stays as it is. Nothing is said of an act while steer is on, nor once none is under way.
 #[test]
