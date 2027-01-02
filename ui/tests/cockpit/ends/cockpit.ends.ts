@@ -940,8 +940,8 @@ test("a refused credential closes the door, and a new opening in another tab ope
     await tab.wait("main.closed");
     assert.deepEqual(await tab.texts("main.closed > *"), [
       "Hive is closed to this page",
-      "The credential of this page has ended: the daemon restarted, or newer pages took its place.",
-      "Open it again from a terminal of this machine with hive open.",
+      "Hive was started anew, as after an update, or newer pages took the place of this one.",
+      "Open it again from a terminal of this machine with hive open. Hive then comes in a new tab, and this page goes on where it stood.",
     ]);
     assert.equal(await tab.run<string | null>('localStorage.getItem("hive.credential")'), null, "the refused credential is forgotten");
     const other = await tabOf(running, browser, tabs);

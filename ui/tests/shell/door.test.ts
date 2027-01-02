@@ -114,7 +114,7 @@ test("a closed page names the command that opens it again, but where the daemon 
   const ofASession = await shown({ said: SAID });
   assert.ok(ofASession.includes(SAID.replaceAll("<", "&lt;").replaceAll(">", "&gt;")), `the sentence of the daemon as text: ${ofASession}`);
   assert.ok(!ofASession.includes("Open it again") && !ofASession.includes("older than a minute"), ofASession);
-  for (const [why, says] of [["no_credential", "has not been opened with a code"], ["code_refused", "older than a minute"], ["ended", "has ended"]] as const) {
+  for (const [why, says] of [["no_credential", "has not been opened with a code, or Hive was started anew since"], ["code_refused", "older than a minute"], ["ended", "Hive was started anew, as after an update, or newer pages"]] as const) {
     const page = await shown(why);
     assert.ok(page.includes(says) && page.includes("Open it again from a terminal of this machine with <code>hive open</code>."), page);
   }
