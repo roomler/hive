@@ -418,6 +418,29 @@ fn no_block_that_the_vault_gives_back_or_keeps_holds_a_value_it_delivered() {
         drop(command);
     }
 
+    // A launcher that builds the environment itself is handed the one copy there is, and wipes it.
+    let value = &canary.values()[0];
+    let added = add("acme/way-0", Delivery::Environment);
+    let ask = Ask {
+        handle: added.handle.clone(),
+        variable: variable.clone(),
+    };
+    let given = Secret::new(value.clone());
+    watch::start(value);
+    let vault = open(&scratch, "vault-handed", node, at);
+    vault.add(added, given).unwrap();
+    let delivered = vault.environment(&session, &[ask]).unwrap();
+    let environment = delivered.after(|_| Ok::<(), ()>(())).unwrap().unwrap();
+    let handed = environment.hand(|_, text| Secret::new(text.into_bytes()));
+    assert!(handed.len() == 1 && handed[0].expose(|bytes| bytes == value.as_slice()));
+    drop(handed);
+    drop(vault);
+    assert_eq!(
+        watch::stop(),
+        (0, 0),
+        "blocks given back or still held that hold a value that was handed over"
+    );
+
     // The token of a grant is wiped as a value is, from its making. A first vault makes it; a
     // second, opened as the first was, makes the same one while the watch knows it already.
     let first = open(&scratch, "token-first", node, at);

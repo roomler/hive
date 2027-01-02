@@ -118,6 +118,36 @@ fn the_values_go_into_the_environment_of_the_command_and_into_no_argument() {
 }
 
 #[test]
+fn a_launcher_is_handed_each_value_in_the_memory_that_held_it() {
+    let canary = Canary::new(43, 2);
+    let values = canary.values();
+    let held: Vec<Secret> = values.iter().cloned().map(Secret::new).collect();
+    let places: Vec<usize> = (held.iter())
+        .map(|one| one.expose(|bytes| bytes.as_ptr().addr()))
+        .collect();
+    let named = ["FIRST_KEY", "SECOND_KEY"].map(|one| name(one).unwrap());
+    let environment = Environment::new(named.iter().cloned().zip(held).collect(), Vec::new());
+    let handed = environment.hand(|variable, text| (variable, text.as_ptr().addr(), text));
+    assert_eq!(handed.len(), 2);
+    for (n, (variable, place, text)) in handed.into_iter().enumerate() {
+        assert_eq!(variable, named[n]);
+        assert!(text.as_bytes() == values[n], "value {n} is the one stored");
+        assert_eq!(place, places[n], "value {n} was copied");
+    }
+}
+
+/// The vault takes no such value for the environment. Were one in it, it would be left out, and never changed.
+#[test]
+fn a_value_that_is_no_text_is_handed_to_nobody() {
+    let values = vec![
+        (name("FIRST_KEY").unwrap(), Secret::new(vec![0xff; 20])),
+        (name("SECOND_KEY").unwrap(), Secret::new(b"pears".to_vec())),
+    ];
+    let handed = Environment::new(values, Vec::new()).hand(|variable, text| (variable, text));
+    assert_eq!(handed, [(name("SECOND_KEY").unwrap(), "pears".to_owned())]);
+}
+
+#[test]
 fn a_token_shows_nothing_of_itself_and_its_tag_finds_it_alone() {
     let keys = SeededKeys::new(7);
     let token = GrantToken::made(&keys).unwrap();

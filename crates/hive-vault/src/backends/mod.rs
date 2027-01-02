@@ -71,9 +71,10 @@ pub const MATCHER_KEY: usize = 32;
 /// A value, held for the moment it is needed.
 ///
 /// It shows nothing of itself: its `Debug` is `Secret(..)`, and it has no `Display`, no
-/// serialisation, no clone and no comparison. [`Secret::expose`] is the one way to its bytes. Its
-/// memory is wiped when it drops, all of what the vector holds, with `zeroize`, which the compiler
-/// does not leave out.
+/// serialisation, no clone and no comparison. There are two ways to its bytes. [`Secret::expose`]
+/// lends them. `Secret::into_bytes`, which this crate alone can call, gives them up with the memory
+/// that holds them, to whoever wipes it from then on. Its memory is wiped when it drops, all of what
+/// the vector holds, with `zeroize`, which the compiler does not leave out.
 pub struct Secret(Vec<u8>);
 
 impl Secret {
@@ -95,6 +96,12 @@ impl Secret {
     /// Gives its bytes to `use_them`, and nothing of them out but what `use_them` gives back.
     pub fn expose<R>(&self, use_them: impl FnOnce(&[u8]) -> R) -> R {
         use_them(&self.0)
+    }
+
+    /// Takes its bytes out, in the memory that held them and with no copy, for whoever wipes them
+    /// from then on.
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
     }
 }
 
