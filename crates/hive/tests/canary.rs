@@ -256,6 +256,10 @@ const UNSERVED: &[(&str, &str)] = &[
         "the daemon of this build says nothing of a rotation",
     ),
     (
+        "caps.list",
+        "the daemon of this build lists no cap that stands",
+    ),
+    (
         "templates.list",
         "the daemon of this build carries no template out",
     ),
@@ -325,6 +329,12 @@ const FORMS: &[(&str, Asks)] = &[
     ("steer pause", Asks::Left("it interrupts a turn")),
     // With a session it asks the person at a terminal, and without one it lists.
     ("steer over", Asks::With(&["steer over"])),
+    ("steer budget", Asks::With(&["steer budget"])),
+    (
+        "steer budget set",
+        Asks::Left("it sets a cap on what may be spent"),
+    ),
+    ("steer budget remove", Asks::Left("it takes a cap away")),
     // With `--confirm` it writes, so that is not run.
     ("steer rules", Asks::Once(Resource::Inbox, &["steer rules"])),
     (
