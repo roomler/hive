@@ -67,6 +67,23 @@ The thresholds ("large", "close to the limit") are policy, with defaults taken f
 - **On coming back**: a person continues a session that was closed or stopped. The measure is the tokens that the next request would cost. Where the cache is cold and the context is large, the session is packed and continued as generation n+1, with the cause `cache`. Where the context is small or the cache still warm, it is resumed in place, and that is the same session going on, not a new generation. A warm cache counts for nothing where its account has no turn left. A small context is resumed there all the same: that costs little, and the person sees the limit. A session that policy ended while it rested goes on in the next generation, whatever its cache. A session that ended before its first request has nothing to resume, so the next generation starts from the handoff or the pack that this one was to start from. The same holds where the person picks an older generation of the agent. Both hold as long as the harness keeps its id of the conversation: a harness that gives the resumed conversation a new id of its own starts a new session, the next generation (see [Session](session.md)). No rotation started that generation, so it names no cause, and that holds after a crash, a kill or a loss as well. A generation that a rotation started names the cause, and after a crash, a kill or a loss that cause is `loss`.
 - **By interception**: a prompt that nobody typed (a schedule, a message from another agent, a finished worker) is about to hit a cold, large context. Hive holds the prompt, rotates, and replays it in the new session.
 
+### What keeps a session from policy
+
+Policy takes a session only where its harness says that it rests, and the log says nothing against it. That needs [what the output of the session says](session.md): no turn of it runs, no hook, and nothing in its background. So policy takes only a session that Hive launched, on a version of the harness that was seen to say all of this, and none whose hooks still wait in the spool. Hive has the reason in words, and it shows it.
+
+What that word leaves out the log has to say, or the session is left alone:
+
+- **A prompt that waits for its time.** The harness says it nowhere but in its count at the end of a turn. So the last turn has to have finished with a count of no alarm and no schedule. Where the harness counted nothing at all, as after a turn that failed or was stopped, the session is left alone until a turn of it finishes again.
+- **Work of a kind that nobody has seen the harness say as it ends**: a workflow, a teammate, a session on a machine of the provider, a call of a server's tool that took 110 seconds or of which no hook told the end, since the harness may move one to the background after two minutes, and a call of a tool that this version of Hive does not know. Such a call holds the session for as long as its process lives.
+- **A second process on the same session**, as where a person takes it up in a terminal beside the one that Hive started. The word is that of one process. The session is left alone until the log has the end of one of the two.
+- **A worker that the run tree holds as one that goes on, and a question that waits** for the person, whatever the session did since it asked.
+
+**Which turn is the last** the place of its events in the log and their times can say differently, where a hook came late or the clock of the machine was set back. Then both turns have to have such an end.
+
+**What nobody sees** is a program that a command left behind by itself, as a server that a shell started. It is in no count of the harness, and it ends with the session. So Hive asks the keeper of the session's processes for it before policy ends the session. The handoff of an idle session ends nothing, so it is asked for all the same.
+
+**By hand** a person rotates with a pack at any time, and it ends what runs. By any other way they are refused where something is known to run, and the refusal says what it is. Where nobody can say it, the word of the person is enough.
+
 Idle handoffs have to be written unattended and while the cache is still warm. That makes rotation a job for the daemon's [scheduler](scheduler.md), not for a timer inside each session.
 
 ## One handoff format

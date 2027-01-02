@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::listen::Words;
 use crate::handoff::ask::answer;
-use crate::handoff::format::{Sections, Stands};
+use crate::handoff::format::{Section, Sections, Stands};
 
 /// How long an agent has to write its handoff, in milliseconds: five minutes, which is the shorter
 /// lifetime of a cache. One turn without a tool takes less than one of them.
@@ -126,8 +126,12 @@ impl fmt::Display for LetGo {
     }
 }
 
+/// What an agent writes under a heading that has nothing, as the question asks it to.
+const NONE: &str = "None.";
+
 /// The document that comes of what was heard, or why none does. `pack` builds the pack of the session, and
-/// is called only where it is needed.
+/// is called only where it is needed. Work has a goal, so an agent that writes that it has none left that
+/// section out.
 ///
 /// # Errors
 ///
@@ -148,7 +152,10 @@ pub fn settle(
         Heard::Prompted => return Err(LetGo::Prompted),
     };
     match (written, wanted) {
-        (Some(sections), _) => {
+        (Some(mut sections), _) => {
+            if sections.get(Section::Goal).map(str::trim) == Some(NONE) {
+                sections.set(Section::Goal, "");
+            }
             let complete = sections.missing().is_empty();
             let sections = if complete {
                 sections

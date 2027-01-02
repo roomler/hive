@@ -104,7 +104,7 @@ pub fn questions() -> Vec<BodyRef> {
 
 /// Whether this event is work of the agent that it names, and no mere word on it. A request that the model answered
 /// is, but for one that telemetry tells of: the harness made that one beside the work, as for a title.
-fn is_work(event: &Event) -> bool {
+pub(super) fn is_work(event: &Event) -> bool {
     match &event.data {
         Data::TurnStarted(_)
         | Data::TurnEnded(_)
