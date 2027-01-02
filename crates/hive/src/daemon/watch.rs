@@ -467,6 +467,13 @@ pub struct Called {
     made: Option<(u64, Option<Uuid>)>,
 }
 
+impl Called {
+    /// Its id.
+    pub fn id(self) -> u32 {
+        self.id
+    }
+}
+
 impl From<u32> for Called {
     fn from(id: u32) -> Self {
         Self { id, made: None }
@@ -651,6 +658,11 @@ pub struct Start {
 struct Naming {
     /// When the first hook that named it was fired, or the record that did was written.
     since: Timestamp,
+    /// When the last hook that named it was fired. The home keeps no time of it: after a start of the daemon it is that
+    /// first one, until a hook names the process again.
+    last: Timestamp,
+    /// When the last hook of it was fired that told an end of the session, where one did ([`Watched::left`]).
+    left: Option<Timestamp>,
     /// Whether the system shows the daemon its environment (the module doc, A session with more rights than
     /// the daemon).
     shown: Shown,
@@ -1221,11 +1233,18 @@ impl Watched {
                 .is_none_or(|naming| fired < naming.since || (by_a_hook && !naming.by_a_hook));
             let naming = self.named.entry(key).or_insert(Naming {
                 since: fired,
+                last: fired,
+                left: None,
                 shown: Shown::Unsaid,
                 by_a_hook,
             });
+            let was_out = naming.is_out();
             naming.since = naming.since.min(fired);
             naming.by_a_hook |= by_a_hook;
+            if by_a_hook {
+                naming.last = naming.last.max(fired);
+            }
+            changed |= was_out != naming.is_out();
             if naming.shown == Shown::Unsaid {
                 naming.shown = asked.shown(&*self.processes, process);
             }

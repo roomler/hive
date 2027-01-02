@@ -345,7 +345,7 @@ pub fn may_wait(inbox: &Inbox, run: Option<RunId>) -> bool {
 }
 
 /// The time right after `at`.
-fn after(at: Timestamp) -> Option<Timestamp> {
+pub(in crate::daemon) fn after(at: Timestamp) -> Option<Timestamp> {
     at.checked_add(Duration::from_millis(1).ok()?)
 }
 

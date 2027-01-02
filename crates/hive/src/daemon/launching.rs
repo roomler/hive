@@ -89,7 +89,7 @@ use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
 use super::launched::acts::Acting;
 use super::launched::commands::LaunchSeams;
-use super::launched::keeper::{ERRORS, REACH, TREE};
+use super::launched::keeper::{ERRORS, REACH, Record, TREE};
 use super::launched::part::{
     Answers, Begins, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions,
     folders_in, paused, unlisted,
@@ -490,6 +490,10 @@ impl Launches for OfThisHome {
         let held = place.held.as_ref()?.launched.held().into_iter();
         let unread = self.unread.iter().filter_map(|name| session_named(name));
         Some(held.chain(unread).collect())
+    }
+
+    fn runs(&self, sessions: &BTreeSet<SessionId>) -> BTreeMap<SessionId, Record> {
+        (self.held.as_ref()).map_or_else(BTreeMap::new, |held| held.runs(sessions))
     }
 
     fn beginning(&self) -> BTreeMap<SessionId, Begins> {

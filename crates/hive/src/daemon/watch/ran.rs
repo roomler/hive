@@ -23,8 +23,18 @@
 //! that was never seen to run here, whichever of the two came first, and none that started before it and named no
 //! process. Once the one that it saw is gone, nothing here says that the other may run still: the answer is
 //! [`Ran::NoMore`], and [`Ran::Unknown`] later.
+//!
+//! # Who is in a session
+//!
+//! That a process was named for a session and runs does not say that it is in it: the person goes on in another session in
+//! the same terminal, by `/clear` or `/resume`, and may come back. The harness tells an end of the one that it leaves, and
+//! a start of the one that it takes up. So a process is in a session from the first hook that names it on, but where the
+//! last hook of it there told an end ([`Watched::are_in`]). That is no proof for whoever would start a process, which asks
+//! for [`Watched::ran`].
 
-use super::{Held, Seen, SessionId, Watched};
+use hive_core::time::Timestamp;
+
+use super::{Called, Held, Naming, Process, Seen, SessionId, Watched};
 
 /// What the watch knows of the processes that ran a session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +51,43 @@ pub enum Ran {
     Unread,
 }
 
+impl Naming {
+    /// Whether its process left the session (the module doc, Who is in a session). At one time the end counts as the last.
+    pub(super) fn is_out(&self) -> bool {
+        self.left.is_some_and(|left| left >= self.last)
+    }
+}
+
 impl Watched {
+    /// Takes that a hook fired at `fired`, which names the process `called`, told an end of `session`, and leaves the file
+    /// to the call after it. It comes behind [`Watched::watch`] for the same hook.
+    pub fn left(&mut self, session: SessionId, called: impl Into<Called>, fired: Timestamp) {
+        let called = called.into();
+        let every = (session, called.id, u64::MIN)..=(session, called.id, u64::MAX);
+        let mut changed = false;
+        for (&(_, _, made), naming) in self.named.range_mut(every) {
+            if called.made.is_none_or(|(at, _)| at == made) {
+                let was_out = naming.is_out();
+                naming.left = naming.left.max(Some(fired));
+                changed |= was_out != naming.is_out();
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// The processes that are in `session` (the module doc): each that a hook of it named and that did not leave it, where
+    /// the system says now that it runs. It asks the system of each, and of none that was made at another time.
+    pub fn are_in(&self, session: SessionId) -> Vec<Process> {
+        let every = (session, u32::MIN, u64::MIN)..=(session, u32::MAX, u64::MAX);
+        (self.named.range(every))
+            .filter(|(_, naming)| naming.by_a_hook && !naming.is_out())
+            .map(|(&(_, id, made), _)| Process { id, made })
+            .filter(|process| self.processes.process(process.id) == Seen::Runs(*process))
+            .collect()
+    }
+
     /// What it can prove of the processes that ran `session` (the module doc). It asks the system of each now.
     pub fn ran(&self, session: SessionId) -> Ran {
         let every = (session, u32::MIN, u64::MIN)..=(session, u32::MAX, u64::MAX);
@@ -133,6 +179,48 @@ mod tests {
         for session in [hooked, recorded] {
             assert_eq!(watched.ran(session), Ran::NoMore);
         }
+    }
+
+    /// A process is in a session from the first hook that names it on, until its last hook there told an end. Hooks that
+    /// come late change nothing of that, a record alone puts nobody in, and one that the system does not say to run counts
+    /// for none. It says nothing of another session, and nothing of a later process of the id.
+    #[test]
+    fn a_process_is_in_a_session_until_its_last_hook_there_told_an_end() {
+        let told = Arc::new(Told::default());
+        let (session, other) = (draw_session(1), draw_session(2));
+        let mut watched = watched(&told);
+        let in_it = |watched: &Watched, session| -> Vec<u32> {
+            let processes = watched.are_in(session);
+            processes.iter().map(|process| process.id).collect()
+        };
+        told.runs(41, 7);
+        told.runs(52, 9);
+        watched.watch_record(session, &record(52, 9, "one", minute(0)), minute(0));
+        assert!(in_it(&watched, session).is_empty(), "a record alone");
+        for named in [session, other] {
+            watched.watch(&[named], 41, minute(1));
+        }
+        watched.watch(&[session], 52, minute(2));
+        assert_eq!(in_it(&watched, session), [41, 52]);
+
+        // It goes on in another session, and a hook of before comes in late.
+        watched.watch(&[session], 41, minute(4));
+        watched.left(session, 41, minute(4));
+        watched.watch(&[session], 41, minute(3));
+        assert_eq!(in_it(&watched, session), [52]);
+        assert_eq!(in_it(&watched, other), [41]);
+        assert_eq!(watched.ran(session), Ran::May(41), "it runs all the same");
+
+        // It comes back, and the end of before is told late.
+        watched.watch(&[session], 41, minute(6));
+        watched.left(session, 41, minute(5));
+        assert_eq!(in_it(&watched, session), [41, 52]);
+
+        // Another program has its id, whose harness is none of this one.
+        told.runs(41, 8);
+        assert_eq!(in_it(&watched, session), [52]);
+        told.fails(52);
+        assert!(in_it(&watched, session).is_empty(), "no answer");
     }
 
     /// Of two processes that were named for one session the later may be gone while the earlier runs on, as where the

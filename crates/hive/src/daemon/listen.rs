@@ -559,6 +559,7 @@ use super::home::{
     NotOwn, make_own_folder, read_api_file, remove_api_file, rights_line, write_api_file,
 };
 use super::hook_key::{self, Keys};
+use super::hub::runs_on::{Found, LOOK_AGAIN, LOOK_SOON};
 use super::hub::{
     DoorOfHooks, Given, HOOK_MOST, Hub, InOrder, Keeps, Kept as JobKept, Leaving, Looking,
     NotWritten, Parts, Ready, Rebuild, Request, Served, StopDoor, Telemetering, Waiting, Wanted,
@@ -1965,6 +1966,7 @@ pub fn serve_within(
     // stop waits for within its grace alone.
     let (drain_ends, drain_ended) = oneshot::channel::<()>();
     let of_the_search = Arc::clone(&of_the_ends);
+    let of_the_looks = Arc::clone(&of_the_ends);
     let served = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1993,6 +1995,7 @@ pub fn serve_within(
             ));
             runtime.spawn(look_on_the_clock(Arc::clone(&hub)));
             runtime.spawn(decide_on_notice(Arc::clone(&hub)));
+            runtime.spawn(look_who_runs_on(Arc::clone(&hub), of_the_looks));
             if let Some(watching) = watching {
                 runtime.spawn(scan_on_the_clock(
                     watching.while_stands(Arc::clone(&of_the_scans)),
@@ -4136,6 +4139,63 @@ async fn decide_on_notice(hub: Arc<Mutex<Hub<SqliteStore>>>) {
             once_kept(&hub, waiting, Hub::shadow_decided).await;
         }
     }
+}
+
+/// The looks at the processes of Hive that run on though their session counts as ended (`hub/runs_on.rs`): a minute
+/// after the last look, [`LOOK_SOON`] after the hub asked for one, and [`LOOK_AGAIN`] after one that found any. They
+/// run until the runtime of the serving ends, or the home is another.
+async fn look_who_runs_on<S>(hub: Arc<Mutex<Hub<S>>>, stands: Stands)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(soon) = on_the_hub_alone(&hub, |hub| hub.looks_soon()).await else {
+        return;
+    };
+    let mut found = Found::default();
+    loop {
+        let wait = if found.is_empty() {
+            CLOSE_EVERY
+        } else {
+            LOOK_AGAIN
+        };
+        tokio::select! {
+            () = Deadline::after(wait) => {}
+            () = soon.notified() => Deadline::after(LOOK_SOON).await,
+        }
+        if !stands() {
+            return;
+        }
+        found = look_once(&hub, found).await;
+    }
+}
+
+/// One of those looks, after the one that `found` this: what it found in its turn. The system is asked with the hub
+/// free.
+async fn look_once<S>(hub: &Arc<Mutex<Hub<S>>>, found: Found) -> Found
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let Some(Some(launches)) = on_the_hub_alone(hub, |hub| hub.who_holds()).await else {
+        return Found::default();
+    };
+    let held = tokio::task::spawn_blocking(move || launches.holds()).await;
+    let Ok(Some(held)) = held.map(|held| held.filter(|held| !held.is_empty())) else {
+        return Found::default();
+    };
+    let Some(Some(look)) = on_the_hub(hub, move |hub| hub.looks_at(&held)).await else {
+        return Found::default();
+    };
+    let Ok((found, due)) = tokio::task::spawn_blocking(move || look.run(&found)).await else {
+        return Found::default();
+    };
+    if !due.is_empty()
+        && let Some(Some(waiting)) = on_the_hub(hub, |hub| hub.records_who_runs_on(due)).await
+    {
+        once_kept(hub, waiting, Hub::recorded).await;
+    }
+    found
 }
 
 /// The tick of the scheduler: it waits until the next timer is due, never more than
@@ -7300,6 +7360,7 @@ mod tests {
     mod reads;
     mod reindexed;
     mod renewed;
+    mod runs_on;
     mod scans;
     mod shut;
     mod steer_off;
