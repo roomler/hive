@@ -1041,7 +1041,7 @@ const LISTS: &[List] = &[
         page: "docs/concepts/event.md",
         place: "the row of agent, column Carries",
         form: Form::Text(
-            "the `role`, which is a role of Hive by its name or the name that a harness reported",
+            "the `role` (in started), which is a role of Hive by its name or the name that a harness reported",
         ),
         words: &[
             ("a role of Hive", "role"),
@@ -1049,6 +1049,29 @@ const LISTS: &[List] = &[
         ],
         of: "AgentRole",
         values: values::<crate::spine::AgentRole>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of agent, column Carries",
+        form: Form::Text(
+            "and the `bound` that refused it: `depth`, `concurrent`, `workers`, `role`, `not_named`, `hosting`, `asker`, `until`, `node`, `paused`, `stopping` or `ended`",
+        ),
+        words: &[
+            ("`depth`", "depth"),
+            ("`concurrent`", "concurrent"),
+            ("`workers`", "workers"),
+            ("`role`", "role"),
+            ("`not_named`", "not_named"),
+            ("`hosting`", "hosting"),
+            ("`asker`", "asker"),
+            ("`until`", "until"),
+            ("`node`", "node"),
+            ("`paused`", "paused"),
+            ("`stopping`", "stopping"),
+            ("`ended`", "ended"),
+        ],
+        of: "WorkerBound",
+        values: values::<crate::event::bounds::WorkerBound>,
     },
     List {
         page: "docs/concepts/event.md",

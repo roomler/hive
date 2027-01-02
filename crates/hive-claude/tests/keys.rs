@@ -12,7 +12,8 @@
 //! one kind agree: the keys of the place that shows fewer occurrences are among those of the other.
 //! The keys of a kind about the call of a tool are keys of that call. The lines that show an
 //! occurrence with no key hold none of the keys that the other places give. And the table names
-//! each keyed kind of `hive-core` once, so that a keyed kind added later needs its row.
+//! each keyed kind of `hive-core` once, but for those that Hive alone writes, so that a keyed kind added
+//! later needs its row.
 //!
 //! What the rows show for the freeze:
 //!
@@ -50,7 +51,7 @@ use std::fs;
 use std::path::Path;
 
 use hive_core::event::Keying;
-use hive_core::strategy::examples;
+use hive_core::strategy::{HIVE_KEYED, examples};
 use serde_json::Value;
 
 /// A surface of the recording, as a fixture holds it.
@@ -489,11 +490,13 @@ fn each_keyed_kind_has_its_key_in_the_recording() {
         .iter()
         .filter(|event| event.data.keying() == Keying::Occurrence)
         .map(|event| event.data.name())
+        // Hive writes these itself, with the id of the call that `tool.called` has.
+        .filter(|name| !HIVE_KEYED.contains(name))
         .collect();
     let rows: Vec<&str> = TABLE.iter().map(|row| row.kind).collect();
     assert_eq!(
         rows, keyed,
-        "the table of C8 names each keyed kind of the event once, in the order of the kinds"
+        "the table of C8 names each keyed kind that the harness gives once, in the order of the kinds"
     );
     let surfaces: BTreeMap<Surface, Vec<(usize, Value)>> = Surface::ALL
         .into_iter()

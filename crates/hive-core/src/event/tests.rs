@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::*;
 use crate::strategy::{
-    Generator, HARNESS_SOURCES, ONLY_HIVE, Writer, any_event_fields, config, data, event_of,
-    examples, generators, runner_of,
+    Generator, HARNESS_SOURCES, HIVE_KEYED, ONLY_HIVE, Writer, any_event_fields, config, data,
+    event_of, examples, generators, runner_of,
 };
 
 mod errors;
@@ -1403,6 +1403,78 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Person],
     ),
+    (
+        "run.bounded",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Schedule, By::Rule],
+    ),
+    (
+        "run.paused",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "run.resumed",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "run.stopping",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "agent.worker_allowed",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "agent.worker_refused",
+        Depth::Agent,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "agent.worker_messaged",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "agent.review_started",
+        Depth::Agent,
+        Depth::Agent,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person],
+    ),
+    (
+        "agent.review_finished",
+        Depth::Agent,
+        Depth::Agent,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it
@@ -1795,7 +1867,7 @@ fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
             text["data"]
                 .as_object_mut()
                 .expect("the data of a kind is an object")
-                .insert("unknown".to_owned(), unknown.clone());
+                .insert("no_such_field".to_owned(), unknown.clone());
             let read_back = read(&text.to_string());
             assert!(
                 matches!(read_back, Err(EventError::Data { kind, .. }) if kind == name),
@@ -1811,8 +1883,8 @@ fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
 
 /// Every example and every generated event names a source that may write its kind: Hive for a
 /// kind that only Hive writes, a source of a harness for a kind keyed by its occurrence and for a
-/// report, and any source for the rest. A kind that only Hive writes has no key, but for Hive's own report on an
-/// event.
+/// report, and any source for the rest. A kind that only Hive writes has no key, but for those of
+/// [`HIVE_KEYED`] and for Hive's own report on an event.
 #[test]
 fn every_event_names_a_source_that_may_write_its_kind() {
     let only_hive: BTreeSet<&str> = ONLY_HIVE.iter().copied().collect();
@@ -1821,10 +1893,14 @@ fn every_event_names_a_source_that_may_write_its_kind() {
     for name in &only_hive {
         let example = examples.iter().find(|event| event.data.name() == *name);
         let example = example.unwrap_or_else(|| panic!("{name} is no kind"));
-        let keying = example.data.keying();
-        let is_report = *name == "session.instructed" && keying == Keying::Report;
-        assert!(keying == Keying::Unkeyed || is_report, "{name}");
+        let keying = match *name {
+            name if HIVE_KEYED.contains(&name) => Keying::Occurrence,
+            "session.instructed" => Keying::Report,
+            _ => Keying::Unkeyed,
+        };
+        assert_eq!(example.data.keying(), keying, "{name}");
     }
+    assert!(HIVE_KEYED.iter().all(|name| only_hive.contains(name)));
     for example in &examples {
         let writer = Writer::of(&example.data);
         assert!(writer.admits(&example.source), "{}", example.data.name());
@@ -1877,6 +1953,8 @@ const KEYED_FIELDS: &[(&str, &[&str])] = &[
     ("model_request.fell_back", &["harness_id", "from", "to"]),
     ("skill.loaded", &["harness_id", "skill"]),
     ("session.prompt_reached", &["harness_id"]),
+    ("agent.worker_allowed", &["harness_id", "role"]),
+    ("agent.worker_messaged", &["harness_id", "worker"]),
 ];
 
 #[test]
@@ -1963,7 +2041,7 @@ fn every_object_of_the_data_refuses_an_unknown_field() {
                     place(&mut more, &path)
                         .as_object_mut()
                         .expect("an object")
-                        .insert("unknown".to_owned(), unknown.clone());
+                        .insert("no_such_field".to_owned(), unknown.clone());
                     let read = Data::read(data.name(), data.version(), &raw(&more.to_string()));
                     if read.is_ok() {
                         breaches.insert(format!(

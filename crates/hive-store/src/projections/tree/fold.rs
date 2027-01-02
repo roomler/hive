@@ -1429,6 +1429,10 @@ fn subject(data: &Data) -> Option<Named> {
         // Unjoined: the data points at an agent, a run, an item, a task or an event, and no
         // projection that folds joins on it.
         | Data::AgentMessageSent(_)
+        | Data::AgentWorkerRefused(_)
+        | Data::AgentWorkerMessaged(_)
+        | Data::AgentReviewStarted(_)
+        | Data::AgentReviewFinished(_)
         | Data::TaskCreated(_)
         | Data::TaskUpdated(_)
         | Data::TaskItemChecked(_)
@@ -1453,6 +1457,11 @@ fn subject(data: &Data) -> Option<Named> {
         // Alone: the data points at nothing of a run, an agent or a session but the envelope's.
         | Data::RunEnded(_)
         | Data::RunDefined(_)
+        | Data::RunBounded(_)
+        | Data::RunPaused(_)
+        | Data::RunResumed(_)
+        | Data::RunStopping(_)
+        | Data::AgentWorkerAllowed(_)
         | Data::SessionEnded(_)
         | Data::SessionCompacted(_)
         | Data::SessionStatusRead(_)

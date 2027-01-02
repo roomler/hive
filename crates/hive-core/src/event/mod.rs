@@ -57,6 +57,7 @@ pub mod account;
 pub mod agent;
 pub mod analysis;
 pub mod artifact;
+pub mod bounds;
 pub mod budget;
 mod id;
 pub mod import;
@@ -471,6 +472,24 @@ kinds! {
     SecretFileAllowed(secret::FileAllowed),
     /// `log.loss_accepted`
     LogLossAccepted(log::LossAccepted),
+    /// `run.bounded`
+    RunBounded(bounds::Bounded),
+    /// `run.paused`
+    RunPaused(bounds::Paused),
+    /// `run.resumed`
+    RunResumed(bounds::Resumed),
+    /// `run.stopping`
+    RunStopping(bounds::Stopping),
+    /// `agent.worker_allowed`
+    AgentWorkerAllowed(bounds::WorkerAllowed),
+    /// `agent.worker_refused`
+    AgentWorkerRefused(bounds::WorkerRefused),
+    /// `agent.worker_messaged`
+    AgentWorkerMessaged(bounds::WorkerMessaged),
+    /// `agent.review_started`
+    AgentReviewStarted(bounds::ReviewStarted),
+    /// `agent.review_finished`
+    AgentReviewFinished(bounds::ReviewFinished),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -974,6 +993,11 @@ pub enum EventError {
     /// That nobody knows who stopped an agent, said of one that was not stopped or that Hive started, or
     /// beside an actor. Also an end that is made of a stopped worker of a harness and names its actor.
     StoppedBy,
+    /// An event of the bounds of a run from a source other than Hive. Bounds that name no role or one
+    /// twice, that give a worktree to a worker inside a session, or with a check that nobody can make.
+    /// A refusal whose numbers, role or worker do not fit what refused. Or a worker that an agent
+    /// messages, asks for again or reviews, and that is the agent itself.
+    Bounds,
 }
 
 impl fmt::Display for EventError {
@@ -1031,6 +1055,9 @@ impl fmt::Display for EventError {
             ),
             Self::StoppedBy => f.write_str(
                 "that nobody knows who stopped an agent is said of a stopped worker of a harness, and beside no actor. An end of such a worker that names who stopped it is not made in the first version, which the second would replace: who knows it writes it in a later version of the kind",
+            ),
+            Self::Bounds => f.write_str(
+                "only Hive bounds a run and lets its workers through, with each role once and each check by another role, a refusal has its numbers exactly where its bound is one, and no agent messages or reviews itself",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(
@@ -1223,6 +1250,9 @@ impl EventError {
             ),
             Self::StoppedBy => Across(
                 "that nobody knows who stopped an agent is said of a stopped worker of a harness, and beside no actor, a rule across two fields and the actor",
+            ),
+            Self::Bounds => Across(
+                "only Hive bounds a run and lets its workers through, with each role once and each check by another role, a refusal has its numbers exactly where its bound is one, and no agent messages or reviews itself, rules across the envelope, the fields of the data and the items of its lists",
             ),
             Self::Defined => Across(
                 "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",

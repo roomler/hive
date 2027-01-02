@@ -3230,6 +3230,308 @@
         "data",
         "actor"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/run.bounded"
+        },
+        "kind": {
+          "const": "run.bounded"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/run.paused"
+        },
+        "kind": {
+          "const": "run.paused"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/run.resumed"
+        },
+        "kind": {
+          "const": "run.resumed"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/run.stopping"
+        },
+        "kind": {
+          "const": "run.stopping"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.worker_allowed"
+        },
+        "kind": {
+          "const": "agent.worker_allowed"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.worker_refused"
+        },
+        "kind": {
+          "const": "agent.worker_refused"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.worker_messaged"
+        },
+        "kind": {
+          "const": "agent.worker_messaged"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.review_started"
+        },
+        "kind": {
+          "const": "agent.review_started"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/agent.review_finished"
+        },
+        "kind": {
+          "const": "agent.review_finished"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent"
+      ]
     }
   ],
   "required": [
@@ -6782,6 +7084,36 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "MessageBounds": {
+      "description": "The bounds of the messages between the agents of a run. A leaf type of `run.bounded`. Serialised\nas `{\"waiting\":20,\"exchanged\":10,\"ceiling\":100}`.",
+      "type": "object",
+      "properties": {
+        "ceiling": {
+          "description": "How many messages may go between two agents since the last word of the person to one of them,\nwhatever came of them in between, from 1. Past it neither sends another without the person.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "exchanged": {
+          "description": "How many messages may go between two agents before something else has to come of them, from 1,\nas the file of the swarm says it: a word of the person, or work of theirs that was checked.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "waiting": {
+          "description": "How many messages may wait for one agent, from 1.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "waiting",
+        "exchanged",
+        "ceiling"
+      ]
+    },
     "MessageType": {
       "description": "The types of a message between agents. A worker sends `started`, `milestone`, `question`,\n`blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,\n`resume`, `stop` and `rotate` to a worker. Serialised as those words.",
       "oneOf": [
@@ -8215,6 +8547,37 @@
       "minLength": 1,
       "pattern": "^[A-Za-z0-9_.:=,-]+$"
     },
+    "RoleBound": {
+      "description": "How many workers of a role may work at once, and how they are hosted. A leaf type of\n`run.bounded`. Serialised as\n`{\"role\":\"developer\",\"most\":3,\"hosting\":\"own_session\",\"worktree\":true}`.",
+      "type": "object",
+      "properties": {
+        "hosting": {
+          "description": "Whether they run inside the session of the agent that starts them or in one of their own.",
+          "$ref": "#/$defs/Hosting"
+        },
+        "most": {
+          "description": "The most of them at once, from 1.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "role": {
+          "description": "The role.",
+          "$ref": "#/$defs/RoleName"
+        },
+        "worktree": {
+          "description": "Whether each gets a worktree of its own. A worker inside a session shares the folder of its\nparent and gets none.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "most",
+        "hosting",
+        "worktree"
+      ]
+    },
     "RoleName": {
       "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
       "type": "string",
@@ -8911,6 +9274,31 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "SwarmVersion": {
+      "description": "The definition of a swarm as it stood when a run took its bounds from it: its name and the\nversion of its file. A leaf type of `run.bounded`. Serialised as\n`{\"swarm\":\"feature-delivery\",\"version\":\"sha256:...\"}`, and a drafted one as\n`{\"swarm\":\"feature-delivery\",\"version\":null}`.",
+      "type": "object",
+      "properties": {
+        "swarm": {
+          "description": "The swarm, by its name.",
+          "$ref": "#/$defs/SwarmName"
+        },
+        "version": {
+          "description": "The version of its file, opaque here as everywhere, or `None` where the planner drafted the\nswarm and no file holds it. Then the last `plan.checked` of the run names the draft.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DefinitionVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm"
+      ]
     },
     "System": {
       "description": "The system whose rules of paths spell a folder: the system of the node that reported it.\nSerialised as `\"windows\"`, `\"macos\"` or `\"linux\"`.",
@@ -9657,6 +10045,36 @@
         }
       ]
     },
+    "Verify": {
+      "description": "Which role checks the work of which. A leaf type of `run.bounded`. Serialised as\n`{\"on\":\"developer\",\"by\":\"reviewer\",\"harness\":\"other-family\"}`.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "The role that checks it, in a fresh session, and never the same one. It needs no bound of its\nown, since a reviewer works in the place of the worker that it checks.",
+          "$ref": "#/$defs/RoleName"
+        },
+        "harness": {
+          "description": "The harness that the router is asked for when it places the reviewer, in the word of the file: the\nname of one, or `other-family` as in a rule of the router, or `None` where the file names none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on": {
+          "description": "The role whose work is checked. Hive names one of the roles with a session of their own here: a\nworker inside a session ends with it, and could not go on with what the check found. No check\nof the event holds that, since the sanitizer may have masked a name in one of the two places.",
+          "$ref": "#/$defs/RoleName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "on",
+        "by"
+      ]
+    },
     "Version": {
       "description": "The version of a kind: a whole number from 1. A kind's data never changes in place. A change\nis a new version, read beside the old ones, and the old versions are brought up to the new one\nwhen they are read (an upcast).\n\nSerialised as the number.",
       "type": "integer",
@@ -9680,6 +10098,71 @@
       "required": [
         "session",
         "harness_id"
+      ]
+    },
+    "WorkerBound": {
+      "description": "What refused a worker: a bound of its run, or how the run or the agent that asks stands.\nSerialised as those words.",
+      "oneOf": [
+        {
+          "description": "It would stand too deep.",
+          "type": "string",
+          "const": "depth"
+        },
+        {
+          "description": "As many workers are at work as may be.",
+          "type": "string",
+          "const": "concurrent"
+        },
+        {
+          "description": "The run started as many workers as it may over its whole life.",
+          "type": "string",
+          "const": "workers"
+        },
+        {
+          "description": "As many workers of the role are at work as may be.",
+          "type": "string",
+          "const": "role"
+        },
+        {
+          "description": "The swarm names no such role.",
+          "type": "string",
+          "const": "not_named"
+        },
+        {
+          "description": "The role is hosted otherwise than it was asked for.",
+          "type": "string",
+          "const": "hosting"
+        },
+        {
+          "description": "The agent that asks reviews the work of another, waits for the review of its own, or has\nended.",
+          "type": "string",
+          "const": "asker"
+        },
+        {
+          "description": "The time of the run for new workers is over.",
+          "type": "string",
+          "const": "until"
+        },
+        {
+          "description": "The node has no room for it: a cap of the node itself, of sessions, of memory or of another\nmeasure, which holds a run as well. It gives no number, since these have no one unit.",
+          "type": "string",
+          "const": "node"
+        },
+        {
+          "description": "The run is paused.",
+          "type": "string",
+          "const": "paused"
+        },
+        {
+          "description": "The run was told to stop.",
+          "type": "string",
+          "const": "stopping"
+        },
+        {
+          "description": "The run has ended.",
+          "type": "string",
+          "const": "ended"
+        }
       ]
     },
     "WorkflowName": {
@@ -10030,6 +10513,44 @@
         "message"
       ]
     },
+    "agent.review_finished": {
+      "description": "`agent.review_finished`: the agent that reviews the envelope's agent came to its end with a\nresult.\n\nWith findings the worker goes on, in the place that it had. Without, the review holds. A reviewer\nthat was stopped or lost has its `agent.finished` and none of these, and its review does not count\nas one that came back. The kind has no key and a made id. Serialised as\n`{\"reviewer\":\"<agent id>\",\"findings\":true}`.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "description": "Whether it found something that the worker has to mend.",
+          "type": "boolean"
+        },
+        "reviewer": {
+          "description": "The agent that reviewed, as `agent.review_started` names it.",
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reviewer",
+        "findings"
+      ]
+    },
+    "agent.review_started": {
+      "description": "`agent.review_started`: the work of the envelope's agent is reviewed from here on.\n\nIt is written in one step with the start of the agent that reviews, right before it, whoever\nstarts that agent. A reviewer that a template starts names no parent, and this is the only word on\nwhose work it looks at. The reviewer works in the place of the worker that it reviews.\n\nThe actor is none or a person. It is none where the swarm asks for the review, and a person where\nthe person asked for one more after the work came back with findings as often as it may. The count\nof the reviews begins anew from that one on. The kind has no key and a made id. Serialised as\n`{\"reviewer\":\"<agent id>\",\"role\":\"reviewer\"}`.",
+      "type": "object",
+      "properties": {
+        "reviewer": {
+          "description": "The agent that reviews, never the envelope's own.",
+          "$ref": "#/$defs/AgentId"
+        },
+        "role": {
+          "description": "The role that the check of the swarm names for it.",
+          "$ref": "#/$defs/RoleName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "reviewer",
+        "role"
+      ]
+    },
     "agent.started": {
       "description": "`agent.started`: an agent began, started by its parent, by a step of the run's workflow, by a\ntemplate, or by the run itself.\n\nThe agent is not its own parent, names at most one of a parent, a step and a template, and an\nin-session worker has a parent. The actor is none, a person, another agent, a schedule or a\nrule: who started it, where someone did. An agent as the actor is the parent, which asked for a\nworker: an agent names its parent and nobody else.\n\nAn agent that a template started, at the agent rung of its ladder (`docs/concepts/template.md`),\nsits in the run that the template acts on. A use that acts on no single run, such as a\ndiagnosis over many runs or a pass of the optimizer, sits in a run of its own that names no\nshape. This event's `template` is the source of that link, and `template.ran.agent` joins a use\nof the template to the agent, so that the use is priced. A session of such an agent that goes\non takes back the agent's end and never its run's.\n\nThe kind is keyed by its occurrence. The start of a worker that a harness started and reported\nnames the worker as the harness does (`worker`), and its id is derived from that key, so that\nevery source that sees the start writes one event, and a hook sent again writes nothing new.\nThe agent's id is derived from the same key (`AgentId::worker`). Hive writes the start of an\nagent that it launched, and the ingest of the home the start of the agent that Hive made up\naround a session started by hand, once, from the source `hive`, with the start of its run and\nright before the start of the session, whose id is derived from the session\n(`AgentId::derived`). Neither names a worker, and each has a made id, as a kind keyed by its\noccurrence has where the harness gives no id of it. Serialised as\n`{\"parent\":\"<id>\",\"step\":null,\"template\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"brief\":\"sha256:...\",\"worker\":null}`.",
       "type": "object",
@@ -10113,6 +10634,127 @@
       "required": [
         "name",
         "hosting"
+      ]
+    },
+    "agent.worker_allowed": {
+      "description": "`agent.worker_allowed`: the envelope's agent asked its harness for a worker, and Hive let it\nthrough.\n\nThe worker takes its place in the run from here on, before it shows. The envelope is that of the\ncall, as far as Hive knew it when it was asked: the session and the id of the call pair this\nevent with `tool.called` and `tool.finished`. The agent is the one that asks, which may be a\nworker inside the session. It is in the log before the harness gets its answer. A worker that Hive\nstarts by itself has its `agent.started` for that, and none of these.\n\nThe kind is keyed by its occurrence, as `tool.called` is: a question that a hook sends twice is\none event and takes one place. Serialised as `{\"harness_id\":\"toolu_01\",\"role\":\"researcher\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the call.",
+          "$ref": "#/$defs/ExternalId"
+        },
+        "role": {
+          "description": "The role of Hive that the worker was let through in. The worker comes with the harness's own\nword for its type, which is never read as a role, so its role is the one that stands here.",
+          "$ref": "#/$defs/RoleName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness_id",
+        "role"
+      ]
+    },
+    "agent.worker_messaged": {
+      "description": "`agent.worker_messaged`: the envelope's agent asked its harness to send a message to a worker\ninside the same session, and Hive let it through.\n\nIt is written whether the worker still works or has ended, since at that moment only the harness\nknows. One that had ended works again from here on and takes a place of the run. For one that\nstill works it changes nothing. The envelope is that of the call, as in `agent.worker_allowed`,\nand the event is in the log before the harness gets its answer. What the message says is the\ninput of the call. A message that Hive itself carries has its `agent.message_sent`, and none of\nthese.\n\nThe kind is keyed by its occurrence, as `tool.called` is: a question that a hook sends twice is\none event. Serialised as `{\"harness_id\":\"toolu_02\",\"worker\":\"<agent id>\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the call.",
+          "$ref": "#/$defs/ExternalId"
+        },
+        "worker": {
+          "description": "The worker that the message is for, by the id under which its `agent.started` stands. It is\nnever the envelope's own agent.",
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness_id",
+        "worker"
+      ]
+    },
+    "agent.worker_refused": {
+      "description": "`agent.worker_refused`: the envelope's agent asked for a worker, or for one that ended to go on,\nand a bound of the run refused it.\n\nA budget that refuses is `budget.refused`. An agent that the run does not have gets its answer\nand no event, since no event of the run can name it.\n\nWhere the agent asked its harness, the envelope is that of the call, as in\n`agent.worker_allowed`, and `harness_id` names the call. A call that was let through first and was\nrefused when it was asked again is joined to its `agent.worker_allowed` by it. The kind has no key\nand a made id, since two answers to one call may differ in their numbers, and two events under one\nid may not. So a question that a hook sends twice can stand as two refusals. A reader counts those\nof one call, by its session and its id, once: the last one, with the later `at`, and of two at\none time the one with the later id.\n\nSerialised as\n`{\"harness_id\":\"toolu_03\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"worker\":null,\"bound\":\"role\",\"most\":3,\"now\":3,\"unknown\":1,\"for_person\":0}`.",
+      "type": "object",
+      "properties": {
+        "bound": {
+          "description": "What refused it.",
+          "$ref": "#/$defs/WorkerBound"
+        },
+        "for_person": {
+          "description": "How many of `now` said that they are done and wait for the decision of the person, who can free\ntheir places. It is 0 where none does, and for `depth` and `workers`, which no decision frees.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "harness_id": {
+          "description": "The harness's own id of the call, or `None` where the agent asked through a tool of Hive. An\nevent that names a call names the session of it, since the id is one of its session alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "most": {
+          "description": "The most that the bound allows, from 1. It is given with `now`, `unknown` and `for_person`\nwhere the bound is a number, `depth`, `concurrent`, `workers` or `role`, and for no other.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "now": {
+          "description": "How many there were. For `depth`, how deep the worker would have stood.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "role": {
+          "description": "The role that was asked for, or that of the worker that was to go on: a role of Hive by its\nname, or the harness's own word for a type of worker, kept as reported and never read as a\nrole. Where the bound is `role` or `hosting` it is the role of Hive whose bound that is, also\nfor a worker whose own role the log does not tell. `None` where another bound refused and the\nrequest named no role or the log does not tell it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unknown": {
+          "description": "By how much `now` might be lower, since the log does not tell: workers of a role that is not\nknown, which count against every role that they could have, and for `depth` the levels between\nthe deepest and the least deep that the agent may stand. It is 0 where nothing is unknown.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 4294967295,
+          "minimum": 0
+        },
+        "worker": {
+          "description": "The worker that was to go on, or `None` where a new one was asked for. It is never the\nenvelope's own agent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bound"
       ]
     },
     "analysis.finding_recorded": {
@@ -11603,6 +12245,68 @@
         "took"
       ]
     },
+    "run.bounded": {
+      "description": "`run.bounded`: the bounds that hold the run from here on.\n\nThey are taken from the file of the swarm, or from the draft of the planner, and the word of\nwhoever starts the run. The file is not read again, since a session can write it while the run\ngoes on.\n\nHow a reader counts these events:\n\n- The last one of a run stands, whole: the one with the later `at`, and of two at one time the one\n  with the later id. A bound that was widened comes with all the others.\n- After one that a build cannot read in full, as one of a later version, the run starts no worker\n  until a later one that it reads. To pass over it would bring back bounds that the event may have\n  narrowed.\n\nA writer gives it a time that is later than that of the last one that it holds, by a millisecond\nat least, so that neither a clock that was set back nor two commands at once leave older bounds\nstanding.\n\nThe actor is a person, a schedule or a rule. It is never an agent: work that could widen its own\nbounds would be held by none.\n\nThe budget of the run is not among them: `budget.set` holds it, as for every run. The kind has\nno key and a made id. Serialised as\n`{\"swarm\":{\"swarm\":\"feature-delivery\",\"version\":\"sha256:...\"},\"depth\":2,\"concurrent\":5,\"workers\":40,\"until\":\"2026-12-25T18:00:00.000Z\",\"roles\":[{\"role\":\"developer\",\"most\":3,\"hosting\":\"own_session\",\"worktree\":true}],\"verify\":[{\"on\":\"developer\",\"by\":\"reviewer\",\"harness\":\"other-family\"}],\"messages\":{\"waiting\":20,\"exchanged\":10,\"ceiling\":100}}`.",
+      "type": "object",
+      "properties": {
+        "concurrent": {
+          "description": "How many workers may work at once, from 1. The coordinator is not among them.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "depth": {
+          "description": "How many agents may stand below one another under the coordinator, from 1. With 1 only the\ncoordinator starts workers.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        },
+        "messages": {
+          "description": "The bounds of the messages between the agents of the run.",
+          "$ref": "#/$defs/MessageBounds"
+        },
+        "roles": {
+          "description": "The roles that may take part, one at least and each once, in the order of the file. A worker\nof a role that is not named is refused.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RoleBound"
+          },
+          "minItems": 1
+        },
+        "swarm": {
+          "description": "The swarm that the run was started from.",
+          "$ref": "#/$defs/SwarmVersion"
+        },
+        "until": {
+          "description": "When the run starts no further worker. Those that work go on.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "verify": {
+          "description": "Who checks a worker that says it is done, each pair once. Empty where nobody does.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Verify"
+          }
+        },
+        "workers": {
+          "description": "How many workers may start over the whole run, from 1, those that ended among them.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm",
+        "depth",
+        "concurrent",
+        "workers",
+        "until",
+        "roles",
+        "verify",
+        "messages"
+      ]
+    },
     "run.defined": {
       "description": "`run.defined`: the version of each definition that stood for a run when Hive opened it, of the\nkinds project, router, role and prices (`docs/concepts/project.md`, the sketch).\n\nThey are the definitions of the snapshot of the definition files by which Hive filed the run,\nunder the project that its `run.started` names. For a run that a hook opened, that is the\nsnapshot that stood at its start; for a run that an import opened after the fact, it is the one\nthat stood at the import, as for the run's project. A file that changes while the run goes on\nleaves the run on the version named here, and a run that opens after the change names the new\none.\n\nThe list names every file of the four kinds that the snapshot holds with a version and that\ncomes from Hive, from the installation, or from a root of the run's project or of a project\nabove it in the project tree. A file that no longer loads is named with the version that it\nlast loaded with, which is what the snapshot keeps and the run reads. A file that never loaded\nhas no version and is not named, and neither is a kind of which those roots hold no file: a\ndefinition that is absent is not named, and the list says that none stood by leaving it out.\nTwo checkouts of one project may give two versions of one file, and each is named. The list\nhas no upper bound, and it may be empty. It names no file by its path and no place of a\nmachine: the kind, the origin and the name of a role name the file.\n\nOnly Hive writes it, with no actor and with a made id, once for each run, in the batch that\nholds the run's start, right after `run.started`, at the time of the run's start, so that a\ncrash never leaves the start without it. A later\nkind of definition whose files a run stands on, such as a swarm or a workflow, joins the list as\na new variant of [`Definition`], in a new version of this kind. Serialised as\n`{\"definitions\":[{\"kind\":\"router\",\"origin\":{\"kind\":\"shipped\"},\"version\":\"sha256:...\"},{\"kind\":\"role\",\"origin\":{\"kind\":\"project\",\"project\":\"<id>\"},\"role\":\"reviewer\",\"version\":\"sha256:...\"}]}`.",
       "type": "object",
@@ -11633,6 +12337,16 @@
       "required": [
         "outcome"
       ]
+    },
+    "run.paused": {
+      "description": "`run.paused`: Hive starts no worker of the run and sends no prompt into it, until it is resumed.\n\nWhat runs goes on to the end of its turn.\n\nHow a reader counts these events and those of `run.resumed`, the two kinds together:\n\n- The last one of a run stands: the one with the later `at`, and of two at one time a pause.\n- One of either kind that a build cannot read in full, as one of a later version, counts as a\n  pause, until a later one that it reads. To pass over it could let a run go on that was paused.\n\nA writer gives each a time that is later than that of the last one of the two kinds that it holds,\nby a millisecond at least, so that neither a clock that was set back nor two commands at once\nleave an older word standing.\n\nThe actor is a person or a rule. The kind has no key and a made id. Serialised as `{}`.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "run.resumed": {
+      "description": "`run.resumed`: a run that was paused goes on.\n\nIt stands or falls with the pauses of the run, as `run.paused` says, and never takes a stop back.\nThe actor is a person or a rule. The kind has no key and a made id. Serialised as `{}`.",
+      "type": "object",
+      "additionalProperties": false
     },
     "run.started": {
       "description": "`run.started`: a trigger fired and a run began, before its plan and before the first agent of\nthe work.\n\nThe actor is a person, an agent, a schedule or a rule: who pulled the trigger, and it fits the\ntrigger. Where its `trigger` is `person`, the actor is a person. Where its `trigger` is\n`schedule`, the actor is a schedule. Where its `trigger` is `loop`, the actor is a rule: the\nloop. Where its `trigger` is `ticket`, the actor is a person or a rule. Where its `trigger` is\n`run`, the actor is an agent or a rule: an agent of the parent run, or a rule of its workflow.\nThe run names a parent run exactly when another run started it, the step of the parent's\nworkflow that opened it exactly when a rule of that workflow started it, the going of a loop\nexactly when a loop started it, and a run that a ticket event started names the ticket.\n\nThe kind has no key. Hive writes the start of a run that it launched. The start of a run that\nHive made up around a session started by hand, whose id is derived from that session, is\nwritten by the ingest of the home, once, from the source `hive`, right before the start of\nthat session: an adapter knows no project, person or name of a run, and a session that only an\nimporter saw has its run as well. The ingest asks the tree and the batch that it composes, so a\nsecond start of the session, from another source or after a restart, opens nothing.\nSerialised as\n`{\"project\":\"<id>\",\"name\":\"export-214\",\"trigger\":\"person\",\"parent\":null,\"step\":null,\"loop\":null,\"shape\":{\"kind\":\"one_agent\"},\"ticket\":null,\"owner\":\"<id>\"}`.",
@@ -11717,6 +12431,11 @@
         "trigger",
         "owner"
       ]
+    },
+    "run.stopping": {
+      "description": "`run.stopping`: the run was told to stop, and from here on nothing of it starts.\n\n`run.ended` with the outcome `stopped` and the same actor follows once nothing of the run lives.\nA daemon that is ended in between finds the stop here and goes on with it. The stop\nstands whether a build can read it in full or not, and until that `run.ended` no other event takes\nit back, whatever comes after it. With that end it is over, so a run whose end is taken back is\nnot stopped by it once more. The actor is a person or a rule. The kind has no key and a made id. Serialised as\n`{}`.",
+      "type": "object",
+      "additionalProperties": false
     },
     "schedule.fired": {
       "description": "`schedule.fired`: the time rule of a schedule fired, and what came of it.\n\nThe actor is a schedule: the schedule that fired, by its name and the project whose files\ndeclare it, or none for a schedule of the installation's own, as every actor that is a schedule\nnames it; the firing names no project of its own, so the scope is said once. A firing that\nstarted its work belongs to the run it opened, or to the agent it prompted, and every other\nfiring belongs to no run. Every firing is recorded, also one that was skipped or deferred. A\nfiring that was deferred or held names the conditions of the schedule that did not hold, in the\norder node, account, budget, and every other firing names none. A held firing raises a needs-you\nitem, which names this event, so the firing names no item. Serialised as\n`{\"due\":\"2026-12-06T02:00:00.000Z\",\"outcome\":\"deferred\",\"unmet\":[\"account\"]}`.",

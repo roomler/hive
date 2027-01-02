@@ -94,6 +94,9 @@ const TEMPLATE: What = Definition("a template");
 const ROLE: What = Definition("a role");
 const RULE: What = Definition("a rule");
 const HARNESS: What = Definition("a harness, as the installation's adapters name it");
+/// The harness that the router is asked for, in the word of a definition.
+const HARNESS_ASKED: What =
+    Definition("a harness, as the installation's adapters name it, or `other-family`");
 const CONNECTOR: What = Definition("a connector");
 const SECRET: What = Definition("a secret of the vault");
 const PATTERN: What = Definition("a pattern of the sanitizer");
@@ -775,6 +778,19 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/left_out/#/why(budget)/bound/place(account)/account(fingerprint)/fingerprint",
         Label,
     ),
+    ("run.bounded", "/swarm/swarm", SWARM),
+    ("run.bounded", "/swarm/version", Label),
+    ("run.bounded", "/roles/#/role", ROLE),
+    ("run.bounded", "/verify/#/by", ROLE),
+    ("run.bounded", "/verify/#/on", ROLE),
+    ("run.bounded", "/verify/#/harness", HARNESS_ASKED),
+    ("agent.worker_allowed", "/harness_id", CALL),
+    ("agent.worker_allowed", "/role", ROLE),
+    ("agent.worker_refused", "/harness_id", CALL),
+    ("agent.worker_refused", "/role(reported)/name", Label),
+    ("agent.worker_refused", "/role(role)/role", ROLE),
+    ("agent.worker_messaged", "/harness_id", CALL),
+    ("agent.review_started", "/role", ROLE),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

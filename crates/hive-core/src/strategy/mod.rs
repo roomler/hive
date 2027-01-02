@@ -50,6 +50,7 @@ use crate::time::Timestamp;
 
 mod account;
 mod body;
+mod bounds;
 mod budget;
 mod cost;
 mod decider;

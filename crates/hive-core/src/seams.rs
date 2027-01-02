@@ -48,7 +48,7 @@ use crate::task::{ChecklistItemId, TaskId};
 /// that it needs one fails the test. Whether a new kind is a command is its author's choice of
 /// `WHO`, which no test can make: a command declared [`Who::Either`] is not named here, and is
 /// not seen.
-const COMMANDS_AND_ANSWERS: [&str; 25] = [
+const COMMANDS_AND_ANSWERS: [&str; 29] = [
     "run.started",
     "schedule.fired",
     "needs_you.answered",
@@ -74,6 +74,10 @@ const COMMANDS_AND_ANSWERS: [&str; 25] = [
     "template.confirmed",
     "secret.file_allowed",
     "log.loss_accepted",
+    "run.bounded",
+    "run.paused",
+    "run.resumed",
+    "run.stopping",
 ];
 
 /// The kinds that declare that they need their actor and are no command or answer: a source's

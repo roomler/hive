@@ -3,9 +3,12 @@
 //! the telemetry and the transcript of a session give one event, and the transcript gives it once
 //! more where it is read again. Such an event comes again all day long, in a session of any length,
 //! so the tree, the activity and the decisions take every one of these kinds in place: they read
-//! that one event and nothing of its group, and hold what a rebuild gives.
+//! that one event and nothing of its group, and hold what a rebuild gives. Of the kinds that Hive alone
+//! writes ([`ONLY_HIVE`]) the one source gives an event again, where the hook
+//! asks twice.
 
 use hive_core::event::EventError;
+use hive_core::strategy::ONLY_HIVE;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -54,16 +57,14 @@ fn given(start: &Value, name: &str, second: u64) -> Vec<Value> {
             &json!(time(second).to_string()),
             20 * i64::try_from(texts.len()).expect("few"),
         );
-        // This report is written by Hive alone, and is not read from another source.
-        if kind != session::Instructed::NAME {
-            text["source"] = json!("transcript_import");
-        }
+        let by_hive = ONLY_HIVE.contains(&kind);
+        text["source"] = json!(if by_hive { "hive" } else { "transcript_import" });
         let (mut at_agent, mut in_session) = (agent, Some(session));
         let data = &mut text["data"];
         if example.data.keying() == Keying::Report {
             let about = format!("{family}.{}", data["on"]["kind"].as_str().expect("a kind"));
             data["about"] = json!(made[&about].to_string());
-        } else if family == "agent" {
+        } else if family == "agent" && !by_hive {
             let id = ExternalId::from_reported(&format!("{name}-worker")).expect("an id");
             (at_agent, in_session) = (AgentId::worker(session, &id), None);
             data["worker"] = json!({"session": session, "harness_id": id});
@@ -102,11 +103,13 @@ fn given(start: &Value, name: &str, second: u64) -> Vec<Value> {
 
 /// The texts by which an event comes again in ordinary work, each in place of the one before it:
 /// from the hook some milliseconds later, where a second source gives the event under its id, and
-/// then twice some milliseconds earlier. A report is that of one source, which gives it again.
+/// then twice some milliseconds earlier. A report is that of one source, which gives it again, and so is an
+/// event of a kind that Hive alone writes.
 fn again_from(text: &Value) -> Vec<Value> {
     let mut texts = Vec::new();
     let mut from = text.clone();
-    if text["data"]["about"].is_null() && text["source"] != "hook" {
+    let of_one = !text["data"]["about"].is_null() || text["source"] == "hive";
+    if !of_one && text["source"] != "hook" {
         from["source"] = json!("hook");
         from["at"] = moved(&text["at"], 7);
         texts.push(from.clone());
@@ -244,7 +247,7 @@ proptest! {
                 if let Some(second) = second {
                     text["at"] = moved(&json!(time(10).to_string()), second * 1_000);
                 }
-                if hook && own["data"]["about"].is_null() {
+                if hook && own["data"]["about"].is_null() && own["source"] != "hive" {
                     text["source"] = json!("hook");
                 }
                 if unread {

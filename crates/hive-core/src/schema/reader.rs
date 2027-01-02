@@ -37,6 +37,24 @@ enum Edge {
 /// that the list stays exact.
 const ACROSS: &[(&str, &str, Edge, &str)] = &[
     (
+        "agent.worker_refused",
+        "/data/now",
+        Edge::Lowest,
+        "what is unknown of a bound that refused, and what waits for the person, are parts of how many there are",
+    ),
+    (
+        "agent.worker_refused",
+        "/data/for_person",
+        Edge::Highest,
+        "what waits for the person is a part of how many there are",
+    ),
+    (
+        "agent.worker_refused",
+        "/data/unknown",
+        Edge::Highest,
+        "what is unknown of a bound that refused is a part of how many there are",
+    ),
+    (
         "analysis.finding_recorded",
         "/data/events",
         Edge::Empty,
