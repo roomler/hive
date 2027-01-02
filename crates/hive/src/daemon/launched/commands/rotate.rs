@@ -52,6 +52,7 @@ use hive_core::spine::RotationCause;
 use hive_core::time::Timestamp;
 use hive_orch::rotation::kept::worked_at;
 use hive_orch::rotation::record::{Before, Next, rests, rotated};
+use hive_rules::sanitizer::Masked;
 use hive_store::contract::{
     BlobError, Entry, Position, ReadError, Reader, Scope, StoreError, Stored,
 };
@@ -67,6 +68,7 @@ use super::{
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::placing::laid::Laid;
 use crate::daemon::served::{Decided, Deciding, Writing};
+use crate::sanitizer::Closed;
 
 /// A rotation as it was decided.
 #[derive(Clone, Debug)]
@@ -288,7 +290,7 @@ fn moves(data: &Data) -> bool {
 pub enum Document {
     /// One that was made for it.
     Made(String),
-    /// One that the store holds, as the last handoff of the session before.
+    /// One that the store holds, as the last handoff of the session before. It is masked once more before it is sent.
     Stored(BodyRef),
 }
 
@@ -599,6 +601,30 @@ fn stored_text(deciding: &mut dyn Deciding, body: &BodyRef) -> Result<Option<Str
     }
 }
 
+/// What of `text`, a document that the store holds, may be sent now: the same with each value masked that the vault guards
+/// by now, or `None` where it holds none. Whoever kept it masked what the vault guarded then, and hours can lie between
+/// the two. The answer refuses one that cannot be searched, and nothing ended by then.
+fn masked_again(shared: &Shared, text: &str) -> Result<Option<String>, Answer> {
+    let Some(sanitizer) = &shared.given.seams.sanitizer else {
+        return Err(refused(
+            "This daemon has no sanitizer, and a handoff that nobody searched for your secrets is not sent.",
+        ));
+    };
+    match sanitizer.mask(text.as_bytes()) {
+        Ok(Masked::Clean) => Ok(None),
+        // A value can end within a character, and what is left of that character is no text.
+        Ok(Masked::Rewritten(rewritten)) => {
+            Ok(Some(String::from_utf8_lossy(rewritten.text()).into_owned()))
+        }
+        Ok(Masked::Held(_)) => Err(refused(
+            "The handoff that is kept could not be searched for your secrets to its end, so it is not sent. Rotate with a pack.",
+        )),
+        Err(Closed(why)) => Err(refused(&format!(
+            "The handoff that is kept could not be searched for your secrets: {why}. Ask again in a moment, and where that stays so, hive secrets check says what is wrong."
+        ))),
+    }
+}
+
 impl ToCarry {
     /// The id that the harness is given for the session.
     pub(super) fn harness_id(&self) -> &ExternalId {
@@ -666,14 +692,21 @@ impl ToCarry {
             document,
         } = self.from;
         let (document, body) = match document {
-            Document::Stored(body) => match stored_text(deciding, &body)? {
-                Some(text) => (text, body),
-                None => {
+            Document::Stored(body) => {
+                let Some(text) = stored_text(deciding, &body)? else {
                     return Ok(Decided::Refused(refused(
                         "The document that the next session was to start from is no longer kept. Rotate with a pack.",
                     )));
+                };
+                match masked_again(shared, &text) {
+                    Err(refusal) => return Ok(Decided::Refused(refusal)),
+                    Ok(None) => (text, body),
+                    Ok(Some(masked)) => match kept_text(shared, deciding, &masked)? {
+                        Ok(body) => (masked, body),
+                        Err(refusal) => return Ok(Decided::Refused(refusal)),
+                    },
                 }
-            },
+            }
             Document::Made(text) => match kept_text(shared, deciding, &text)? {
                 Ok(body) => (text, body),
                 Err(refusal) => return Ok(Decided::Refused(refusal)),

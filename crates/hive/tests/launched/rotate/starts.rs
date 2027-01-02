@@ -270,11 +270,96 @@ fn a_document_that_is_no_longer_kept_starts_no_session() {
     let words = words_of(&refused);
     assert!(words.contains("is no longer kept"), "{words}");
     assert!(ends(&daemon).is_empty());
-    let next = asks(true)
-        .unwrap_or_else(|answer| panic!("the rotation is refused: {}", words_of(&answer)));
+    let mut next = None;
+    daemon.within("the vault is read, and the rotation is taken", || {
+        next = asks(true).ok();
+        next.is_some()
+    });
+    let next = next.expect("a session");
     daemon.within("the next session begins", || part.held() == [next]);
     let folder = folder_of(home.folder(), next).expect("the next session is kept");
     daemon.within("it starts from the document", || replayed(&folder, HANDOFF));
+}
+
+/// A document that was kept is masked once more before it is sent: a value that came into the vault since then does not
+/// reach the next session, and the log names the body that did. While the vault does not open the rotation is refused,
+/// and the session before goes on.
+#[test]
+fn a_document_that_was_kept_is_masked_once_more_before_it_is_sent() {
+    let home = Home::new("launched-rotate-masked").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, part, before, _) = began(&home, &kit);
+    drop(part);
+    let opens = Arc::new(AtomicBool::new(false));
+    let mut seams = every_seam(home.folder());
+    seams.bodies = Some(Arc::new(Keeps));
+    let vault = Box::new(Locked(Arc::clone(&opens)));
+    seams.sanitizer = Some(HomeSanitizer::over(vault, Arc::new(SystemClock)));
+    let mut part = super::super::part(seams, &kit, &Arc::default());
+    daemon.start(&mut part);
+    let (handle, value) = PLANTED[0];
+    let text = |secret: &str| format!("{HANDOFF} The scale is read with {secret}.");
+    let commands = part.commands();
+    let keeps = |text: &str| {
+        let kept = daemon.memory.run(|deciding| commands.keep(deciding, text));
+        kept.expect("the store").expect("it is taken")
+    };
+    let asks = || {
+        let rotating = Rotating {
+            from: StartsFrom {
+                cause: RotationCause::Context,
+                how: CarryHow::Handoff,
+                document: Document::Stored(keeps(&text(value))),
+            },
+            ..onward(&daemon, place(&daemon, None))
+        };
+        let recording = commands
+            .rotate(rotating)
+            .unwrap_or_else(|answer| panic!("the rotation is refused: {}", words_of(&answer)));
+        let harness_id = recording.harness_id().expect("a rotation names it");
+        script(&kit, harness_id, turns(3));
+        let session = recording.session().expect("a session");
+        let decided = daemon.memory.run(|deciding| {
+            // The bodies of a job are its own in the tests.
+            let kept = commands.keep(deciding, &text(value)).expect("the store");
+            kept.expect("it is taken");
+            recording.record(deciding)
+        });
+        match decided.expect("the log reads") {
+            Decided::Recorded { .. } => Ok(session),
+            Decided::Refused(answer) => Err(answer),
+        }
+    };
+    let refused = asks().expect_err("nobody can say what it holds");
+    let words = words_of(&refused);
+    assert!(words.contains("could not be searched"), "{words}");
+    assert!(ends(&daemon).is_empty());
+    assert_eq!(part.held(), [before]);
+
+    opens.store(true, Ordering::SeqCst);
+    let mut next = None;
+    daemon.within("the vault is read", || {
+        next = asks().ok();
+        next.is_some()
+    });
+    let next = next.expect("the rotation is taken");
+    daemon.within("the next session begins", || part.held() == [next]);
+    let folder = folder_of(home.folder(), next).expect("the next session is kept");
+    let masked = text(handle);
+    daemon.within("it starts from the masked document", || {
+        replayed(&folder, &masked)
+    });
+    let launched = of_kind(&daemon, "session.launched").remove(1);
+    let Data::SessionLaunched(launched) = &launched.data else {
+        panic!("it is a launch");
+    };
+    let carried = launched.carry.as_ref().map(|carry| &carry.body);
+    assert_eq!(
+        carried,
+        Some(&keeps(&masked)),
+        "the log names what was sent"
+    );
 }
 
 /// The digest of [`HANDOFF`].
