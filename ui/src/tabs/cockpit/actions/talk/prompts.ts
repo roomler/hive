@@ -20,6 +20,7 @@ import { type ShallowRef, shallowRef } from "vue";
 import { type Api, Unreached } from "../../../../api/client.ts";
 import type { Accepted } from "../../../../api/generated.ts";
 import type { Press } from "../../../../api/press.ts";
+import { backOf, type InField, NOTHING, sent, type Step, stepped, takenBack, textOf, unsentOf, type Writing, written } from "../../../../converse/earlier.ts";
 import type { Shell } from "../../../../shell/context.ts";
 import type { Held } from "../../../../transcript/read/held.ts";
 import { SEND_MS } from "../commands.ts";
@@ -73,8 +74,8 @@ function withAt<T>(map: ReadonlyMap<string, T>, key: string, value: T | null): R
 
 /** The prompts of a page. */
 export class Prompts {
-  /** What the person wrote and did not send, by session. */
-  readonly #drafts: ShallowRef<ReadonlyMap<string, string>> = shallowRef(new Map());
+  /** What the person wrote and did not send, by session, with where they stand in what they said before. */
+  readonly #drafts: ShallowRef<ReadonlyMap<string, Writing>> = shallowRef(new Map());
   readonly #sent: ShallowRef<ReadonlyMap<string, readonly Sent[]>> = shallowRef(new Map());
   /** Why the last prompt of a session was not sent, whose words went back into its field. */
   readonly #refused: ShallowRef<ReadonlyMap<string, string>> = shallowRef(new Map());
@@ -88,14 +89,41 @@ export class Prompts {
     this.#given = given;
   }
 
-  /** What the person wrote for the session. */
+  /** What stands in the field of the session: what the person wrote, or a prompt of before that they took back. */
   draft(session: string): string {
-    return this.#drafts.value.get(session) ?? "";
+    return textOf(this.#writing(session));
+  }
+
+  /** What the person wrote in the session and did not send, for one that takes no prompt any more. */
+  unsent(session: string): string {
+    return unsentOf(this.#writing(session));
+  }
+
+  /** How many steps back from what the person typed the field stands. */
+  back(session: string): number {
+    return backOf(this.#writing(session));
   }
 
   /** The person writes. */
   writes(session: string, text: string): void {
-    this.#drafts.value = withAt(this.#drafts.value, session, text === "" ? null : text);
+    this.#holdsWriting(session, written(this.#writing(session), text));
+  }
+
+  /** The person steps through what they `said` before in the session, from what the field holds `now`. Gives what it holds
+   * then, or `null` where the key is no step. */
+  steps(session: string, step: Step, now: InField, said: () => readonly string[]): InField | null {
+    const next = stepped(this.#writing(session), step, now, said);
+    if (next !== null) this.#holdsWriting(session, next);
+    return next?.left ?? null;
+  }
+
+  #writing(session: string): Writing {
+    return this.#drafts.value.get(session) ?? NOTHING;
+  }
+
+  #holdsWriting(session: string, writing: Writing): void {
+    const isNothing = writing.typed === "" && writing.place === null && writing.changed.size === 0;
+    this.#drafts.value = withAt(this.#drafts.value, session, isNothing ? null : writing);
   }
 
   /** The prompts that the conversation does not hold yet, in the order in which they were sent. */
@@ -122,7 +150,7 @@ export class Prompts {
     const nth = (this.#count += 1);
     this.#marks.set(nth, { at, before: new Set(prompts(items, text).map((item) => item.id)) });
     this.#refused.value = withAt(this.#refused.value, session, null);
-    this.writes(session, "");
+    this.#holdsWriting(session, sent(this.#writing(session)));
     this.#holds(session, [...this.sent(session), { nth, text, stand: { at: "sending" } }]);
     const cancel = clock.after(SEND_MS, () => {
       press.giveUp();
@@ -155,12 +183,15 @@ export class Prompts {
   }
 
   /** Takes the words of a prompt that was not sent, or of which it is not known, back into the field, before what
-   * stands there. */
+   * the person typed. */
   takeBack(session: string, nth: number): void {
     const one = this.sent(session).find((sent) => sent.nth === nth);
     if (one === undefined || one.stand.at === "sending") return;
-    const draft = this.draft(session);
-    this.writes(session, draft === "" ? one.text : `${one.text}\n\n${draft}`);
+    this.#comesBack(session, one);
+  }
+
+  #comesBack(session: string, { nth, text }: Sent): void {
+    this.#holdsWriting(session, takenBack(this.#writing(session), text));
     this.putAway(session, nth);
   }
 
@@ -194,9 +225,8 @@ export class Prompts {
   #stands(session: string, nth: number, stand: PromptStand): void {
     const one = this.sent(session).find((sent) => sent.nth === nth);
     if (one === undefined) return;
-    if (stand.at === "refused" && this.draft(session) === "") {
-      this.putAway(session, nth);
-      this.writes(session, one.text);
+    if (stand.at === "refused" && this.draft(session) === "" && this.#writing(session).typed === "") {
+      this.#comesBack(session, one);
       this.#refused.value = withAt(this.#refused.value, session, stand.why);
       return;
     }
