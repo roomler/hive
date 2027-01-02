@@ -27,7 +27,9 @@ use crate::daemon::inbox::sender::{Learns, Unsure};
 use crate::daemon::live::{Place, WORK_WAITS, WORKS_MOST};
 use crate::daemon::parts::Serve;
 use crate::daemon::paths;
-use crate::daemon::served::{Aside, Command, Decided, Frames, Job, Next, Reply, Serving, Working};
+use crate::daemon::served::{
+    Aside, Command, Decided, Frames, Job, Judges, Next, Reply, Serving, Working,
+};
 use crate::daemon::sources::{Process, Seen, Shown, seen};
 use crate::daemon::watch::{HARNESS_PROCESS, OfTheSystem, Processes, Watched};
 use crate::transcript::serve::TranscriptServe;
@@ -674,6 +676,83 @@ fn judged_again(the_persons: bool, status: u16) {
     lock(&daemon.hub).watch_with(Arc::new(OfTheSystem));
     assert!(!daemon.holds(1) && !daemon.holds(2));
     daemon.stops();
+}
+
+/// A command whose work is held, acts where it is judged to pass still, is held once more, and then writes the
+/// event `n`. It says whether it acted.
+fn acting(n: u8) -> (Reply, [Held; 2], Arc<AtomicBool>) {
+    let acted = Arc::new(AtomicBool::new(false));
+    let acts = Arc::clone(&acted);
+    let ((before, one), (after, other)) = (pausing(), pausing());
+    let work = move |still: Judges<'_>| {
+        before();
+        still()?;
+        acts.store(true, Ordering::SeqCst);
+        after();
+        Ok(appends(&event(n)))
+    };
+    let conflict = server::refuse(ErrorCode::CommandConflict);
+    (
+        Reply::Working(Working::acting(work, conflict)),
+        [one, other],
+        acted,
+    )
+}
+
+/// A call that is held, and what holds it.
+fn pausing() -> (impl FnOnce() + Send + 'static, Held) {
+    let (begins, began) = mpsc::channel();
+    let (ends, ended) = mpsc::channel::<()>();
+    let call = move || {
+        let _ = begins.send(());
+        let _ = ended.recv();
+    };
+    (call, Held { began, ends })
+}
+
+/// Work that acts is judged right before it does. A command whose sender is known for a session's by then is
+/// refused, and nothing was done. One that is known for it only after the act is recorded, since what was done holds.
+#[test]
+fn work_that_acts_is_judged_right_before_it_acts_and_not_after() {
+    for known_before in [true, false] {
+        let (replies, on) = (Replies::default(), Arc::new(AtomicBool::new(true)));
+        let stand = Switched {
+            stand: Stand {
+                replies: Arc::clone(&replies),
+                the_persons: true,
+            },
+            on,
+            asks_sender: false,
+        };
+        let daemon = Daemon::start_with(Bounds::DAEMON, Box::new(stand), replies);
+        let (reply, [before, after], acted) = acting(1);
+        let asks = daemon.sends(&named_as(1), "", reply);
+        before.runs("the work before its act");
+        let becomes_known = || {
+            lock(&daemon.hub).watch_with(Arc::new(Mine(Shown::Open)));
+            let mine = std::process::id();
+            let named = format!("{HARNESS_PROCESS}: {mine}\r\nContent-Type: application/json\r\n");
+            let start = session_start("late");
+            let (taken, body) = daemon.ask("POST", "/hooks/claude-code", &named, &start);
+            assert_eq!(taken, 200, "{body}");
+        };
+        if known_before {
+            becomes_known();
+            before.ends();
+        } else {
+            before.ends();
+            after.runs("the work after its act");
+            becomes_known();
+            after.ends();
+        }
+        let (gave, body) = answered(&asks);
+        assert_eq!(gave, if known_before { 403 } else { 202 }, "{body}");
+        assert_eq!(acted.load(Ordering::SeqCst), !known_before);
+        // The log is read as the person reads it.
+        lock(&daemon.hub).watch_with(Arc::new(OfTheSystem));
+        assert_eq!(daemon.holds(1), !known_before);
+        daemon.stops();
+    }
 }
 
 /// While as much work runs as may run at once, a hook, a command and a read are answered: the work

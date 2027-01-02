@@ -78,6 +78,12 @@
 //!   hangs, and whose the connection is. The command of a process that counts as a session's by now is
 //!   refused and writes nothing. A connection of which the system says nothing any more keeps what it
 //!   said at first, since the client may have gone.
+//! - **Work that acts is judged right before it acts.** Work that only prepares leaves nothing that counts where
+//!   that second judgement refuses its command. Work that changes what holds by itself, as a file of the person,
+//!   would leave the change to a command that was refused. So it is given the judgement ([`Judges`],
+//!   [`Working::acting`]), asks for it as the last thing before the act, and does not act where it refuses. After
+//!   the act nobody is refused any more for whose the command is: its job records what was done. Work that
+//!   ends without that answer is judged after it, as any other is.
 //! - **Its job goes to the writer** as that of any command does, under the id by which it was judged. What
 //!   the work refuses is kept under that id too. Work that panicked, that did not run, or whose job is
 //!   not kept leaves nothing under it.
@@ -178,7 +184,8 @@ use std::time::Duration;
 use hive_adapter::{Cx, Observed, Resume};
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
-use hive_api::server::{Answer, State};
+use hive_api::contract::error::ErrorCode;
+use hive_api::server::{Answer, State, refuse};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::Clock;
@@ -607,13 +614,45 @@ impl Command {
     }
 }
 
+/// Judges a command once more, and gives the answer that refuses it where it does not pass any more (the module
+/// doc, Work before a command). It asks the system and the hub, so it is asked with no lock held.
+pub type Judges<'a> = &'a dyn Fn() -> Result<(), Answer>;
+
 /// The work before a command: it gives the job of the command, or the answer that refuses it.
 pub(crate) type Work = Box<dyn FnOnce() -> Result<Job, Answer> + Send>;
+
+/// Where the door leaves its judgement for work that acts. Until it did, every command is refused.
+#[derive(Clone, Default)]
+pub(crate) struct Judged(Arc<Mutex<Option<Judgement>>>);
+
+/// The judgement of the door, as [`Judges`] gives it.
+type Judgement = Box<dyn Fn() -> Result<(), Answer> + Send>;
+
+impl Judged {
+    /// Leaves the judgement here.
+    pub(crate) fn by(&self, judges: impl Fn() -> Result<(), Answer> + Send + 'static) {
+        *self.held() = Some(Box::new(judges));
+    }
+
+    /// Asks for it.
+    fn asks(&self) -> Result<(), Answer> {
+        match self.held().as_ref() {
+            Some(judges) => judges(),
+            None => Err(refuse(ErrorCode::Internal)),
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<Judgement>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// A command with work before it, as a route of a served resource gives it (the module doc, Work before
 /// a command).
 pub struct Working {
     pub(crate) work: Work,
+    /// What work that acts asks.
+    pub(crate) judged: Judged,
     pub(crate) conflict: Answer,
 }
 
@@ -624,8 +663,20 @@ impl Working {
         work: impl FnOnce() -> Result<Job, Answer> + Send + 'static,
         conflict: Answer,
     ) -> Self {
+        Self::acting(move |_| work(), conflict)
+    }
+
+    /// The same for work that changes what holds by itself. It asks what it is given right before it does, and
+    /// does nothing where that refuses.
+    pub fn acting(
+        work: impl FnOnce(Judges<'_>) -> Result<Job, Answer> + Send + 'static,
+        conflict: Answer,
+    ) -> Self {
+        let judged = Judged::default();
+        let asked = judged.clone();
         Self {
-            work: Box::new(work),
+            work: Box::new(move || work(&|| asked.asks())),
+            judged,
             conflict,
         }
     }
