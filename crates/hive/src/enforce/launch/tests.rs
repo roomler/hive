@@ -1050,8 +1050,14 @@ fn an_account_that_its_budget_leaves_out_is_said_and_its_reached_budget_goes_to_
         .map(|one| one.budget.clone())
         .collect();
     assert_eq!(reached, [BudgetPlace::Account { account: first }]);
+    // The caller reads which accounts their own budget left out, and until when.
+    let by_budget = |all: &[AccountId]| -> Vec<ByBudget> {
+        all.iter().map(|one| left_out(*one, true, true)).collect()
+    };
+    assert_eq!(launch.by_budget, by_budget(&accounts()[..1]));
 
     let no = desk(1, true).refused();
+    assert_eq!(no.by_budget, by_budget(&accounts()));
     assert!(
         no.words.ends_with(" Left out: the account home, whose budget leaves too little for this work; the account work, whose budget leaves too little for this work."),
         "{}",
@@ -1098,6 +1104,14 @@ fn at_advise_a_reached_budget_passes_its_account_over_where_the_next_has_too_lit
     let place = only.refused().record.map(|one| one.bound.place);
     let account = BoundPlace::Account { account: first };
     assert_eq!(place, Some(account));
+    // The budget that refuses counts too, and so does one whose money is held for other work.
+    let named =
+        |no: NoLaunch| -> Vec<AccountId> { no.by_budget.iter().map(|one| one.account).collect() };
+    assert_eq!(named(only.refused()), accounts()[..1]);
+    assert_eq!(
+        named(desk(Level::Enforce, Some(accounts()[0]), 90).refused()),
+        accounts()
+    );
     for level in [Level::Advise, Level::Enforce] {
         let no = desk(level, None, 0).refused();
         assert!(
@@ -1118,10 +1132,102 @@ fn an_account_that_is_used_up_is_said_with_the_refusal() {
     assert!(
         desk.refused()
             .words
-            .ends_with(" Left out: the account home, which is used up."),
+            .ends_with(" Left out: the account home, which takes no work now."),
         "{}",
         desk.refused().words
     );
+}
+
+/// An account that its own budget leaves out, until the end of its day where `for_the_day` says so.
+fn left_out(account: AccountId, for_the_day: bool, reached: bool) -> ByBudget {
+    let end = Zone::utc().span(Zone::utc().day(at())).1;
+    ByBudget {
+        account,
+        until: for_the_day.then_some(end),
+        reached,
+    }
+}
+
+/// A launch and its refusal name each account of the list that its own budget leaves out, wherever the walk along the list
+/// ended, and until when that is so where the next day helps.
+#[test]
+fn each_account_that_its_own_budget_leaves_out_is_named_whether_the_launch_came_to_it_or_not() {
+    let [first, second] = accounts();
+    let of = |spent, held, alone, others| Of {
+        spent,
+        held,
+        alone,
+        others,
+        open: None,
+    };
+    let desk = |level, of: Of| Desk {
+        listed: 2,
+        own: Some(0),
+        pinned: true,
+        budgets: accounts().map(Place::Account).to_vec(),
+        of,
+        ..Desk::new(level)
+    };
+    let named = |desk: &Desk| match desk.outcome() {
+        Ok(launch) => launch.by_budget,
+        Err(no) => no.by_budget,
+    };
+    for level in [Level::Advise, Level::Enforce] {
+        // The second one stands behind the account of the placement.
+        let behind = desk(level, of(100, 0, Some(second), 0));
+        let account = AccountRef::Listed { account: first };
+        assert_eq!(chosen(&behind.launched()).1, Some(account), "{level:?}");
+        assert_eq!(named(&behind), [left_out(second, true, true)]);
+        // The first one takes no work by the rules of the person either.
+        let skipped = Desk {
+            used_up: true,
+            own: Some(1),
+            ..desk(level, of(100, 0, Some(first), 0))
+        };
+        assert_eq!(named(&skipped), [left_out(first, true, true)], "{level:?}");
+        // Too little is left, and the budget is not reached.
+        let short = desk(level, of(95, 0, Some(first), 0));
+        assert_eq!(named(&short), [left_out(first, true, false)], "{level:?}");
+        // The next day does not help where the money is held for other work, or where the model has no price.
+        let held = desk(level, of(0, 95, None, 0));
+        let both = [first, second].map(|one| left_out(one, false, false));
+        assert_eq!(named(&held), both, "{level:?}");
+        let unpriced = Desk {
+            deep: UNPRICED,
+            ..desk(level, of(0, 0, None, 0))
+        };
+        assert_eq!(named(&unpriced), both, "{level:?}");
+        // One that the project may not use takes no work whatever its budget says, and a budget of the project is not
+        // one of an account.
+        let other = Desk {
+            allowed: Some("work"),
+            own: Some(1),
+            ..desk(level, of(100, 0, None, 0))
+        };
+        assert_eq!(named(&other), [left_out(second, true, true)], "{level:?}");
+        let mut of_project = desk(level, of(100, 0, None, 0));
+        of_project.budgets = vec![Place::Project(project())];
+        assert_eq!(named(&of_project), [], "{level:?}");
+    }
+    assert_eq!(named(&desk(Level::Shadow, of(100, 0, None, 0))), []);
+
+    // What refuses the launch after the router placed it names them too: money that is all held, and a run above that
+    // nobody knows.
+    let all_held = Desk {
+        own: Some(1),
+        ..desk(Level::Advise, of(100, 100, Some(first), 10))
+    };
+    let no = all_held.refused();
+    assert!(no.since.is_some(), "{}", no.words);
+    let both = [left_out(first, true, true), left_out(second, false, false)];
+    assert_eq!(no.by_budget, both);
+    let mut unknown = desk(Level::Enforce, of(100, 0, Some(first), 0));
+    let another = RunId::new(at(), [9; RANDOM_BYTES]);
+    (unknown.own, unknown.is_whole) = (Some(1), false);
+    unknown.budgets.push(Place::Run(another));
+    let no = unknown.refused();
+    assert!(no.words.contains("a run above this one"), "{}", no.words);
+    assert_eq!(no.by_budget, [left_out(first, true, true)]);
 }
 
 #[test]
