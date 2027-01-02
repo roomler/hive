@@ -5,6 +5,7 @@
 // gives the session, or gives it a clock that goes on only while the stand-in waits for a key.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { byForce, flags, widening, prompts, guard, capOfEach, screenOf, answerOf, waitingCall, shows, statusLineCost, run, expectedKinds, nextKey, screenWords, seenOf, NIGHT_CAP, SESSION_CAP, MARGIN, WIDENING, SCREENS, BOUNDS, COMMAND, REFUSALS, SEND_PAUSE, STILL, TICK, UNDESCRIBED, UNSEEN_ENDS } from "./session.mjs";
 import { benchAt, environment, FOLDERS, READ_FILE, COUNTED_FILE } from "./bench.mjs";
 import { wrapped, shellWord, transcriptOf, sessionOf } from "./record.mjs";
-import { killIfRunning } from "./fixtures/kill.mjs";
+import { endIfRunning, endedAll, runs } from "./fixtures/kill.mjs";
+import { startOf } from "./fixtures/stand-in/start.mjs";
 import { filled, screens, textOf } from "./fixtures/stand-in/shows.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -33,15 +35,8 @@ const linesOf = (/** @type {string} */ file) => (fs.existsSync(file) ? fs.readFi
 /** Every file under a folder, by its path. */
 const everyFile = (/** @type {string} */ folder) => /** @type {string[]} */ (fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name)));
 
-/** Whether a process still runs. */
-const alive = (/** @type {number} */ pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+/** The harness of a session that `names` its processes, and the process that it started where it started one. */
+const startedIn = (/** @type {any[]} */ lines) => lines.filter((line) => line.event === "start" || line.event === "sleeper").map((line) => /** @type {import("./fixtures/kill.mjs").One} */ (line.process));
 
 /**
  * What a test lets the canary see of the file system when it places a bench: the test's own
@@ -124,12 +119,13 @@ function movedClock(log, late) {
  * `failed`, with no ending. With `moved` the session goes by a clock of its own ([`movedClock`]), `took` is
  * the time of that clock, and `sent` what it says of the keys; `late` goes by that clock alone. With `stands`
  * the real time stands for the session once it ends the pseudo-terminal by force, until that has ended, and
- * for two minutes at most, so that one that does not end fails the test and does not keep it running.
+ * for two minutes at most, so that one that does not end fails the test and does not keep it running. With `names`
+ * the log names the processes of the stand-in by their ids and their starts.
  * @param {import("node:test").TestContext} t
  * @param {{ mode: string, script?: import("./session.mjs").Prompt[], bounds?: Partial<typeof BOUNDS>, cap?: number,
  *   read?: (bench: import("./bench.mjs").Bench, moved: ReturnType<typeof movedClock> | null) => Promise<import("./session.mjs").Reading>, deaf?: boolean, more?: string[], command?: string,
  *   again?: string, againCall?: string, againAt?: "answer", late?: number, allowed?: boolean, redraw?: string, screens?: import("./session.mjs").Screen[], own?: (words: string, log: () => any[]) => boolean, loose?: Set<string>,
- *   leaves?: number, exits?: number, drawLate?: number, moves?: boolean, stuck?: boolean, refused?: string, moved?: boolean, stands?: boolean }} how
+ *   leaves?: number, exits?: number, drawLate?: number, moves?: boolean, stuck?: boolean, refused?: string, moved?: boolean, stands?: boolean, names?: boolean }} how
  */
 async function sitting(t, how) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "canary-session-"));
@@ -146,7 +142,7 @@ async function sitting(t, how) {
   fs.writeFileSync(files.mcp, '{ "mcpServers": {} }\n');
   const log = path.join(temporary, "stand-in.jsonl");
   const hiveLog = path.join(temporary, "hive.jsonl");
-  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againCall ? { STAND_IN_AGAIN_CALL: how.againCall } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: path.join(temporary, "late") } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}), ...(how.drawLate ? { STAND_IN_DRAW_LATE: String(how.drawLate) } : {}), ...(how.moves ? { STAND_IN_MOVES: "1" } : {}), ...(how.stuck ? { STAND_IN_STUCK: "1" } : {}), ...(how.refused ? { STAND_IN_REFUSED: how.refused } : {}) };
+  const env = { ...environment(process.env, bench, { harness: true, key: KEY }), STAND_IN_MODE: how.mode, STAND_IN_LOG: log, STAND_IN_HIVE_LOG: hiveLog, ...(how.names ? { STAND_IN_STARTS: "1" } : {}), ...(how.deaf ? { STAND_IN_PTY_DEAF: "1" } : {}), ...(how.leaves ? { STAND_IN_PTY_LEAVES: String(how.leaves) } : {}), ...(how.exits ? { STAND_IN_EXIT: String(how.exits) } : {}), ...(how.command ? { STAND_IN_COMMAND: how.command } : {}), ...(how.again ? { STAND_IN_AGAIN: how.again } : {}), ...(how.againCall ? { STAND_IN_AGAIN_CALL: how.againCall } : {}), ...(how.againAt ? { STAND_IN_AGAIN_AT: how.againAt } : {}), ...(how.late ? { STAND_IN_AGAIN_LATE: path.join(temporary, "late") } : {}), ...(how.allowed ? { STAND_IN_ALLOWED: "1" } : {}), ...(how.redraw ? { STAND_IN_REDRAW: how.redraw } : {}), ...(how.drawLate ? { STAND_IN_DRAW_LATE: String(how.drawLate) } : {}), ...(how.moves ? { STAND_IN_MOVES: "1" } : {}), ...(how.stuck ? { STAND_IN_STUCK: "1" } : {}), ...(how.refused ? { STAND_IN_REFUSED: how.refused } : {}) };
   const status = path.join(bench.recording, "status-line.jsonl");
   const read = how.read ?? (async () => ({ statusLine: statusLineCost(fs.existsSync(status) ? fs.readFileSync(status, "utf8") : ""), hive: null }));
   const moved = how.moved ? movedClock(log, how.late ? { file: path.join(temporary, "late"), time: how.late } : null) : null;
@@ -188,13 +184,6 @@ async function sitting(t, how) {
   const screen = ending?.screen;
   if (ending) delete ending.screen;
   return { ending, screen, failed, took: moved ? moved.clock.now() : Date.now() - started, sent: moved?.sent ?? [], bench, temporary, log: () => linesOf(log), hive: () => linesOf(hiveLog) };
-}
-
-/** Waits until every process of the list has ended, within a minute. */
-async function ended(/** @type {number[]} */ pids) {
-  const until = Date.now() + 60_000;
-  while (pids.some(alive) && Date.now() < until) await CLOCK.after(100);
-  return pids.filter(alive);
 }
 
 test("the flags of a session widen nothing, and each widening flag is found in either spelling", () => {
@@ -771,10 +760,10 @@ test("a screen is named once the harness has ended, since the search of its prog
   /** @type {boolean[]} */
   const running = [];
   const own = (/** @type {string} */ _, /** @type {() => any[]} */ log) => {
-    running.push(alive(log().find((line) => line.event === "start").ppid));
+    running.push(runs(log().find((line) => line.event === "start").terminal));
     return false;
   };
-  const { ending, screen } = await sitting(t, { mode: "unknown", moved: true, bounds: { stillScreen: 1_500 }, own });
+  const { ending, screen } = await sitting(t, { mode: "unknown", moved: true, bounds: { stillScreen: 1_500 }, own, names: true });
   assert.equal(ending?.ended, "still");
   assert.equal(screen?.kind, "list", "the screen as it stood before the end");
   assert.ok(running.length > 0, "the program was searched");
@@ -834,26 +823,43 @@ test("every wait of a session ends at its bound, and the failure names the step 
     if (seen === null && fs.existsSync(log) && fs.readFileSync(log, "utf8").includes('"event":"start"')) seen = Date.now();
     return { statusLine: null, hive: seen === null ? null : SESSION_CAP };
   };
-  const deaf = await sitting(t, { mode: "spin", deaf: true, read: started, stands: true, bounds: { ending: 1_000 }, loose: new Set() });
+  const deaf = await sitting(t, { mode: "spin", deaf: true, read: started, stands: true, bounds: { ending: 1_000 }, loose: new Set(), names: true });
   const over = Date.now();
   assert.ok(seen !== null, "the guard ended the session once the harness had logged its start");
   assert.match(String(deaf.failed?.message), /^the pseudo-terminal of the harness did not end within 1 s of the end of its input, and was ended by force/, "a pseudo-terminal that does not end at the end of its input is ended by force, and the session throws");
   assert.ok(over - /** @type {number} */ (seen) < 1_000 + 1_000 + 1_000 + 30_000, `the end waited no longer than its bounds after the guard: ${over - /** @type {number} */ (seen)} ms`);
-  const harness = deaf.log().find((line) => line.event === "start")?.pid;
-  assert.ok(Number.isInteger(harness), "the harness had started");
-  assert.deepEqual(await ended([/** @type {number} */ (harness)]), [], "the harness under it ends once its screen is gone");
+  const harness = startedIn(deaf.log());
+  assert.equal(harness.length, 1, "the harness had started");
+  assert.deepEqual(await endedAll(harness), [], "the harness under it ends once its screen is gone");
 });
 
-test("a process that ended after a test saw it running is taken as ended when the test ends it by force, and no other error is", (t) => {
-  // The system's answer is a stand-in, so that no signal goes to a process that was given the id anew.
-  let code = "ESRCH";
-  const kill = t.mock.method(process, "kill", () => {
-    throw Object.assign(new Error(`kill ${code}`), { code, syscall: "kill" });
-  });
-  assert.doesNotThrow(() => killIfRunning(4_242), "the process has ended");
-  assert.deepEqual(kill.mock.calls.map((call) => call.arguments), [[4_242, "SIGKILL"]], "it was sent SIGKILL, once");
-  code = "EPERM";
-  assert.throws(() => killIfRunning(4_242), { code: "EPERM" }, "a process that may not be ended is no process that has ended");
+test("a test ends a process only by its id and its start together, and one that ended meanwhile is taken as ended", async (t) => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => child.kill("SIGKILL"));
+  const over = new Promise((done) => child.once("exit", done));
+  const one = { id: child.pid ?? 0, start: startOf(child.pid ?? 0) };
+  // As of a later process that the system gave the id.
+  const other = { ...one, start: `${BigInt(one.start) + 20_000_000n}` };
+  endIfRunning(other);
+  assert.deepEqual([runs(one), runs(other), await endedAll([one, other], 0)], [true, false, [one]], "the process with another start runs on");
+  for (const unknown of [{ id: one.id }, { id: one.id, start: "" }, { start: one.start }, undefined]) assert.throws(() => endIfRunning(/** @type {any} */ (unknown)), "no id alone is enough");
+  if (process.platform !== "win32") {
+    // The system's answer to the signal is a stand-in, once the process was seen to run.
+    let code = "ESRCH";
+    const kill = t.mock.method(process, "kill", (/** @type {number} */ _, /** @type {unknown} */ signal) => {
+      if (signal !== 0) throw Object.assign(new Error(`kill ${code}`), { code, syscall: "kill" });
+      return true;
+    });
+    assert.doesNotThrow(() => endIfRunning(one), "the process has ended");
+    assert.deepEqual(kill.mock.calls.at(-1)?.arguments, [one.id, "SIGKILL"]);
+    code = "EPERM";
+    assert.throws(() => endIfRunning(one), { code: "EPERM" }, "a process that may not be ended is no process that has ended");
+    kill.mock.restore();
+  }
+  endIfRunning(one);
+  await over;
+  assert.equal(runs(one), false);
+  assert.doesNotThrow(() => endIfRunning(one));
 });
 
 test("a pseudo-terminal that ends only when ended by force leaves the recording loose, since the harness and its hooks under it are not seen to end, and the session throws", async (t) => {
@@ -863,32 +869,31 @@ test("a pseudo-terminal that ends only when ended by force leaves the recording 
   // The harness starts a process of its own that never ends, as a hook that runs on would, and its
   // status line reaches the cap, at which the session closes the input of the pseudo-terminal,
   // which ignores it, and ends it by SIGKILL, which ends it alone.
-  const sat = await sitting(t, { mode: "rising", deaf: true, script: never, cap: 30_000, stands: true, bounds: { ending: 1_000 }, loose });
-  const lines = sat.log();
-  const pids = [lines.find((line) => line.event === "start")?.pid, lines.find((line) => line.event === "sleeper")?.pid];
-  const running = pids.filter((pid) => pid !== undefined && alive(pid));
+  const sat = await sitting(t, { mode: "rising", deaf: true, script: never, cap: 30_000, stands: true, bounds: { ending: 1_000 }, loose, names: true });
+  const ones = startedIn(sat.log());
+  const running = ones.filter(runs);
   try {
-    assert.ok(pids.every((pid) => Number.isInteger(pid)), "the harness had started, and had started its process");
+    assert.equal(ones.length, 2, "the harness had started, and had started its process");
     assert.equal(sat.ending, null, "the session gives no ending");
     assert.match(String(sat.failed?.message), /^the pseudo-terminal of the harness did not end within 1 s of the end of its input, and was ended by force, so the harness and its hooks under it are not seen to end$/);
     assert.deepEqual([...loose], [sat.bench.recording], "the recording is loose, so that the step searches none of it");
     if (process.platform !== "win32") {
       // Windows ends the tree with the stand-in pseudo-terminal, through the job in which Node starts
       // the harness under it (hive-pty ends it by its own job object); elsewhere the tree runs on.
-      assert.ok(running.includes(pids[1]), "the process that the harness started runs on once the session has thrown");
+      assert.ok(running.includes(ones[1]), "the process that the harness started runs on once the session has thrown");
     }
   } finally {
-    for (const pid of pids) if (pid !== undefined && alive(pid)) killIfRunning(pid);
+    ones.forEach(endIfRunning);
   }
-  assert.deepEqual(await ended(/** @type {number[]} */ (pids)), [], "what runs on ends once the test ends it");
+  assert.deepEqual(await endedAll(ones), [], "what runs on ends once the test ends it");
 });
 
 test("a pseudo-terminal that a signal ends which the canary did not send leaves the recording loose, and the session throws; on Windows the job of the system ends the tree with it", async (t) => {
   const never = [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }];
   /** @type {Set<string>} */
   const loose = new Set();
-  /** @type {number[]} */
-  let pids = [];
+  /** @type {import("./fixtures/kill.mjs").One[]} */
+  let ones = [];
   // The harness starts a process of its own that never ends, and once both run, the test ends the
   // pseudo-terminal by SIGKILL, as the out-of-memory killer would, while the session waits for a
   // point that never comes. The guard reads no cost, so that nothing else ends the session.
@@ -896,24 +901,24 @@ test("a pseudo-terminal that a signal ends which the canary did not send leaves 
     const lines = linesOf(path.join(path.dirname(bench.root), "stand-in.jsonl"));
     const start = lines.find((line) => line.event === "start");
     const sleeper = lines.find((line) => line.event === "sleeper");
-    if (pids.length === 0 && start && sleeper) {
-      pids = [start.pid, sleeper.pid, start.ppid];
-      process.kill(start.ppid, "SIGKILL");
+    if (ones.length === 0 && start && sleeper) {
+      ones = [start.process, sleeper.process, start.terminal];
+      endIfRunning(start.terminal);
     }
     return { statusLine: null, hive: null };
   };
-  const sat = await sitting(t, { mode: "rising", script: never, read, loose });
-  const [harness, sleeper] = pids;
-  const running = pids.filter(alive);
+  const sat = await sitting(t, { mode: "rising", script: never, read, loose, names: true });
+  const [harness, sleeper] = ones;
+  const running = ones.filter(runs);
   try {
-    assert.equal(pids.length, 3, "the harness had started, and had started its process, when the test ended the pseudo-terminal");
+    assert.equal(ones.length, 3, "the harness had started, and had started its process, when the test ended the pseudo-terminal");
     if (process.platform === "win32") {
       // The end gives a code and no signal, and the job in which the stand-in, a program of Node,
       // started the harness ends the tree, as the job object of hive-pty would.
       assert.equal(sat.failed, null);
       assert.equal(sat.ending?.ended, "harness", "the session ends as one whose harness ended");
       assert.deepEqual([...loose], []);
-      assert.deepEqual(await ended([harness, sleeper]), [], "the tree under the pseudo-terminal ends with it");
+      assert.deepEqual(await endedAll([harness, sleeper]), [], "the tree under the pseudo-terminal ends with it");
     } else {
       assert.equal(sat.ending, null, "the session gives no ending");
       assert.match(String(sat.failed?.message), /^the pseudo-terminal of the harness was ended by SIGKILL, which the canary did not send, so the harness and its hooks under it are not seen to end$/);
@@ -921,9 +926,9 @@ test("a pseudo-terminal that a signal ends which the canary did not send leaves 
       assert.ok(running.includes(sleeper), "the process that the harness started runs on once the session has thrown");
     }
   } finally {
-    for (const pid of pids) if (alive(pid)) killIfRunning(pid);
+    ones.forEach(endIfRunning);
   }
-  assert.deepEqual(await ended(pids), [], "what runs on ends once the test ends it");
+  assert.deepEqual(await endedAll(ones), [], "what runs on ends once the test ends it");
 });
 
 test("a pseudo-terminal that ends with a code of hive-pty which says that what it started may still run leaves the recording loose, and the session throws", async (t) => {
@@ -934,33 +939,24 @@ test("a pseudo-terminal that ends with a code of hive-pty which says that what i
     // The harness starts a process of its own that never ends, and its status line reaches the cap,
     // at which the session closes the input of the pseudo-terminal, which ends with the code at once
     // and leaves the harness and its process running, as hive-pty does where they did not end in time.
-    const sat = await sitting(t, { mode: "rising", leaves: Number(code), script: never, cap: 30_000, loose });
-    const lines = sat.log();
-    const pids = [lines.find((line) => line.event === "start")?.pid, lines.find((line) => line.event === "sleeper")?.pid];
-    const running = pids.filter((pid) => pid !== undefined && alive(pid));
+    const sat = await sitting(t, { mode: "rising", leaves: Number(code), script: never, cap: 30_000, loose, names: true });
+    const ones = startedIn(sat.log());
+    const running = ones.filter(runs);
     try {
-      assert.ok(pids.every((pid) => Number.isInteger(pid)), `${code}: the harness had started, and had started its process`);
+      assert.equal(ones.length, 2, `${code}: the harness had started, and had started its process`);
       assert.equal(sat.ending, null, `${code}: the session gives no ending`);
       assert.equal(String(sat.failed?.message), `the pseudo-terminal of the harness ended with ${code}, the code of hive-pty where ${said}, so the harness and its hooks under it are not seen to end`);
       assert.deepEqual([...loose], [sat.bench.recording], `${code}: the recording is loose, so that the step searches none of it`);
       if (process.platform !== "win32") {
         // Windows ends the tree with the stand-in, through the job in which Node starts the harness
         // under it; elsewhere the tree runs on.
-        assert.ok(running.includes(pids[1]), `${code}: the process that the harness started runs on once the session has thrown`);
+        assert.ok(running.includes(ones[1]), `${code}: the process that the harness started runs on once the session has thrown`);
       }
     } finally {
-      // The stand-in starts the harness as the leader of a group of its own, which holds the
-      // harness's process and any call of its status line.
-      if (process.platform !== "win32" && Number.isInteger(pids[0]) && /** @type {number} */ (pids[0]) > 1) {
-        try {
-          process.kill(-pids[0], "SIGKILL");
-        } catch {
-          // The group has ended.
-        }
-      }
-      for (const pid of pids) if (pid !== undefined && alive(pid)) killIfRunning(pid);
+      // A call of the status line that the harness still waited for ends by itself.
+      ones.forEach(endIfRunning);
     }
-    assert.deepEqual(await ended(/** @type {number[]} */ (pids)), [], `${code}: what runs on ends once the test ends it`);
+    assert.deepEqual(await endedAll(ones), [], `${code}: what runs on ends once the test ends it`);
   }
   assert.deepEqual(Object.keys(UNSEEN_ENDS), ["3", "101"], "LATE and PANICKED of hive-pty");
 });
@@ -981,21 +977,21 @@ test("a harness that ends by itself with a code of hive-pty which says that what
 
 test("the guard ends a session that reaches its cap, with every process that it started", async (t) => {
   const never = [{ name: "read", keys: "Read it.\r", until: "NeverAPoint", points: [] }];
-  const rising = await sitting(t, { mode: "rising", script: never, cap: 30_000 });
+  const rising = await sitting(t, { mode: "rising", script: never, cap: 30_000, names: true });
   assert.equal(rising.ending.ended, "cap", "the cost that the status line reports reached the cap");
   assert.ok(["start", "read"].includes(String(rising.ending.step)));
   const status = linesOf(path.join(rising.bench.recording, "status-line.jsonl"));
   assert.ok(status.length >= 3 && status.at(-1).cost.total_cost_usd >= 0.03);
   const started = rising.log();
-  const pids = [started.find((line) => line.event === "start")?.pid, started.find((line) => line.event === "sleeper")?.pid];
-  assert.ok(pids.every((pid) => Number.isInteger(pid)), "the harness started a process of its own");
-  assert.deepEqual(await ended(pids), [], "the harness and the process that it started have ended");
+  const ones = startedIn(started);
+  assert.equal(ones.length, 2, "the harness started a process of its own");
+  assert.deepEqual(await endedAll(ones), [], "the harness and the process that it started have ended");
   const held = started.findIndex((line) => line.event === "held");
   if (process.platform === "win32") {
     assert.ok(held >= 0, "the harness starts nothing more before its tree is ended, or a program that Git Bash was starting holds the stand-in for ever: look at endOnceHeld in fixtures/stand-in/pty.mjs");
     assert.deepEqual(started.slice(held + 1), [], "a harness that holds starts nothing: look at ran in fixtures/stand-in/harness.mjs");
   } else assert.equal(held, -1, "the end of a group of processes needs no hold");
-  const hive = await sitting(t, { mode: "ready", script: never, cap: 30_000, read: async () => ({ statusLine: null, hive: 30_000 }) });
+  const hive = await sitting(t, { mode: "ready", script: never, cap: 30_000, read: async () => ({ statusLine: null, hive: 30_000 }), names: true });
   assert.equal(hive.ending.ended, "cap", "the cost that Hive filed reached the cap");
-  assert.deepEqual(await ended([hive.log().find((line) => line.event === "start")?.pid]), []);
+  assert.deepEqual(await endedAll(startedIn(hive.log())), []);
 });

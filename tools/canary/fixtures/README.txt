@@ -9,7 +9,8 @@ harness shows. Its `launching.mjs` stands in for what Hive does to a session tha
 the process of a test or behind the stand-in of Hive's daemon, and `start.mjs` says the start of a
 process as Hive writes it into its record of a session. `cost/` holds answers of `GET
 /v1/cost?by=project` in the form of the API, and what `hive import check` prints, as the session
-step reads them. `kill.mjs` is no stand-in: it ends a process that a test may have left running.
+step reads them. `kill.mjs` is no stand-in: it looks for a process that a stand-in named, and ends one
+that a test may have left running, by its id and its start together.
 
 `shapes/` holds an invented adapter for the step of the shapes. Its folders `hooks/`,
 `transcripts/` and `telemetry/` stand for the adapter's folders of fixtures, with a folder
