@@ -35,6 +35,14 @@ enum Command {
         passes: bool,
         late: bool,
     },
+    Retitle {
+        asker: usize,
+        title: u8,
+    },
+    Untick {
+        asker: usize,
+        line: u8,
+    },
 }
 
 const LINES: u8 = 6;
@@ -79,6 +87,8 @@ fn command() -> impl Strategy<Value = Command> {
         2 => (1..=LINES, 8..=9_u8, any::<bool>(), late).prop_map(
             |(line, command, passes, late)| Command::Script { line, command, passes, late }
         ),
+        1 => (0..9_usize, 1..4_u8).prop_map(|(asker, title)| Command::Retitle { asker, title }),
+        1 => (0..3_usize, 1..=2_u8).prop_map(|(asker, line)| Command::Untick { asker, line }),
     ]
 }
 
@@ -156,6 +166,22 @@ fn send<'a>(
             let wrote = world::ticked_at(held, &asker, (*line, evidence, judged), clock);
             (Some(asker), wrote.ok().flatten())
         }
+        Command::Retitle {
+            asker: number,
+            title,
+        } => {
+            let asker = asker(world, *number);
+            let wrote = world::retitled(held, &asker, world::body(*title), clock);
+            (Some(asker), wrote.ok().flatten())
+        }
+        Command::Untick {
+            asker: number,
+            line,
+        } => {
+            let asker = asker(world, *number);
+            let wrote = world::unticked(held, &asker, *line, clock);
+            (Some(asker), wrote.ok().flatten())
+        }
         Command::Script {
             line,
             command,
@@ -228,8 +254,25 @@ proptest! {
                 !late || wrote.is_none() || before.reopened_at.is_none(),
                 "what was judged before the way back from done ticks nothing"
             );
-            log.extend(wrote);
+            let of_taken = match command {
+                Command::Tick { line, .. } | Command::Script { line, .. } => {
+                    before.taken.contains_key(&line_id(*line))
+                }
+                _ => false,
+            };
+            prop_assert!(
+                !late || wrote.is_none() || !of_taken,
+                "what was judged before the person took a tick back does not tick the line again"
+            );
+            let (wrote, event) = (wrote.is_some(), wrote);
+            log.extend(event);
             let by_person = matches!(asker, Some(Asker::Person(_)));
+            prop_assert!(
+                by_person
+                    || held.task.title == before.task.title
+                    || !matches!(before.titled_by, Some(Actor::Person { .. })),
+                "a title of the person is changed by the person alone"
+            );
 
             prop_assert_eq!(held.task.contradictions(), []);
             let reopened = before.task.status == TaskStatus::Done
@@ -241,9 +284,15 @@ proptest! {
                 let earlier = before.task.checklist.iter().find(|old| old.id == line.id);
                 if let Some(earlier) = earlier {
                     prop_assert_eq!(earlier.spec(), line.spec(), "a line keeps its words");
+                    let taken_back = by_person
+                        && matches!(command, Command::Untick { line: of, .. } if line_id(*of) == line.id);
                     prop_assert!(
-                        if reopened { line.check.is_none() } else { earlier.check.is_none() || earlier.check == line.check },
-                        "a tick stays until a task that was done is taken up again"
+                        if reopened || (taken_back && wrote) {
+                            line.check.is_none()
+                        } else {
+                            earlier.check.is_none() || earlier.check == line.check
+                        },
+                        "a tick stays until the person takes it back or a done task is taken up again"
                     );
                 } else {
                     prop_assert!(!before.lines.contains_key(&line.id), "an id is used once");

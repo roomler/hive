@@ -743,6 +743,22 @@ fn a_line_frees_a_pair_once_and_never_one_of_an_owner() {
         assert_eq!(proved(&lead), Some(time(second)));
     }
 
+    // A tick that the person took back frees nobody, and the next one is the first of its line.
+    let mut back = log(1);
+    let of_the_script = back.ticked(2, (task, 2), None, passed());
+    assert_eq!(proved(&back), Some(time(2)));
+    let unchecked = task::ItemUnchecked {
+        task,
+        item: item(2).id,
+        tick: of_the_script,
+    };
+    back.write_by(3, of_run(1), by_person(), unchecked.into());
+    assert_eq!(proved(&back), None);
+    for second in [4, 5] {
+        back.ticked(second, (task, 2), None, passed());
+        assert_eq!(proved(&back), Some(time(4)));
+    }
+
     // The worker wrote the lines of its own task, and the lead takes the task to itself before they tick.
     let mut own = log(2);
     own.ticked(2, (task, 3), of(3), reviewed());
@@ -822,6 +838,83 @@ fn a_verifier_below_the_owner_of_the_task_frees_nobody() {
     }
 }
 
+/// A tick that the person took back counts no more and is not read as an earlier one, whatever the
+/// order in which the events came, and one given after it stands. An event that names the tick with
+/// another line takes nothing back. The latest title stands, with who gave it.
+#[test]
+fn a_tick_is_taken_back_by_its_id_and_the_latest_title_stands() {
+    let mut log = Log::default();
+    let task = hive_task(1);
+    log.hive_task(1, of_run(1), task, Some(agent(1)));
+    let kept = |log: &Log| log.tasks().kept(task).expect("the task");
+    let first = log.ticked(2, (task, 1), by_person(), Evidence::Person {});
+    let second = log.ticked(6, (task, 1), by_person(), Evidence::Person {});
+    assert_eq!(kept(&log).ticks, [(item(1).id, first)].into());
+    let take_back = |log: &mut Log, line, tick| {
+        let unchecked = task::ItemUnchecked {
+            task,
+            item: item(line).id,
+            tick,
+        };
+        log.write_by(5, of_run(1), by_person(), unchecked.into());
+    };
+    take_back(&mut log, 2, first);
+    assert_eq!(kept(&log).ticks, [(item(1).id, first)].into());
+    take_back(&mut log, 1, first);
+    let again = kept(&log);
+    assert_eq!(again.ticks, [(item(1).id, second)].into());
+    let record = again.state.record.expect("its record");
+    assert_eq!(
+        record.checklist[0].check.as_ref().map(|c| c.at),
+        Some(time(6))
+    );
+    take_back(&mut log, 1, second);
+    let open = kept(&log);
+    assert_eq!((open.ticks.len(), open.earlier.len()), (0, 0));
+    assert_eq!(open.taken.get(&item(1).id), Some(&time(5)));
+    assert_eq!(open.state.record.expect("its record").progress(), (0, 1));
+
+    let made = kept(&log);
+    assert_eq!(made.titled_by, None);
+    for (second, digit) in [(9, 'e'), (8, 'd')] {
+        let title = title(digit);
+        let retitled = task::Retitled { task, title };
+        log.write_by(second, of_run(1), by_person(), retitled.into());
+    }
+    let named = kept(&log);
+    assert_eq!(named.titled_by, by_person());
+    assert_eq!(named.written_at, time(9));
+    assert_eq!(
+        named.state.changed_at,
+        time(1),
+        "a title is no change of its work"
+    );
+    let record = named.state.record.expect("its record");
+    assert_eq!(record.title, Some(title('e')));
+}
+
+/// A tick that was taken back is none that the line had when its task was done. Of the times at which ticks of
+/// a line were taken back the last counts, whatever the order in which they came.
+#[test]
+fn a_tick_that_was_taken_back_is_no_earlier_one_and_the_last_time_stands() {
+    let mut log = Log::default();
+    let task = hive_task(1);
+    log.hive_task(1, of_run(1), task, Some(agent(1)));
+    let one = log.ticked(2, (task, 1), by_person(), Evidence::Person {});
+    let two = log.ticked(4, (task, 1), by_person(), Evidence::Person {});
+    for (second, tick) in [(5, two), (3, one)] {
+        let item = item(1).id;
+        let unchecked = task::ItemUnchecked { task, item, tick };
+        log.write_by(second, of_run(1), by_person(), unchecked.into());
+    }
+    log.moved(6, in_session(1, 1, 1), task, TaskStatus::Done);
+    log.moved(7, in_session(1, 1, 1), task, TaskStatus::Doing);
+    let kept = log.tasks().kept(task).expect("the task");
+    assert_eq!(kept.reopened_at, Some(time(7)));
+    assert!(kept.earlier.is_empty());
+    assert_eq!(kept.taken, [(item(1).id, time(5))].into());
+}
+
 /// What a decision needs beside the record: every agent that owned the task, also one that gave it
 /// away, and every line that it had with the one who wrote it, also a line that is gone. A change
 /// that names a line again does not make its sender the one who wrote it. One that gives it other
@@ -881,10 +974,31 @@ fn a_task_keeps_its_owners_and_who_wrote_each_line() {
 }
 
 /// A change in what the projection computes raises its version, so that a state kept under another
-/// one is made again. The third counts the ticks since a task was taken back from `done`.
+/// one is made again. The fourth reads the titles that a task was given and the ticks that were taken back,
+/// and holds every event of a task by its id.
 #[test]
-fn the_projection_of_tasks_has_its_third_version() {
-    assert_eq!(Tasks::default().version(), 3);
+fn the_projection_of_tasks_has_its_fourth_version() {
+    assert_eq!(Tasks::default().version(), 4);
+}
+
+/// The latest event of a task is named, of whatever kind it is, and the time of each of its events is
+/// known by the id. An event of another task is none of it.
+#[test]
+fn a_task_names_its_latest_event_and_tells_the_time_of_each() {
+    let mut log = Log::default();
+    let (task, other) = (hive_task(1), hive_task(2));
+    log.hive_task(1, of_run(1), task, Some(agent(1)));
+    log.hive_task(6, of_run(1), other, None);
+    let tick = log.ticked(5, (task, 1), by_person(), Evidence::Person {});
+    let earlier = log.failed(4, (task, 1), 2);
+    let tasks = log.tasks();
+    let kept = tasks.kept(task).expect("the task");
+    assert_eq!((kept.last, kept.written_at), (tick, time(5)));
+    assert_eq!(tasks.written(task, tick), Some(time(5)));
+    assert_eq!(tasks.written(task, earlier), Some(time(4)));
+    assert_eq!(tasks.written(other, tick), None);
+    let last = tasks.kept(other).expect("the other task").last;
+    assert_eq!(tasks.written(other, last), Some(time(6)));
 }
 
 #[test]
@@ -1014,7 +1128,8 @@ fn the_counts_of_a_card_read_the_tasks_of_that_card_alone() {
 
 /// The log of the tests of an event that comes again: two tasks of Hive in two runs, one of which
 /// changes in both, and one mirrored from the list of a harness, each made and changed more than
-/// once, with a checklist and with owners, and with ticks and failures of their lines.
+/// once, with a checklist and with owners, and with ticks and failures of their lines. Two ticks were
+/// taken back, and the two tasks of Hive were given another title.
 fn many() -> Vec<Value> {
     let mut log = Log::default();
     log.hive_task(10, of_run(1), hive_task(1), Some(agent(1)));
@@ -1040,8 +1155,21 @@ fn many() -> Vec<Value> {
         log.write(second, of_run(1), data.into());
     }
     for (second, task, line) in [(27, 1, 1), (28, 1, 2), (29, 2, 1)] {
-        log.ticked(second, (hive_task(task), line), None, passed());
+        let tick = log.ticked(second, (hive_task(task), line), None, passed());
         log.failed(second - 4, (hive_task(task), line), 1);
+        if (task, line) != (1, 1) {
+            let unchecked = task::ItemUnchecked {
+                task: hive_task(task),
+                item: item(line).id,
+                tick,
+            };
+            log.write_by(second + 3, of_run(1), by_person(), unchecked.into());
+            let retitled = task::Retitled {
+                task: hive_task(task),
+                title: title('b'),
+            };
+            log.write_by(second + 5, of_run(1), by_person(), retitled.into());
+        }
     }
     let read = |text: &String| serde_json::from_str(text).expect("a text of the log is JSON");
     log.texts.iter().map(read).collect()
@@ -1164,9 +1292,9 @@ proptest! {
     fn a_task_whose_events_come_again_stands_as_a_rebuild_gives_it(
         drawn in proptest::collection::vec(
             (
-                0..21_usize,
-                0..21_usize,
-                0..21_usize,
+                0..25_usize,
+                0..25_usize,
+                0..25_usize,
                 0..60_i64,
                 any::<bool>(),
                 proptest::bool::weighted(0.1),

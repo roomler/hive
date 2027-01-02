@@ -1,9 +1,10 @@
 //! The projection of tasks: each task of a run with its status and its owner, the counts that a
 //! card shows, and the list of the API (`docs/concepts/task-and-checklist.md`).
 //!
-//! It reads the events that make and move a task, `task.created` of each version and
-//! `task.updated`, and those that tick a line of its checklist or say that the script of a line
-//! failed, `task.item_checked` and `task.check_failed`, whoever wrote them: a task that Hive keeps,
+//! It reads the events that make, move and name a task, `task.created` of each version,
+//! `task.updated` and `task.retitled`, and those that tick a line of its checklist, take a tick back
+//! or say that the script of a line failed, `task.item_checked`, `task.item_unchecked` and
+//! `task.check_failed`, whoever wrote them: a task that Hive keeps,
 //! and a task mirrored from a harness's own list, which names the harness's id of it (`harness_id`)
 //! and sits in the session whose list holds it. Of each task it keeps these events, and from them
 //! its run, its session, its owner, its status, its checklist with the check of each line, and the
@@ -44,6 +45,12 @@
 //! is given with every agent that ever owned it, every line that it ever had with the actor who
 //! wrote it, and how often the script of a line failed.
 //!
+//! A tick that was taken back never counts, and neither does it stay to be read: the event that takes
+//! it back names it by its id, so a later tick of the line stands, whatever the order in which the
+//! two came. The title of a task is that of its latest `task.retitled`, or of its creation. Every event
+//! of a task is held by its id, so that a command can name the one that its sender read last
+//! ([`Kept::last`]) and a tick the one that it judged ([`Tasks::written`]).
+//!
 //! An event of these kinds that this build cannot read, such as one of a version that a later build
 //! writes, names no task that this build can read, and is left out.
 
@@ -53,7 +60,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::actor::Actor;
-use hive_core::event::{Data, ReadEvent, task};
+use hive_core::body::BodyRef;
+use hive_core::event::{Data, EventId, ReadEvent, task};
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId};
 use hive_core::task::{
     Check, Checker, ChecklistItem, ChecklistItemId, ChecklistItemSpec, Evidence, Task, TaskFields,
@@ -70,6 +78,8 @@ pub const KINDS: &[&str] = &[
     "task.updated",
     "task.item_checked",
     "task.check_failed",
+    "task.retitled",
+    "task.item_unchecked",
 ];
 
 /// The counts of the tasks of a run or of an agent, as a card shows them.
@@ -128,6 +138,8 @@ pub struct Kept {
     /// The time of its latest event of any kind, a tick and a failure among them. What is written
     /// at a later time stands after everything that the task has.
     pub written_at: Timestamp,
+    /// Its latest event of any kind, which a client names to say what it read.
+    pub last: EventId,
     /// Every agent that owned the task at any time, the one of now among them.
     pub owners: BTreeSet<AgentId>,
     /// Every line that its checklist held at any time, those of now among them, each with the actor
@@ -137,6 +149,12 @@ pub struct Kept {
     /// When it was last taken back from `done`, or `None` where it never was. What was judged
     /// before says nothing of the work since.
     pub reopened_at: Option<Timestamp>,
+    /// Who gave the title that stands, or `None` where Hive did or no creation is held.
+    pub titled_by: Option<Actor>,
+    /// The event that ticked each line that holds a check.
+    pub ticks: BTreeMap<ChecklistItemId, EventId>,
+    /// When a tick of each line was last taken back.
+    pub taken: BTreeMap<ChecklistItemId, Timestamp>,
     /// For a task that was taken back from `done`: the lines that were ticked before, each with the
     /// tick that it had then. None of them counts any more.
     pub earlier: BTreeMap<ChecklistItemId, Check>,
@@ -183,9 +201,15 @@ struct Moved {
 struct Facts {
     creations: BTreeMap<At, Made>,
     changes: BTreeMap<At, Moved>,
-    /// The ticks, each with its line and the check that it fills in.
-    ticks: BTreeMap<At, (ChecklistItemId, Check)>,
+    /// The titles that it was given after its creation, each with who gave it.
+    titles: BTreeMap<At, (BodyRef, Option<Actor>)>,
+    /// The ticks, each with its line, its event and the check that it fills in.
+    ticks: BTreeMap<At, (ChecklistItemId, EventId, Check)>,
+    /// The ticks that were taken back, each with its line and its event.
+    taken: BTreeMap<At, (ChecklistItemId, EventId)>,
     failures: BTreeMap<At, task::CheckFailed>,
+    /// Every event of the task.
+    events: BTreeMap<At, EventId>,
 }
 
 impl Facts {
@@ -222,39 +246,48 @@ impl Facts {
             .map(|((at, _), _)| *at)
     }
 
-    /// The time of the latest event of any kind.
-    fn written_at(&self) -> Option<Timestamp> {
-        let last = [
-            self.creations.last_key_value().map(|(at, _)| at.0),
-            self.changes.last_key_value().map(|(at, _)| at.0),
-            self.ticks.last_key_value().map(|(at, _)| at.0),
-            self.failures.last_key_value().map(|(at, _)| at.0),
-        ];
-        last.into_iter().flatten().max()
+    /// The latest event of any kind, with its time.
+    fn last(&self) -> Option<(Timestamp, EventId)> {
+        let ((at, _), event) = self.events.last_key_value()?;
+        Some((*at, *event))
     }
 
-    /// The check of a line: its earliest tick of the kind that the line names, or its earliest, of
+    /// The ticks that were not taken back, each with its line, in their order.
+    fn standing_ticks(&self) -> impl Iterator<Item = (At, ChecklistItemId, (EventId, &Check))> {
+        let ticks = self.ticks.iter();
+        ticks
+            .filter(|(_, (line, tick, _))| !self.taken.values().any(|of| *of == (*line, *tick)))
+            .map(|(at, (line, tick, check))| (*at, *line, (*tick, check)))
+    }
+
+    /// The tick of a line: its earliest one of the kind that the line names, or its earliest, of
     /// those that came after the task was last taken back from `done`.
-    fn check(&self, line: &ChecklistItemSpec, reopened: Option<At>) -> Option<Check> {
+    fn tick(&self, line: &ChecklistItemSpec, reopened: Option<At>) -> Option<(EventId, &Check)> {
         let ticks = || {
-            let ticks = self.ticks.iter();
-            ticks
-                .filter(|(at, (id, _))| *id == line.id && Some(**at) > reopened)
-                .map(|(_, (_, check))| check)
+            self.standing_ticks()
+                .filter(|(at, id, _)| *id == line.id && Some(*at) > reopened)
+                .map(|(_, _, tick)| tick)
         };
         ticks()
-            .find(|check| gives(&line.by, &check.evidence))
+            .find(|(_, check)| gives(&line.by, &check.evidence))
             .or_else(|| ticks().next())
-            .cloned()
+    }
+
+    /// The event that ticked each line that holds a check.
+    fn ticks(&self, reopened: Option<At>) -> BTreeMap<ChecklistItemId, EventId> {
+        let made = self.made().map(|(_, made)| &made.data.checklist);
+        let lines = self.checklist().or(made).into_iter().flatten();
+        lines
+            .filter_map(|line| Some((line.id, self.tick(line, reopened)?.0)))
+            .collect()
     }
 
     /// The tick that each line had when the task was last done, where it was taken back since: the
     /// latest one that came before.
     fn earlier(&self, reopened: Option<At>) -> BTreeMap<ChecklistItemId, Check> {
-        let ticks = self.ticks.iter();
-        ticks
-            .take_while(|(at, _)| Some(**at) <= reopened)
-            .map(|(_, tick)| tick.clone())
+        self.standing_ticks()
+            .take_while(|(at, ..)| Some(*at) <= reopened)
+            .map(|(_, line, (_, check))| (line, check.clone()))
             .collect()
     }
 
@@ -264,6 +297,16 @@ impl Facts {
         let mut given = self.changes.range(..=*at);
         made.any(|(_, made)| made.data.owner == Some(agent))
             || given.any(|(_, change)| change.owner == Some(agent))
+    }
+
+    /// The title that stands, with who gave it: the latest, or that of the creation.
+    fn title(&self) -> Option<(Option<&BodyRef>, &Option<Actor>)> {
+        let given = self.titles.values().next_back();
+        let given = given.map(|(title, actor)| (Some(title), actor));
+        given.or_else(|| {
+            let (_, made) = self.made()?;
+            Some((made.data.title.as_ref(), &made.actor))
+        })
     }
 
     /// Every agent that owned the task at any time.
@@ -327,7 +370,7 @@ impl Facts {
             _ => false,
         };
         let mut ticked = BTreeSet::new();
-        let ticks = self.ticks.iter().filter(|(at, (line, check))| {
+        let ticks = self.standing_ticks().filter(|(at, line, (_, check))| {
             let fits = self.checker(*line);
             if !fits.is_some_and(|by| gives(by, &check.evidence)) {
                 return false;
@@ -347,7 +390,7 @@ impl Facts {
             outside && first && !of_an_owner(line, at)
         });
         // In the order of the ticks, or the first of a line would not be known.
-        ticks.map(|(at, _)| *at).max()
+        ticks.map(|(at, ..)| at).max()
     }
 
     /// The failures of the scripts, by their lines.
@@ -369,8 +412,11 @@ impl Facts {
     fn take_back(&mut self, id: Uuid) {
         self.creations.retain(|(_, held), _| *held != id);
         self.changes.retain(|(_, held), _| *held != id);
+        self.titles.retain(|(_, held), _| *held != id);
         self.ticks.retain(|(_, held), _| *held != id);
+        self.taken.retain(|(_, held), _| *held != id);
         self.failures.retain(|(_, held), _| *held != id);
+        self.events.retain(|(_, held), _| *held != id);
     }
 
     /// The run of the task: of its creation, or of its earliest change where none came.
@@ -411,13 +457,16 @@ impl Facts {
             Task::new(TaskFields {
                 id,
                 run,
-                title: made.data.title.clone(),
+                title: self.title().and_then(|(title, _)| title.cloned()),
                 description: made.data.description.clone(),
                 owner,
                 status,
                 checklist: checklist
                     .iter()
-                    .map(|spec| ChecklistItem::new(spec.clone(), self.check(spec, reopened)))
+                    .map(|spec| {
+                        let check = self.tick(spec, reopened).map(|(_, check)| check.clone());
+                        ChecklistItem::new(spec.clone(), check)
+                    })
                     .collect(),
                 ticket: made.data.ticket.clone(),
                 harness_id: harness_id.clone(),
@@ -441,11 +490,18 @@ impl Facts {
     fn kept(&self, id: TaskId) -> Option<Kept> {
         let state = self.state(id)?;
         let reopened = self.reopened();
+        let (written_at, last) = self.last()?;
         Some(Kept {
-            written_at: self.written_at().unwrap_or(state.changed_at),
+            written_at,
+            last,
             owners: self.owners(),
             lines: self.lines(),
             reopened_at: reopened.map(|(at, _)| at),
+            titled_by: self.title().and_then(|(_, actor)| actor.clone()),
+            ticks: self.ticks(reopened),
+            taken: (self.taken.iter())
+                .map(|((at, _), (line, _))| (*line, *at))
+                .collect(),
             earlier: self.earlier(reopened),
             failed: self.failed(),
             state,
@@ -571,9 +627,10 @@ impl Tasks {
     /// a script or by a verifier, where nobody wrote the line who owned the task by then. The verifier is
     /// none of the two, and it does not stand below the owner of the task, who could have it say what it
     /// likes; where `lead` does not say who started an agent on the way up, it frees nobody. A line
-    /// that ticks again after its task was taken back from `done` is no first one. The tick is given by
-    /// the time and the id of its event. A tick of before the task was taken back is one as well, as it
-    /// was given then, and so is one of before the task went to somebody else.
+    /// that ticks again after its task was taken back from `done` is no first one, and a tick
+    /// that the person took back is none at all. The tick is given by the time and the id of its event. A
+    /// tick of before the task was taken back from `done` is one as well, as it was given then, and so is
+    /// one of before the task went to somebody else.
     pub fn proved(
         &self,
         run: RunId,
@@ -584,6 +641,13 @@ impl Tasks {
         tasks
             .filter_map(|id| self.tasks.get(id)?.proved(pair, &lead))
             .max()
+    }
+
+    /// The time of an event of a task, by the id of the event, or `None` where the projection holds
+    /// none of this id for the task.
+    pub fn written(&self, task: TaskId, event: EventId) -> Option<Timestamp> {
+        let mut events = self.tasks.get(&task)?.events.iter();
+        events.find(|(_, id)| **id == event).map(|((at, _), _)| *at)
     }
 
     /// One task with what a decision about it needs, where the projection holds an event of it.
@@ -613,7 +677,7 @@ impl Projection for Tasks {
     }
 
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn reads(&self) -> Reads {
@@ -630,6 +694,8 @@ impl Projection for Tasks {
             Data::TaskUpdated(updated) => updated.task,
             Data::TaskItemChecked(checked) => checked.task,
             Data::TaskCheckFailed(failed) => failed.task,
+            Data::TaskRetitled(retitled) => retitled.task,
+            Data::TaskItemUnchecked(unchecked) => unchecked.task,
             _ => return,
         };
         let before = self.filed(id);
@@ -657,14 +723,23 @@ impl Projection for Tasks {
             // An event that was read holds the rules of its check, so the check is made.
             Data::TaskItemChecked(checked) => {
                 if let Ok(check) = checked.check_of(event) {
-                    facts.ticks.insert(at, (checked.item, check));
+                    facts.ticks.insert(at, (checked.item, event.id, check));
                 }
+            }
+            Data::TaskRetitled(retitled) => {
+                let title = (retitled.title.clone(), event.actor.clone());
+                facts.titles.insert(at, title);
+            }
+            Data::TaskItemUnchecked(unchecked) => {
+                let taken = (unchecked.item, unchecked.tick);
+                facts.taken.insert(at, taken);
             }
             Data::TaskCheckFailed(failed) => {
                 facts.failures.insert(at, failed.clone());
             }
             _ => {}
         }
+        facts.events.insert(at, event.id);
         self.of_event.insert(at.1, id);
         self.file(id, before);
     }
