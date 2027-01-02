@@ -11,6 +11,7 @@
 //! | `control_request` `can_use_tool` | `permission.requested` of the call that waits, at the agent and the turn of that call | derived from the `tool_use_id` |
 //! | `system` `permission_denied` | `permission.decided` as `deny` and `tool.finished` as `refused`, as `PermissionDenied` writes them | derived from the `tool_use_id` |
 //! | `command_lifecycle` with the `state` `started`, of a prompt that Hive gave the session ([`begun`]) | `session.prompt_reached` | derived from the `command_uuid`, which is the id that Hive gave the prompt |
+//! | `system` `task_notification` with the status `stopped`, or `task_updated` with `killed`, of a worker | `agent.finished` of that worker as `stopped`: an interrupt kills it, and no hook tells its end | derived from the worker's id, as `SubagentStop` derives it |
 //! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
 //! One event comes of no line. The harness writes none when a call that waited may run, so the control
@@ -35,6 +36,11 @@
 //! whichever source comes second opens nothing. A request of the hook that names no call is
 //! never joined to a call by its tool or its turn: until the hooks key it, a session whose hook
 //! comes first shows two requests for one call, of which the stream's is the one answered.
+//!
+//! The line that tells that a piece of work was stopped names it by an id alone, and not whether it was a worker
+//! or a command. The line of its start does (`task_started`), so the reader of a session keeps the ids of the
+//! workers that began in it ([`task`]) and gives the end of those alone ([`observe_stopped`]). A worker that came
+//! to its own end is the hook's. The forms of these lines are those of live sessions of 2.1.354.
 //!
 //! Only `init` names the version of the harness. Every other line has the version that the reader
 //! states beside it ([`hive_adapter::Input::stated`]): the version that the session's own `init`
@@ -102,8 +108,8 @@ use hive_core::account::Limit;
 use hive_core::clock::draw;
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
-    session, tool,
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
+    permission, session, tool,
 };
 use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, ReportedName, SessionId, TurnId};
 use hive_core::placement::DialSetting;
@@ -856,6 +862,96 @@ pub fn observe_allowed(
             &mut observed,
         );
     }
+    let seen = Seen::new(place.tree.session, session.clone(), None);
+    observed.with_seen(vec![seen])
+}
+
+/// What a line says of a piece of work that the harness runs beside the main thread, by the harness's id of it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Task {
+    /// A worker of the session began. The hooks name it by the same id.
+    Worker(ExternalId),
+    /// It was stopped before it was done, as by an interrupt. The line does not say what it was.
+    Stopped(ExternalId),
+}
+
+/// What a line of the stream of `session` says of such a piece of work, or `None` where it says nothing of one,
+/// or not that a worker began or that something was stopped.
+pub fn task(line: &[u8], session: &ExternalId) -> Option<Task> {
+    /// The keys that are read of such a line.
+    #[derive(Deserialize)]
+    struct Told {
+        r#type: String,
+        subtype: String,
+        session_id: Option<String>,
+        task_id: String,
+        task_type: Option<String>,
+        status: Option<String>,
+        patch: Option<Patch>,
+    }
+    /// What changed of the work.
+    #[derive(Deserialize)]
+    struct Patch {
+        status: Option<String>,
+    }
+    let told: Told = serde_json::from_slice(&whole(line)).ok()?;
+    let another = (told.session_id.as_deref()).is_some_and(|named| named != session.as_str());
+    if told.r#type != "system" || another {
+        return None;
+    }
+    let id = ExternalId::from_reported(&told.task_id).ok()?;
+    let changed = told.patch.and_then(|patch| patch.status);
+    match told.subtype.as_str() {
+        "task_started" if told.task_type.as_deref() == Some("local_agent") => {
+            Some(Task::Worker(id))
+        }
+        "task_notification" if told.status.as_deref() == Some("stopped") => Some(Task::Stopped(id)),
+        "task_updated" if changed.as_deref() == Some("killed") => Some(Task::Stopped(id)),
+        _ => None,
+    }
+}
+
+/// The end of the worker `worker` of the launched session `session`, which the line of `input` tells
+/// ([`Task::Stopped`]).
+pub fn observe_stopped(
+    declaration: &Declaration,
+    input: Input<'_>,
+    session: &ExternalId,
+    worker: &ExternalId,
+    cx: &Cx<'_>,
+) -> Observed {
+    let tree = cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    });
+    let mut observed = Observed::default();
+    token(declaration, input.stated.cloned(), &mut observed);
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        cx,
+    };
+    let id = place.keyed::<agent::Finished>(worker);
+    // The line does not say who stopped it: the person, a rule of Hive's or the agent itself.
+    let finished = agent::Finished::stopped_by_unknown(agent::Worker {
+        session: place.tree.session,
+        harness_id: worker.clone(),
+    });
+    let agent = AgentId::worker(place.tree.session, worker);
+    let fields = place.fields(id, finished.into(), agent, None);
+    // As the hooks write it: the worker is hosted in the session and is not the agent of it.
+    write(
+        &mut observed,
+        EventFields {
+            session: None,
+            ..fields
+        },
+    );
     let seen = Seen::new(place.tree.session, session.clone(), None);
     observed.with_seen(vec![seen])
 }

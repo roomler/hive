@@ -48,6 +48,7 @@ use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::{DENIED, QUESTION_TOOL};
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::cost::{MAX_EXACT, Money};
+use hive_core::event::agent::StoppedBy;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
 use hive_core::event::{Data, Event, EventId, EventKey, KindName, Source, permission};
@@ -57,7 +58,7 @@ use hive_core::id::{
 use hive_core::name::RoleName;
 use hive_core::place::System;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
-use hive_core::spine::EndCause;
+use hive_core::spine::{AgentOutcome, EndCause};
 use hive_core::strategy::config;
 use hive_core::time::Timestamp;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
@@ -3919,6 +3920,115 @@ fn the_lines_of_a_launched_session_reach_its_sink_with_the_token_of_its_version(
     assert_eq!(ended.events, []);
 }
 
+/// An interrupt kills the workers of a session and their commands, and no hook tells it. The end of each worker is
+/// told once, under the id that the hook of its stop would give it, and no end of a command is told as one of a
+/// worker: the line of the end does not say which it was. A session that is taken up is read again from its
+/// beginning and tells the same.
+#[test]
+fn a_worker_that_an_interrupt_killed_ends_by_the_stream() {
+    let task = |subtype: &str, id: &str, own: Value| {
+        let mut line = json!({
+            "type": "system", "subtype": subtype, "task_id": id, "tool_use_id": "toolu_1",
+            "uuid": "0b8f6f0e-3a5c-4d7e-9f10-2c4b6a8d0e12", "session_id": NEW,
+        });
+        for (key, value) in own.as_object().unwrap() {
+            line[key.as_str()] = value.clone();
+        }
+        line
+    };
+    let began = |id: &str, kind: &str| {
+        let own = json!({
+            "task_type": kind, "subagent_type": "general-purpose", "description": "count the apples",
+            "prompt": "Count the apples.", "is_backgrounded": false,
+        });
+        task("task_started", id, own)
+    };
+    let told = |id: &str, status: &str| {
+        let own = json!({ "status": status, "summary": "count the apples", "output_file": "" });
+        task("task_notification", id, own)
+    };
+    let changed = |id: &str, status: &str| {
+        let own = json!({ "patch": { "status": status, "end_time": 1_790_000_000_000_i64 } });
+        task("task_updated", id, own)
+    };
+    let lines = [
+        began("a11", "local_agent"),
+        began("a22", "local_agent"),
+        began("a33", "local_agent"),
+        began("b11", "local_bash"),
+        // One that came to its own end is the hook's.
+        changed("a33", "completed"),
+        told("a33", "completed"),
+        told("b11", "stopped"),
+        changed("a11", "killed"),
+        told("a11", "stopped"),
+        told("a22", "stopped"),
+        // Nobody saw this one begin.
+        told("a44", "stopped"),
+    ];
+    let scratch = Scratch::new("control-killed");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let ends = |kept: &Kept| -> Vec<(EventId, String, AgentOutcome)> {
+        let kept = kept.0.lock().unwrap();
+        let events = kept.iter().flat_map(|observed| &observed.events);
+        events
+            .map(|event| {
+                let Data::AgentFinished(end) = &event.data else {
+                    panic!("{event:?} is no end of a worker");
+                };
+                let worker = end.worker.as_ref().unwrap();
+                assert_eq!(event.source, Source::LaunchStream);
+                assert_eq!(
+                    event.agent,
+                    Some(AgentId::worker(worker.session, &worker.harness_id))
+                );
+                assert_eq!((event.session, event.turn), (None, None));
+                // Nobody is named, the person least of all.
+                assert_eq!(
+                    (end.stopped_by, &event.actor),
+                    (Some(StoppedBy::Unknown), &None)
+                );
+                let key = EventKey {
+                    session: worker.session,
+                    kind: KindName::of::<hive_core::event::agent::Finished>(),
+                    harness_id: worker.harness_id.clone(),
+                };
+                assert_eq!(event.id, EventId::derived(&key));
+                (event.id, worker.harness_id.as_str().to_owned(), end.outcome)
+            })
+            .collect()
+    };
+    let first = Arc::new(Kept::default());
+    let sink = Arc::clone(&first) as Arc<dyn Sink>;
+    let launched = control
+        .launch(launch_in(&scratch), &token(VERSION), sink)
+        .unwrap();
+    for line in &lines {
+        spawn.write(line);
+    }
+    let told = ends(&first);
+    let by_name: Vec<_> = told
+        .iter()
+        .map(|(_, worker, how)| (worker.as_str(), *how))
+        .collect();
+    assert_eq!(
+        by_name,
+        [
+            ("a11", AgentOutcome::Stopped),
+            ("a22", AgentOutcome::Stopped)
+        ]
+    );
+    let again = Arc::new(Kept::default());
+    control
+        .reattach(&launched.reach, Arc::clone(&again) as Arc<dyn Sink>)
+        .unwrap();
+    for line in &lines {
+        spawn.write(line);
+    }
+    assert_eq!(ends(&again), told);
+}
+
 /// A session taken up again reads its lines with the version that its reach holds, into the sink
 /// that the reattach gives.
 #[test]
@@ -6765,20 +6875,61 @@ fn recorded_streams_become_their_fixtures() {
     }
 }
 
+/// The lines of the recorded stream `name`.
+fn lines_of(name: &str) -> Vec<Value> {
+    let stream = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(STREAMS)
+        .join(name)
+        .join("stream.jsonl");
+    let stream = fs::read_to_string(&stream).unwrap_or_else(|why| panic!("{name}: {why}"));
+    stream
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line is JSON"))
+        .collect()
+}
+
+/// By those lines each worker that began ends once, and no command ends as one.
+#[test]
+fn each_worker_of_a_recorded_interrupt_ends_once_by_the_stream() {
+    for name in INTERRUPTED {
+        let scratch = Scratch::new("control-recorded");
+        let spawn = Recorder::reporting(Some(SAYS[0]));
+        let control = control(&scratch, Arc::clone(&spawn));
+        let kept = Arc::new(Kept::default());
+        let sink = Arc::clone(&kept) as Arc<dyn Sink>;
+        control
+            .launch(launch_in(&scratch), &token(SAYS[0]), sink)
+            .expect("it is launched");
+        let mut began = Vec::new();
+        for mut line in lines_of(name) {
+            if line["task_type"] == "local_agent" && line["subtype"] == "task_started" {
+                began.push(line["task_id"].as_str().expect("its id").to_owned());
+            }
+            if line["session_id"].is_string() {
+                line["session_id"] = json!(NEW);
+            }
+            spawn.write(&line);
+        }
+        let kept = kept.0.lock().unwrap();
+        let events = kept.iter().flat_map(|observed| &observed.events);
+        let ended: Vec<String> = events
+            .filter_map(|event| match &event.data {
+                Data::AgentFinished(end) => end.worker.as_ref(),
+                _ => None,
+            })
+            .map(|worker| worker.harness_id.as_str().to_owned())
+            .collect();
+        assert!(!began.is_empty(), "{name}: no worker ran");
+        assert_eq!(ended, began, "{name}");
+    }
+}
+
 /// What Claude Code said on its stream as a turn was interrupted while a worker ran: it ends the worker and says so, and
 /// then that the session rests. No hook tells of it, so the run tree holds that worker as one that goes on.
 #[test]
 fn an_interrupt_ends_a_worker_and_the_stream_alone_says_so() {
     for (name, in_the_background) in INTERRUPTED.into_iter().zip([false, true]) {
-        let stream = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(STREAMS)
-            .join(name)
-            .join("stream.jsonl");
-        let stream = fs::read_to_string(&stream).unwrap_or_else(|why| panic!("{name}: {why}"));
-        let lines: Vec<Value> = stream
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("a line is JSON"))
-            .collect();
+        let lines = lines_of(name);
         let tasks = |subtype: &str| -> BTreeSet<&str> {
             let of_it = lines.iter().filter(|line| line["subtype"] == subtype);
             of_it.filter_map(|line| line["task_id"].as_str()).collect()
