@@ -2512,6 +2512,84 @@ fn a_launch_passes_over_an_account_that_cannot_start_and_refuses_under_a_list_th
     assert!(words.contains("accounts.toml"), "{words}");
 }
 
+/// Of each account on which no session can start, whatever the project is, `hive accounts` says why, `hive steer launch` says
+/// the same and launches nothing, and the daemon refuses the launch that is sent to it past the command. Of an account
+/// that takes a launch the list says nothing. So whoever adds a reason to one of the three adds its row here.
+#[test]
+fn hive_accounts_says_of_each_account_what_its_launch_says_and_the_daemon_does() {
+    let whole = Whole::steered("launched-beside");
+    whole.keeps_in_full();
+    let profile = |name: &str| below(whole.root.folder(), &format!("user/.claude-{name}"));
+    for name in ["off", "stripped", "keyless", "elsewhere", "unheld"] {
+        std::fs::create_dir_all(profile(name)).expect("a folder");
+        let profile = profile(name).display().to_string();
+        whole.done(&["setup", "claude", "--config-dir", &profile]);
+    }
+    std::fs::create_dir_all(profile("bare")).expect("a folder that nobody set up");
+    let writes = |name: &str, file: &str, text: &str| {
+        std::fs::write(profile(name).join(file), text).expect("a file of the profile");
+    };
+    writes(
+        "off",
+        "remote-settings.json",
+        "{ \"disableAllHooks\": true }",
+    );
+    writes("stripped", "settings.json", "{}");
+
+    let says = || {
+        let page = whole.done(&["accounts", "--json"]);
+        let page: Value = serde_json::from_str(&page).expect("the page");
+        page["no_session_on"].clone()
+    };
+    let orchard = listed(FIRST, "orchard", "subscription", "~/.claude");
+    whole.lists(&orchard, "orchard");
+    assert_eq!(says(), Value::Null);
+    let session = whole.launch("Count the pears.", turn().to_vec());
+    let view = whole.asked(&format!("/v1/sessions/{session}"));
+    let view = view.expect("the session of the launch");
+    let workspace = &view["item"]["session"]["placement"]["workspace"];
+    whole.ends(&session);
+
+    let own = |name: &str, kind: &str| listed(SECOND, name, kind, &format!("~/.claude-{name}"));
+    let with_key = |text: String| {
+        let key = format!("kind = \"api\"\nkey = \"{HANDLE}\"\n");
+        text.replace("kind = \"api\"\n", &key)
+    };
+    let codex = own("codex", "subscription").replace("claude-code", "codex");
+    let elsewhere = own("elsewhere", "api").replace("\"anthropic\"", "\"openai\"");
+    for (name, text) in [
+        ("codex", codex),
+        ("gone", own("gone", "subscription")),
+        ("bare", own("bare", "subscription")),
+        ("off", own("off", "subscription")),
+        ("stripped", own("stripped", "subscription")),
+        ("keyless", own("keyless", "api")),
+        ("elsewhere", with_key(elsewhere)),
+        ("unheld", with_key(own("unheld", "api"))),
+    ] {
+        whole.lists(&text, name);
+        let listed = says();
+        assert_eq!(listed[0]["account"], name, "{listed}");
+        let why = listed[0]["why"].as_str().expect("a reason");
+        let words = whole.refused(&format!("Count the {name}."));
+        assert!(words.contains(why), "{name}: {why}: {words}");
+
+        let before = whole.started();
+        let id = draw(&SystemClock, &SystemEntropy).expect("an id").uuid();
+        let launch = json!({
+            "project": SHOP,
+            "run": null,
+            "role": null,
+            "brief": "Count the plums.",
+            "workspace": workspace,
+        });
+        let (status, said) = whole.sends(&id.to_string(), "/v1/sessions", &launch.to_string());
+        assert_ne!(status, 202, "{name}: {said}");
+        assert_eq!(said["error"], "command_refused", "{name}: {said}");
+        assert_eq!(whole.started(), before, "{name}");
+    }
+}
+
 /// The account of the test that pays by an API key, and the handle under which the person stored the key.
 const PAID: &str = "019af463-8f9b-7003-8203-040506070813";
 const HANDLE: &str = "vault:shop/orchard";
