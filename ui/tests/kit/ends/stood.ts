@@ -10,7 +10,7 @@ import { createServer } from "node:net";
 import { mock as made, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CUT_MS, FLOW_MS } from "./bound.ts";
+import { CUT_MS, FLOW_MS, still } from "./bound.ts";
 import { mock, type Parts } from "./servers.ts";
 
 const STAND_IN = fileURLToPath(new URL("./mock-stand-in.ts", import.meta.url));
@@ -72,9 +72,20 @@ if (what === "held") {
 }
 
 if (what === "loops" || what === "blocks") {
+  /** The bound of the watch over the step that never answers, in milliseconds. */
+  const SHORT_MS = 500;
+  /** The stand-in on a slow machine, whose start gives the process no turn for longer than that. */
+  const slow = (given: Parts): Parts => ({
+    ...given,
+    command() {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)), 0, 0, SHORT_MS * 2);
+      return given.command();
+    },
+  });
   test("a flow gives no turn", async () => {
-    const server = await mock("stand-in", parts("--deaf"));
+    const server = await mock("stand-in", what === "loops" ? slow(parts("--deaf")) : parts("--deaf"));
     void server.tell!("a line without an answer");
+    still(SHORT_MS);
     try {
       // The program ends with the watch. The limit is for the case that it does not.
       if (what === "blocks") execFileSync(process.execPath, ["-e", "setInterval(() => undefined, 1e6)"], { stdio: ["ignore", "ignore", "inherit"], windowsHide: true, timeout: 60_000 });
