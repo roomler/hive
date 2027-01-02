@@ -12,7 +12,9 @@
 //! not hold. With the setting steer off nothing is launched. Where the word of the person that capped the project is
 //! lost with its row of the log, no worker starts without their yes, one yes is enough for the session, and nothing is
 //! launched. A row that only told of the work of an agent holds nothing up. Where the person lists two subscriptions
-//! of one provider and the first is used up, no session starts on the second one before their yes.
+//! of one provider and the first is used up, no session starts on the second one before their yes. A session on an
+//! account that pays by an API key gets that key out of a vault of the test, and it is found in nothing that Hive keeps
+//! or says.
 //!
 //! The person also talks with such a session: prompts and replies, a permission allowed and refused, a question
 //! answered in words, an interrupt and the stop. They do it with the command line, with the credential of a page
@@ -55,12 +57,14 @@ use hive::daemon::launched::part::{KEPT, LAUNCHING, SESSIONS};
 use hive::daemon::launched::spawn::KeeperSpawn;
 use hive::daemon::paths::STEER_ON;
 use hive::daemon::sources::{SystemClock, SystemEntropy};
+use hive_api::contract::routes::{Answer, Method, ROUTES};
 use hive_claude::launch::rules;
 use hive_claude::launch::spawn::Spawn as _;
 use hive_claude::setup::LAUNCHED_VERSION;
 use hive_core::clock::{Clock as _, draw};
 use hive_core::place::Folder as PlaceFolder;
 use hive_store::ingest::places::{Disk, Resolve as _};
+use hive_testkit::canary::forms_of;
 use hive_testkit::fake::args::{DIALECT, HOME, HOOK_COMMAND, command_text, program, put_beside};
 use hive_testkit::fake::claude::HARNESS;
 use hive_testkit::fake::install::{Folder, Installed};
@@ -328,6 +332,42 @@ impl Whole {
             self.named()
         );
         std::fs::write(folder.join("project.toml"), text).expect("the project's file");
+    }
+
+    /// Has the home keep the project with its folder in full. The vault goes by that alone, and a folder of the test may
+    /// lie behind a link.
+    fn keeps_in_full(&self) {
+        let shop = self.resolved().replace('\\', "/");
+        let text = format!("id = \"{SHOP}\"\n\n[[workspace]]\npath = '{shop}'\n");
+        let file = below(&self.home(), "projects/shop/project.toml");
+        std::fs::write(file, text).expect("the project's file");
+    }
+
+    /// Stores `value` in the vault of the home under `handle`, as the person does it without a terminal. The vault
+    /// keeps its key in a file: no test reaches the store of the system.
+    fn stores(&self, handle: &str, value: &str) {
+        let file = self.home().join("vault.toml");
+        std::fs::write(file, "system = \"none\"\n").expect("the settings of the vault");
+        let words = [
+            "secrets",
+            "add",
+            handle,
+            "--delivery",
+            "environment",
+            "--project",
+            SHOP,
+        ];
+        let mut adds = self.command(&words);
+        adds.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut adds = adds.spawn().expect("the command runs");
+        let mut stdin = adds.stdin.take().expect("its input");
+        stdin.write_all(value.as_bytes()).expect("the key is read");
+        drop(stdin);
+        let added = adds.wait_with_output().expect("the command ends");
+        let said = String::from_utf8_lossy(&added.stderr);
+        assert!(added.status.success(), "{said}\n{}", self.said());
     }
 
     /// Sets the router to `level`, under a budget of the project of `dollars` a day. The daemon does not run.
@@ -1064,6 +1104,15 @@ impl Whole {
     /// How many harnesses run of the sessions of this home, by what the system says of its processes: also one that no
     /// record names.
     fn harnesses(&self) -> usize {
+        let running = self.running();
+        (running
+            .iter()
+            .filter(|words| words.contains("--session-id")))
+        .count()
+    }
+
+    /// The words with which each process of this home runs, by what the system says.
+    fn running(&self) -> Vec<String> {
         let (program, words) = if cfg!(windows) {
             let list = "Get-CimInstance Win32_Process | ForEach-Object CommandLine";
             (
@@ -1079,10 +1128,9 @@ impl Whole {
         let home = self.root.folder().file_name();
         let home = home.and_then(|name| name.to_str()).expect("a name");
         let listed = String::from_utf8_lossy(&listed.stdout);
-        let harnesses = listed
-            .lines()
-            .filter(|words| words.contains(home) && words.contains("--session-id"));
-        harnesses.count()
+        (listed.lines().filter(|words| words.contains(home)))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Ends `session` by the command of the person, and waits until neither its harness nor its keeper runs.
@@ -2462,6 +2510,292 @@ fn a_launch_passes_over_an_account_that_cannot_start_and_refuses_under_a_list_th
     whole.starts();
     let words = whole.refused("Count the figs.");
     assert!(words.contains("accounts.toml"), "{words}");
+}
+
+/// The account of the test that pays by an API key, and the handle under which the person stored the key.
+const PAID: &str = "019af463-8f9b-7003-8203-040506070813";
+const HANDLE: &str = "vault:shop/orchard";
+
+/// Every file below `folder` with its bytes, without the folders `but`. What is neither a file nor a folder, as the
+/// socket of a keeper, holds nothing.
+fn files(folder: &Path, but: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a folder of the test") {
+            let entry = entry.expect("an entry");
+            let (path, kind) = (entry.path(), entry.file_type().expect("its kind"));
+            if kind.is_dir() && !but.contains(&path) {
+                folders.push(path);
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path).expect("a file of the test");
+                files.push((path, bytes));
+            }
+        }
+    }
+    files
+}
+
+/// Whether `bytes` hold `text`. A page without the first byte of it is passed over at once, as most of a memory is.
+fn holds(bytes: &[u8], text: &[u8]) -> bool {
+    const PAGE: usize = 4096;
+    let first = text.first().expect("a text");
+    let pages = bytes.chunks(PAGE).enumerate();
+    let mut pages = pages.filter(|(_, page)| page.contains(first));
+    pages.any(|(n, page)| {
+        let from = &bytes[n * PAGE..];
+        (0..page.len()).any(|at| page[at] == *first && from[at..].starts_with(text))
+    })
+}
+
+/// What of `forms` the bytes hold, by the name of each form.
+fn held(bytes: &[u8], forms: &[(&'static str, Vec<u8>)]) -> Vec<&'static str> {
+    let held = forms.iter().filter(|(_, form)| holds(bytes, form));
+    held.map(|(name, _)| *name).collect()
+}
+
+/// The memory of the process `id` that it may write, which a core file of it would hold.
+#[cfg(target_os = "linux")]
+fn memory(id: u32) -> Vec<u8> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let maps = std::fs::read_to_string(format!("/proc/{id}/maps")).expect("the ranges");
+    let mut memory = std::fs::File::open(format!("/proc/{id}/mem")).expect("the memory");
+    let mut all = Vec::new();
+    for range in maps.lines().filter(|range| range.contains(" rw")) {
+        let (from, rest) = range.split_once('-').expect("a range");
+        let to = rest.split(' ').next().expect("its end");
+        let at = |text| u64::from_str_radix(text, 16).expect("an address");
+        let mut bytes = vec![0; usize::try_from(at(to) - at(from)).expect("a length")];
+        memory.seek(SeekFrom::Start(at(from))).expect("a place");
+        // A range may go while it is read.
+        if memory.read_exact(&mut bytes).is_ok() {
+            all.extend(bytes);
+        }
+    }
+    all
+}
+
+/// The person lists one account, which pays by an API key, and stored that key in the vault. Without a budget of that
+/// account nothing starts, and the vault is not asked. With one the session starts, the harness says that it pays by the
+/// key of its variable, and the use is in the log before the start. A tool of the session then prints the key. It is
+/// found in no file of the home or of the profile, in no answer of the API, in no words of a process and, on Linux, not
+/// in the memory of the daemon: in place of it stands the handle.
+///
+/// The log has the harness's own id of the session, by which the harness names the file of the conversation: where Hive
+/// cannot count, the refusal of the next launch sends the person to that file.
+#[test]
+fn a_session_on_an_api_account_gets_the_key_of_the_vault_and_nothing_keeps_it() {
+    let invented: String = (0..12_u32)
+        .map(|at| format!("{:04x}", at * 2_749 + 7_919))
+        .collect();
+    let value = format!("sk-ant-{invented}");
+    let mut forms = forms_of(value.as_bytes());
+    forms.push((
+        "its last signs",
+        value.as_bytes()[value.len() - 12..].to_vec(),
+    ));
+    let mut whole = Whole::steered("launched-key");
+    let home = whole.home();
+    whole.keeps_in_full();
+    whole.stores(HANDLE, &value);
+    let lists = |budget: &str| {
+        let text = format!(
+            "[[account]]\nid = \"{PAID}\"\nname = \"orchard\"\nprovider = \"anthropic\"\nkind = \"api\"\nkey = \"{HANDLE}\"\n{budget}\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/.claude\"\n"
+        );
+        std::fs::write(home.join("accounts.toml"), text).expect("the accounts file");
+    };
+    let used = |whole: &Whole| {
+        let page = whole.asked("/v1/events?kind=secret.used&limit=100");
+        let page = page.expect("the uses of the vault");
+        page["items"].as_array().cloned().expect("a page")
+    };
+    std::fs::write(home.join("rules.toml"), "[router]\nlevel = \"enforce\"\n").expect("the rules");
+    lists("");
+    whole.stops();
+    whole.starts();
+    let words = whole.refused("Count the pears.");
+    for says in ["orchard", "pays by an API key", "budget_per_day_usd"] {
+        assert!(words.contains(says), "{says}: {words}");
+    }
+    assert!(used(&whole).is_empty(), "the vault is not asked");
+
+    lists("budget_per_day_usd = 5\n");
+    whole.stops();
+    whole.starts();
+    let mut steps = vec![Step::Tool {
+        id: "prints".into(),
+        name: "Bash".into(),
+        input: "{\"command\":\"print the variables\"}".into(),
+        takes_ms: 10,
+        ends: ToolEnd::Result {
+            text: format!("the key is {value}"),
+        },
+    }];
+    steps.extend(turn());
+    let session = whole.launch("Count the plums.", steps);
+    whole.finishes(&session, 1);
+    let stream = whole.stream(&session);
+    let source = |line: &Value| line["apiKeySource"].as_str().map(str::to_owned);
+    let source = stream.iter().find_map(source);
+    assert_eq!(source.as_deref(), Some("ANTHROPIC_API_KEY"), "{stream:?}");
+    let told = whole.kit.reached().join("\n");
+    assert!(told.contains("--max-budget-usd"), "{told}");
+    let uses = used(&whole);
+    assert_eq!(uses.len(), 1, "{uses:?}");
+    assert_eq!(uses[0]["event"]["session"], session.as_str());
+    let data = json!({"handle": HANDLE, "delivery": "environment", "answered": null});
+    assert_eq!(uses[0]["event"]["data"], data);
+    let events = whole.events(&session);
+    let kind = |kind: &str| events.iter().position(|event| event["kind"] == kind);
+    let (use_of_it, start) = (kind("secret.used"), kind("session.started"));
+    assert!(use_of_it.is_some() && use_of_it < start, "{events:?}");
+
+    // What the tool printed is kept with the handle in place of the key.
+    let printed = |line: &Value| line.to_string().contains(&format!("the key is {HANDLE}"));
+    assert!(stream.iter().any(printed), "{stream:?}");
+    let run = events[0]["run"].as_str().expect("the run");
+    let agent = events[0]["agent"].as_str().expect("the agent");
+    let mut answers = 0;
+    for route in ROUTES {
+        if !matches!((route.method, route.answer), (Method::Get, Answer::Json(_))) {
+            continue;
+        }
+        let of_it = (route.path.replace("{session}", &session))
+            .replace("{run}", run)
+            .replace("{agent}", agent)
+            .replace("{handle}", &HANDLE.replace('/', "%2F"));
+        let Some(said) = whole.asked(&of_it) else {
+            continue;
+        };
+        let held = held(said.to_string().as_bytes(), &forms);
+        assert!(held.is_empty(), "{of_it} gives the key: {held:?}");
+        answers += 1;
+    }
+    assert!(answers > 15, "{answers} routes answered");
+    let running = whole.running();
+    let own = start.and_then(|at| events[at]["data"]["harness_id"].as_str());
+    let own = own.expect("the log has the id that the harness gives the session");
+    let runs_by_it = |words: &String| words.contains("--session-id") && words.contains(own);
+    assert!(running.iter().any(runs_by_it), "{own}: {running:?}");
+    let file = whole.transcript(&session);
+    let file = file.file_name().and_then(|name| name.to_str());
+    assert_eq!(file, Some(format!("{own}.jsonl").as_str()));
+    for words in running.iter().chain(&whole.kit.reached()) {
+        assert_eq!(held(words.as_bytes(), &forms), [""; 0], "{words}");
+    }
+    // A core file of the daemon would hold this memory. The end of the key is looked for, since what is let go may have
+    // its first bytes written over.
+    #[cfg(target_os = "linux")]
+    {
+        let daemon = whole.daemon.as_ref().expect("the daemon runs").id();
+        let memory = memory(daemon);
+        assert!(holds(&memory, HANDLE.as_bytes()), "its memory is read");
+        let end = &value.as_bytes()[value.len() - 24..];
+        assert!(!holds(&memory, end), "the daemon holds the key");
+    }
+
+    whole.ends(&session);
+    whole.stops();
+    // The kit holds the script with what the tool prints, and the folder of the programs holds the harness alone.
+    let but = [
+        whole.kit.folder().to_owned(),
+        whole.root.folder().join("bin"),
+    ];
+    let kept = files(whole.root.folder(), &but);
+    assert!(kept.iter().any(|(path, _)| path.ends_with(STREAM)));
+    for (path, bytes) in &kept {
+        assert_eq!(held(bytes, &forms), [""; 0], "{}", path.display());
+    }
+    let script = files(&but[0], &[]);
+    let is_seen = script
+        .iter()
+        .any(|(_, bytes)| holds(bytes, value.as_bytes()));
+    assert!(is_seen, "the search finds the key where it stands");
+}
+
+/// What the person still has to do in a home that lists one API account and nothing more, by the words in which a
+/// refusal asks for it.
+#[derive(Clone, Copy, Debug)]
+enum Missing {
+    Profile,
+    OneHome,
+    Key,
+    Budget,
+    Level,
+}
+
+/// A home as the nightly canary makes its own (`tools/canary`): the repository and the home both declare the project,
+/// one API account is listed with the handle of its key and nothing else, and nobody sits at a terminal. Each refusal
+/// asks for one thing more: a profile of the account, the project in the home alone, its key in the vault, its budget of
+/// a day and a level of the router. Once these five stand, the session is placed on the account of the list and pays by
+/// its key.
+#[test]
+fn a_home_with_one_api_account_is_told_what_is_missing_until_a_session_stands_on_it() {
+    let mut whole = Whole::steered("launched-alone");
+    whole.keeps_in_full();
+    std::fs::create_dir_all(whole.shop().join(".hive")).expect("a folder of the repository");
+    let text = format!("id = \"{SHOP}\"\nname = \"shop\"\n");
+    std::fs::write(below(&whole.shop(), ".hive/project.toml"), text).expect("the project's file");
+    let home = whole.home();
+    let (mut budget, mut profile) = (String::new(), String::new());
+    let lists = |budget: &str, profile: &str| {
+        let text = format!(
+            "[[account]]\nid = \"{PAID}\"\nname = \"orchard\"\nprovider = \"anthropic\"\nkind = \"api\"\nkey = \"{HANDLE}\"\n{budget}\n{profile}"
+        );
+        std::fs::write(home.join("accounts.toml"), text).expect("the accounts file");
+    };
+    lists("", "");
+    let mut missing = vec![
+        (
+            "No account of your list has a profile of Claude Code here",
+            Missing::Profile,
+        ),
+        ("never in both", Missing::OneHome),
+        ("holds no handle", Missing::Key),
+        ("Write budget_per_day_usd =", Missing::Budget),
+        ("write a line [router]", Missing::Level),
+    ];
+    loop {
+        whole.stops();
+        whole.starts();
+        if missing.is_empty() {
+            break;
+        }
+        let words = whole.refused("Count the pears.");
+        let at = missing.iter().position(|(says, _)| words.contains(says));
+        let at = at.unwrap_or_else(|| panic!("{words} asks for none of {missing:?}"));
+        match missing.remove(at).1 {
+            Missing::Profile => {
+                let folder = below(whole.root.folder(), "user/.claude");
+                let folder = folder.display().to_string().replace('\\', "/");
+                profile = format!(
+                    "  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = '{folder}'\n"
+                );
+            }
+            Missing::OneHome => {
+                let declared = below(&whole.shop(), ".hive/project.toml");
+                std::fs::remove_file(declared).expect("the project's file goes");
+            }
+            Missing::Key => whole.stores(HANDLE, "sk-ant-invented-plum-5b1a90d2"),
+            Missing::Budget => budget = "budget_per_day_usd = 1\n".to_owned(),
+            Missing::Level => {
+                std::fs::write(home.join("rules.toml"), "[router]\nlevel = \"advise\"\n")
+                    .expect("the file of the rules");
+            }
+        }
+        lists(&budget, &profile);
+    }
+    let session = whole.launch("Count the plums.", turn().to_vec());
+    let events = whole.events(&session);
+    let placed = events.iter().find(|one| one["kind"] == "placement.decided");
+    let placed = placed.unwrap_or_else(|| panic!("the decision of the launch: {events:?}"));
+    let on = json!({"kind": "listed", "account": PAID});
+    assert_eq!(placed["data"]["placement"]["account"], on);
+    let stream = whole.stream(&session);
+    let pays = |line: &Value| line["apiKeySource"] == "ANTHROPIC_API_KEY";
+    assert!(stream.iter().any(pays), "{stream:?}");
+    whole.ends(&session);
 }
 
 /// With the setting steer off the daemon launches nothing, and the words name the setting. So a home is
