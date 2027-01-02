@@ -6,7 +6,7 @@
 use hive_core::id::AccountId;
 use hive_core::time::Timestamp;
 
-use super::{Choice, Judged, Order, Question, UsedUp, Why, choose, past};
+use super::{Choice, Judged, Order, Question, UsedUp, Why, choose};
 
 /// What the order makes of an account at a time.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -52,7 +52,7 @@ pub fn uses(order: &Order<'_>, now: Timestamp) -> Vec<(AccountId, Use)> {
         if on == Some(account) {
             return (account, Use::Takes);
         }
-        if let Some(past) = past(one.windows, order.threshold(), now) {
+        if let Some(past) = one.past(order.threshold(), now) {
             return (account, Use::UsedUp(past));
         }
         let to_it = |question: &Question| question.move_to == Some(account);

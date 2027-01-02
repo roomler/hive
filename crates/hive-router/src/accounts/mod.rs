@@ -87,6 +87,19 @@ pub struct Candidate<'a> {
     pub profiled: bool,
     /// The person's word to skip it, where there is one.
     pub skip: Option<Skip>,
+    /// Its own budget, where that leaves it out. Such an account takes no work, and a step away from it is one that the
+    /// rule between two subscriptions holds, as a step away from one that is used up: a budget is no yes to the other
+    /// subscription. The caller asks the budget of each account and gives it here whatever else speaks against the
+    /// account, since a question about a budget and its answer stand by it.
+    pub spent: Option<Spent>,
+}
+
+/// A budget of an account that leaves it out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spent {
+    /// Until when: the end of the day of the budget. `None` where that day is not what ends it, as where the rest is held
+    /// for other work for a while. The step away from the account is held then, and nobody is asked about it.
+    pub until: Option<Timestamp>,
 }
 
 /// The person's word to skip an account for new work.
@@ -99,11 +112,12 @@ pub struct Skip {
 /// A question to the person: an account is used up, and the next step is theirs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Question {
-    /// The account that is used up.
+    /// The account that is used up, or that its budget leaves out.
     pub used_up: AccountId,
-    /// The window of it that is used up. Of several it is the one that resets last.
-    pub window: LimitWindow,
-    /// When that window resets, or `None` where no reset is known. The caller keeps it at the reset
+    /// The window of it that is used up. Of several it is the one that resets last. `None` where its budget leaves
+    /// it out ([`Candidate::spent`]).
+    pub window: Option<LimitWindow>,
+    /// When that window resets or the day of that budget ends, or `None` where no reset is known. The caller keeps it at the reset
     /// that the latest reading of the same period names.
     pub until: Option<Timestamp>,
     /// The account that the work would move to, or `None` where the order has nothing left.
@@ -168,11 +182,11 @@ pub enum Why {
     },
 }
 
-/// A window that is past a threshold.
+/// A window that is past a threshold, or a budget that leaves the account out.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct UsedUp {
-    /// The window. Of several it is the one that resets last.
-    pub window: LimitWindow,
+    /// The window. Of several it is the one that resets last. `None` where its budget leaves the account out.
+    pub window: Option<LimitWindow>,
     /// The share of it that is used.
     pub used: Share,
     /// When it resets, or `None` where no reset is known.
@@ -199,7 +213,7 @@ pub enum Choice {
     Ask {
         /// The question.
         question: Question,
-        /// Whether to raise it: no question about the step is open yet.
+        /// Whether to raise it: no question about the step is open yet, and the person can answer it ([`Spent::until`]).
         raise: bool,
         /// The account on which the session starts all the same, or `None` where it waits for the
         /// answer.
@@ -296,6 +310,7 @@ pub fn moving(order: &Order<'_>, on: AccountId, now: Timestamp) -> Moving {
     let Some(on) = order.accounts.iter().position(|one| one.account.id == on) else {
         return Moving::Stay;
     };
+    // By its windows alone: a budget that leaves the account out of a launch takes no running agent off it.
     let full = |now| past(order.accounts[on].windows, order.using.rotate_at, now);
     let Some(own) = full(now) else {
         return Moving::Stay;
@@ -431,7 +446,11 @@ impl Order<'_> {
     /// What the rules say at a time of the account at a place, for a new session, or for an agent that
     /// leaves the account at `leaving`.
     fn judge(&self, at: usize, leaving: Option<usize>, now: Timestamp) -> Judged {
-        let used_up = || past(self.accounts[at].windows, self.threshold(), now).map(Why::UsedUp);
+        let used_up = || {
+            self.accounts[at]
+                .past(self.threshold(), now)
+                .map(Why::UsedUp)
+        };
         if let Some(why) = self.closed(at, now).or_else(used_up) {
             return Judged::Passed(why);
         }
@@ -500,7 +519,10 @@ impl Order<'_> {
                     };
                 }
                 Judged::Passed(why) => {
-                    if let Why::UsedUp(past) = &why {
+                    // The budget is the person's own word, and no item asks about it alone.
+                    if let Why::UsedUp(past) = &why
+                        && past.window.is_some()
+                    {
                         used_up.push((at, past.clone()));
                     }
                     passed.push(Passed { account, why });
@@ -621,7 +643,9 @@ impl Order<'_> {
                     && (passed || leaving == Some(*at))
             })
             .filter_map(|at| {
-                past(self.accounts[at].windows, self.threshold(), now).map(|past| (at, past))
+                self.accounts[at]
+                    .past(self.threshold(), now)
+                    .map(|past| (at, past))
             })
             .collect()
     }
@@ -676,7 +700,7 @@ impl Order<'_> {
                     until: past.resets,
                     move_to: Some(next.id),
                 },
-                raise: !open,
+                raise: !open && (past.window.is_some() || past.resets.is_some()),
             },
         }
     }
@@ -726,7 +750,9 @@ impl Order<'_> {
     }
 
     /// Whether a question still stands at a time: its window has not reset, and it is still past
-    /// the threshold.
+    /// the threshold. One about a budget stands for the day of that budget: the word of the person holds also where a
+    /// window of the account fills beside it. Whoever asks about a step asks only of an account that it leaves, so it
+    /// holds nothing while the account has room.
     fn stands(&self, asked: &Asked, now: Timestamp) -> bool {
         let question = &asked.question;
         let threshold = self.threshold();
@@ -735,8 +761,11 @@ impl Order<'_> {
                 .accounts
                 .iter()
                 .filter(|one| one.account.id == question.used_up)
-                .flat_map(|one| one.windows)
-                .any(|window| window.window == question.window && used_at(window, now) >= threshold)
+                .any(|one| match &question.window {
+                    Some(of) => (one.windows.iter())
+                        .any(|window| window.window == *of && used_at(window, now) >= threshold),
+                    None => true,
+                })
     }
 
     /// Whether the person answered to stop, about an account that this work may use, and no question about
@@ -771,10 +800,10 @@ impl Order<'_> {
             Strategy::MostHeadroom => at == held.left,
         };
         let one = &self.accounts[at];
-        let open = if past(one.windows, self.threshold(), now).is_none() {
+        let open = if one.past(self.threshold(), now).is_none() {
             !held.waits
         } else {
-            before && past(one.windows, self.using.rotate_at, now).is_none()
+            before && one.past(self.using.rotate_at, now).is_none()
         };
         open && one.account.kind == AccountKind::Subscription
             && self.closed(at, now).is_none()
@@ -820,6 +849,11 @@ impl Order<'_> {
             .filter_map(|one| one.skip.map(|skip| skip.until));
         let asked = self.asked.iter().map(|asked| asked.question.until);
         let mut times: Vec<Timestamp> = resets
+            .chain(
+                self.accounts
+                    .iter()
+                    .map(|one| one.spent.and_then(|spent| spent.until)),
+            )
             .chain(skips)
             .chain(asked)
             .flatten()
@@ -844,6 +878,23 @@ impl Order<'_> {
 }
 
 impl Candidate<'_> {
+    /// Its budget, where that leaves it out at a time.
+    fn over_budget(&self, now: Timestamp) -> Option<Spent> {
+        (self.spent).filter(|spent| spent.until.is_none_or(|until| now < until))
+    }
+
+    /// What keeps work from it at a time, used to a share or more ([`past`]), or its budget. A window comes first: its
+    /// reset is the later word on when the subscription has room, and the question about it names what is used up.
+    fn past(&self, until: Share, now: Timestamp) -> Option<UsedUp> {
+        past(self.windows, until, now).or_else(|| {
+            self.over_budget(now).map(|spent| UsedUp {
+                window: None,
+                used: Share::WHOLE,
+                resets: spent.until,
+            })
+        })
+    }
+
     /// Whether the person skips it at a time.
     fn skipped(&self, now: Timestamp) -> bool {
         self.skip
@@ -869,7 +920,7 @@ fn past(windows: &[LimitReading], until: Share, now: Timestamp) -> Option<UsedUp
         .filter(|(_, used)| *used >= until)
         .max_by_key(|(window, _)| (window.resets_at.is_none(), window.resets_at, &window.window))
         .map(|(window, used)| UsedUp {
-            window: window.window.clone(),
+            window: Some(window.window.clone()),
             used,
             resets: window.resets_at,
         })
