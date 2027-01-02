@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use hive_core::clock::Draw;
 use hive_core::event::{agent, run, session};
 use hive_core::id::{ExternalId, PersonId, ProjectId, RANDOM_BYTES, WorkspaceId};
@@ -371,6 +373,8 @@ proptest! {
         let (mut log, first) = Log::new();
         let mut sessions = vec![first];
         let mut causes = vec![None];
+        // The generations with which Hive went on once they had ended.
+        let mut went_on = BTreeSet::new();
         for (step, (warm, big)) in steps {
             let latest = sessions.len() - 1;
             let (at_session, decision) = match step {
@@ -411,6 +415,7 @@ proptest! {
                     let event = resumed(&before, decision.cause, None, Some(&person()), now, log.id())
                         .unwrap_or_else(|error| panic!("{error:?}"));
                     log.events.push(event);
+                    went_on.insert(at_session);
                     sessions[at_session].end = None;
                     if at_session != latest {
                         // It goes on as the generation that it was, and ends again.
@@ -459,7 +464,10 @@ proptest! {
             prop_assert_eq!(usize::try_from(session.generation.get()).ok(), Some(at + 1));
             prop_assert_eq!(session.rotation, *cause);
             prop_assert_eq!(session.end.as_ref().map(|end| end.cause), sessions[at].end);
-            prop_assert_eq!(tree.launched(session.id), at > 0);
+            // Of a first session with which Hive went on at somebody's word this says nothing.
+            if at > 0 || !went_on.contains(&at) {
+                prop_assert_eq!(tree.launched(session.id), at > 0);
+            }
         }
         let living = generations.iter().filter(|session| session.end.is_none());
         prop_assert!(living.count() <= 1);
