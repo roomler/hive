@@ -1,11 +1,11 @@
 // Phase 3 · Launch: runs, swarms, workflows, schedules. Format as in 0-foundations.mjs.
 // On the person's decision of 2027-01-02, B43, B45, B48, B49 and B50 join the blocks of phase 2 that they started
-// after until then: B32 and B36, B31, B29 and B30, B37, B38.
+// after until then: B32 and B36, B31, B29 and B30, B37, B38. On a later word of the same day B41 joins B14.
 export default [
   {
     id: "B41",
     title: "Toolbelt over MCP (hive-mcp)",
-    phase: 3, area: "mcp", klass: "B", mix: "standard", lanes: 3, person: 30, deps: ["B14"], after: ["B32", "B33", "B42", "B43"],
+    phase: 3, area: "mcp", klass: "B", mix: "standard", lanes: 3, person: 30, deps: [], after: ["B14", "B32", "B33", "B42", "B43"],
     goal: "Every agent, in any harness, gets the same few tools from Hive: tasks, messages, a question to the person, a worker, an artifact, a handoff.",
     tasks: [
       [1.5, "The MCP server in the daemon, in both transport shapes of the specification, on loopback only, written into a launched session's MCP configuration."],
@@ -28,7 +28,7 @@ export default [
       ["integration", "The fake harness's client and a second client against the daemon, on the three systems."],
       ["end to end", "A scenario coordinator starts a developer through `agent_start`, sends it a message, and asks the person a question."],
     ],
-    needs: ["B14. Joins with B32, B33, B42 and B43."],
+    needs: ["Joins with B14, B32, B33, B42 and B43."],
     open: [["Which transport shape is the default?", "The newer one, with the older offered to harnesses that have not moved."]],
     refs: ["docs/concepts/tool.md (the toolbelt)", "docs/concepts/mcp-and-connector.md (three rules)"],
   },
