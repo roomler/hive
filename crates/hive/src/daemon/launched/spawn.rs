@@ -80,6 +80,7 @@ use hive_claude::launch::spawn::{Lines, Plan, Spawn, Untold, WrittenBefore};
 use hive_core::clock::Clock;
 use hive_core::time::Duration;
 
+use super::acts::act;
 use super::keeper::{self, Ask, KeepSpec, REACH, Reach, STREAM, TREE, Tell, read_tell};
 use super::part::{SESSIONS, end_left_tree, keeper_is_gone, recorded};
 use crate::daemon::diagnostics::Diagnostics;
@@ -364,7 +365,7 @@ impl KeeperSpawn {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = detached(&mut command)?;
+        let mut child = act(|| detached(&mut command))?;
         if let Some(keeps) = &self.keeps {
             keeps(&spec.folder, child.id());
         }
@@ -479,8 +480,13 @@ fn handed(child: &mut Child, spec: &KeepSpec) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("the keeper's input could not be written"))?;
     let mut text = keeper::Wiped::default();
     serde_json::to_writer(&mut text, spec).map_err(io::Error::other)?;
-    input.write_all(text.bytes())?;
-    input.flush()
+    // The keeper starts the harness once it has the spec to its end, which is where the input closes.
+    act(|| {
+        input.write_all(text.bytes())?;
+        input.flush()?;
+        drop(input);
+        Ok(())
+    })
 }
 
 /// The reach that a keeper tells on its standard output, read on a thread of its own within
