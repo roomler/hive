@@ -32,7 +32,8 @@
 //! **What nobody will see.** The daemon reads the conversation of a session that it launched in the folder of the
 //! transcripts of its profile, and does not where another user may write into that folder. Then no reply is shown
 //! and no request is counted, so the command says so before it asks ([`Brought::unseen`]). It is no refusal: the
-//! session works all the same.
+//! session works all the same. The profile of an account that pays by an API key is passed over then, in the words of
+//! the daemon (`daemon/launching/first/keyed.rs`), since no budget holds what is not counted.
 //!
 //! A command is shown as it is written, but for the word behind the name of a key, on the terminal of the person
 //! whose file holds it. Signs of control are shown as such.
@@ -54,6 +55,7 @@ use crate::accounts::launch::UNLISTED;
 use crate::cli::out::text::printable;
 use crate::daemon::defined::OfFiles;
 use crate::daemon::launched::{conversation, said};
+use crate::daemon::launching::uncounted;
 use crate::setup::harness::keeps;
 
 /// The characters that a line of the list shows of a name or a command.
@@ -133,8 +135,12 @@ impl Brought {
         let mut listed: Vec<(String, PathBuf)> = Vec::new();
         for one in file.into_iter().flat_map(|file| &file.listed) {
             let name = format!("the account {}", printable(one.account.name.as_str()));
+            let pays = match one.account.kind {
+                AccountKind::Subscription => "",
+                AccountKind::Api => ", which pays by an API key",
+            };
             match profile_of(files, one, default.as_deref()) {
-                Ok(folder) => listed.push((format!("the profile of {name}"), folder)),
+                Ok(folder) => listed.push((format!("the profile of {name}{pays}"), folder)),
                 Err(why) => passed.push((name, why)),
             }
         }
@@ -324,9 +330,6 @@ pub(in crate::cli) fn profile_of(
     listed: &accounts::Listed,
     default: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    if listed.account.kind != AccountKind::Subscription {
-        return Err("it pays by an API key, and Hive gives no session a key yet".to_owned());
-    }
     let profile = (listed.profiles.iter()).find(|one| one.harness == harness());
     let folder = profile.and_then(|one| Some((one, one.config_dir.folder(files.person())?)));
     let Some((profile, folder)) = folder else {
@@ -342,7 +345,11 @@ pub(in crate::cli) fn profile_of(
             "Hive did not set up its profile in {shown}, so nothing would report the session: run hive setup claude with that --config-dir first"
         ));
     }
-    Ok(folder)
+    let uncounted = (listed.account.kind == AccountKind::Api).then(|| uncounted(&folder));
+    uncounted.flatten().map_or(Ok(folder), |why| {
+        let why = printable(why.trim_end_matches('.')).into_owned();
+        Err(format!("it pays by an API key. {why}"))
+    })
 }
 
 /// The yeses that were kept for one launch, by their names.

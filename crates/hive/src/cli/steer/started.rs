@@ -16,6 +16,12 @@
 //! 2. **Whether it starts.** `session.started` says that it did. An end of the session before any start says that
 //!    it did not. The daemon's log says why, or in which file the harness said it, and the words name both files.
 //!
+//! Of an account that pays by an API key that line says so, since each request costs money there, and what is left
+//! today of the budget that the accounts file sets ([`pays`]). It stands with the decision, so also where the start
+//! fails or is not seen in time. A budget that a command set there may be lower, so the words name the file. What is
+//! left is by what Hive has counted. Where it could not count at all the daemon starts nothing there, so no whole budget
+//! is named for that.
+//!
 //! The command looks again after each pause of [`PAUSE_MS`], [`STARTS_WITHIN`] times at the most, and says it where
 //! neither came by then. It reads no clock and counts the pauses alone, so a daemon that is slow to answer makes the
 //! wait longer. Where a look fails it ends the wait and says what is not known. The launch stands in both cases, so
@@ -29,12 +35,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use hive_api::contract::live::EventPage;
-use hive_core::account::Account;
+use hive_api::contract::views::{AccountPage, CostSum};
+use hive_core::account::{Account, AccountKind};
+use hive_core::cost::Money;
 use hive_core::event::placement::Chosen;
 use hive_core::id::SessionId;
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::EndCause;
+use hive_registry::kinds::accounts;
+use hive_registry::registry::Snapshot;
 use hive_tui::actions::start::became::{self, KINDS, STOPPED, Stands, not_told};
+use hive_tui::page::words;
 
 use super::launch::said;
 use crate::cli::code::Code;
@@ -96,13 +107,64 @@ fn runs_on(chosen: &Chosen, accounts: &[Account]) -> Option<String> {
     Some(format!("It runs on the account {name}.\n"))
 }
 
+/// What the command says of who pays for a session that runs as `chosen`, where its account pays by an API key by
+/// the accounts file of `files`, and `None` for every other.
+fn pays(look: &Look<'_>, files: &Snapshot, chosen: &Chosen) -> Option<String> {
+    let on = chosen.account.as_ref()?;
+    let AccountRef::Listed { account } = on else {
+        return None;
+    };
+    let mut listed = accounts::of(files)?.listed.iter();
+    let listed = listed.find(|one| one.account.id == *account)?;
+    if listed.account.kind != AccountKind::Api {
+        return None;
+    }
+    let amount = |money| {
+        words::money(&CostSum {
+            money,
+            ..CostSum::default()
+        })
+    };
+    let left = |cap: Money| {
+        let page = look.get::<AccountPage>("accounts.list", "/v1/accounts", &[]);
+        let page = page.ok()?;
+        let today = page
+            .typed
+            .items
+            .iter()
+            .find(|one| one.reference == *on)?
+            .today;
+        let left = cap.micros().saturating_sub(today.money.micros());
+        let left = amount(Money::from_micros(left).ok()?);
+        // What an unpriced one cost is not in the sum.
+        let most = if today.unpriced.get() == 0 {
+            ""
+        } else {
+            " at the most"
+        };
+        Some(format!(
+            "{left}{most} is left today, by what Hive has counted"
+        ))
+    };
+    let of_file = listed.budget_per_day.map(|cap| {
+        let left = left(cap).unwrap_or_else(|| "nobody says what is left today".to_owned());
+        let cap = amount(cap);
+        format!(" Of the {cap} a day that the accounts file lets it cost {left}.")
+    });
+    Some(format!(
+        "{}{}\n",
+        became::pays(&printable(listed.account.name.as_str())),
+        of_file.unwrap_or_default()
+    ))
+}
+
 /// Follows the launch of `session` until it started or did not, and says what came of it. `shown` is the model with
-/// the effort that the files gave before the launch, where they gave one, and `accounts` are those of the person's list.
+/// the effort that the files gave before the launch, where they gave one, and `files` are those files.
 pub fn follow(
     call: &mut Call<'_, '_>,
     look: &Look<'_>,
     session: SessionId,
-    (shown, accounts): (Option<&str>, &[Account]),
+    (shown, files): (Option<&str>, &Snapshot),
     pause: &dyn Fn(Duration),
 ) -> Code {
     let mut is_told = false;
@@ -122,7 +184,10 @@ pub fn follow(
             is_told = true;
             let chosen = now.decided.as_ref();
             let model = chosen.and_then(|chosen| differs(session, chosen, shown));
-            let account = chosen.and_then(|chosen| runs_on(chosen, accounts));
+            let account = chosen.and_then(|chosen| {
+                let pays = pays(look, files, chosen);
+                pays.or_else(|| runs_on(chosen, &accounts::accounts(files)))
+            });
             for line in model.into_iter().chain(account) {
                 let shown = call.show(&serde_json::Value::Null, |_| line);
                 if shown != Code::Done {

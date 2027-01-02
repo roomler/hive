@@ -1242,9 +1242,9 @@ fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
 }
 
 /// The daemon may place the session on an account of the accounts file, so what the profile of each one brings is
-/// listed once, under all of its names. An account that pays by a key gets no launch, and neither does a profile
-/// that was set up for another home or whose folder is gone, so nothing of what they bring is listed, and the question
-/// says of each that no session starts on it, and why.
+/// listed once, under all of its names, and of one that pays by a key that is said. A profile that was set up for
+/// another home or whose folder is gone gets no launch, so nothing of what it brings is listed, and the question says of
+/// each that no session starts on it, and why.
 #[test]
 fn each_profile_that_the_launch_may_run_on_is_listed_once() {
     let at = At::not_set_up("steer-launch-accounts");
@@ -1274,6 +1274,10 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
             "..claude.sh",
         ),
         ("the profile of the account studio", "..claude-studio.sh"),
+        (
+            "the profile of the account paid, which pays by an API key",
+            "..claude-paid.sh",
+        ),
     ] {
         let list = format!(
             "from the folder and from {names}:\n  hook         \"Stop\": \"{command}\"  (the profile's skills/pears/SKILL.md)\n"
@@ -1287,17 +1291,16 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
     }
     assert_eq!(
         ran.errors.matches("Beside what Hive").count(),
-        2,
+        3,
         "{}",
         ran.errors
     );
     assert!(
-        ran.errors.contains("  profile  that of the first account in your order that takes a session then, of: the default profile, which is the profile of the account home; the profile of the account studio\n"),
+        ran.errors.contains("  profile  that of the first account in your order that takes a session then, of: the default profile, which is the profile of the account home; the profile of the account studio; the profile of the account paid, which pays by an API key\n"),
         "{}",
         ran.errors
     );
     for says in [
-        "Hive starts no session on the account paid: it pays by an API key",
         "Hive starts no session on the account other: Hive did not set up its profile in ",
         "Hive starts no session on the account gone: its profile is in ",
     ] {
@@ -1305,10 +1308,89 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
         let said = ran.errors.find(says);
         assert!(said.is_some() && said < asks, "{says}: {}", ran.errors);
     }
-    assert!(at.said().contains(".claude-studio"), "{}", at.said());
-    for passed in [".claude-paid", ".claude-other"] {
-        assert!(!at.said().contains(passed), "{}", at.said());
+    for kept in [".claude-studio", ".claude-paid"] {
+        assert!(at.said().contains(kept), "{}", at.said());
     }
+    assert!(!at.said().contains(".claude-other"), "{}", at.said());
+}
+
+/// Where the one account of the list pays by a key, the launch goes to the daemon, which says whether the session
+/// gets that key.
+#[test]
+fn a_launch_goes_to_the_daemon_where_the_one_account_pays_by_a_key() {
+    let at = At::new("steer-launch-by-key");
+    at.write(
+        "hive/accounts.toml",
+        &account(3, "paid", "api", ".claude-paid"),
+    );
+    at.set_up(".claude-paid");
+    let shop = at.folder("shop");
+    for words in WAYS {
+        let stub = takes();
+        let ran = at.launch(&stub, &shop, words, b"yes\n");
+        let sent = stub.commands.borrow().len();
+        assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+    }
+}
+
+/// Nobody counts what a session costs on a profile whose conversations the daemon does not read, so on the account
+/// that pays by a key the daemon takes no launch then, and the command says so in its words before it asks. It ends there
+/// where no other account is left.
+#[test]
+fn an_account_that_pays_by_a_key_gets_no_launch_where_hive_could_not_count() {
+    let at = At::new("steer-launch-uncounted");
+    let paid = account(3, "paid", "api", ".claude-paid");
+    let both = account(1, "home", "subscription", ".claude") + &paid;
+    at.set_up(".claude-paid");
+    let transcripts = at.home.folder().join("person/.claude-paid/projects");
+    std::fs::create_dir_all(&transcripts).expect("the folder of the transcripts");
+    let says = "Hive starts no session on the account paid: it pays by an API key. Hive could not count what a session costs there, so no budget would hold it.";
+    let shop = at.folder("shop");
+    for (others, list, goes) in [
+        (true, &paid, false),
+        (true, &both, true),
+        (false, &paid, true),
+    ] {
+        others_may_write(&transcripts, others);
+        at.write("hive/accounts.toml", list);
+        for words in WAYS {
+            let stub = takes();
+            let ran = at.launch(&stub, &shop, words, b"yes\n");
+            let sent = stub.commands.borrow().len();
+            let wanted = if goes { Code::Done } else { Code::Failed };
+            assert_eq!(
+                (ran.code, sent),
+                (wanted, usize::from(goes)),
+                "{}",
+                ran.errors
+            );
+            assert_eq!(
+                ran.errors.matches(says).count(),
+                usize::from(others),
+                "{}",
+                ran.errors
+            );
+            assert!(!ran.errors.contains("works all the same"), "{}", ran.errors);
+            if let Some(asks) = ran.errors.find("Type yes") {
+                let said = ran.errors.find(says);
+                assert!(
+                    goes && said.is_none_or(|said| said < asks),
+                    "{}",
+                    ran.errors
+                );
+            }
+        }
+    }
+
+    // On an account with a login nothing is paid by the request, so it is said and the launch goes.
+    let transcripts = at.home.folder().join("person/.claude/projects");
+    std::fs::create_dir_all(&transcripts).expect("the folder of the transcripts");
+    others_may_write(&transcripts, true);
+    at.write("hive/accounts.toml", &both);
+    let ran = at.launch(&takes(), &shop, WAYS[1], b"");
+    others_may_write(&transcripts, false);
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert!(ran.errors.contains("works all the same"), "{}", ran.errors);
 }
 
 /// Where the settings of the only profile let no launch start, the command says which file and which name it is,

@@ -11,7 +11,7 @@ use hive_tui::actions::start::became::STOPPED;
 
 use super::super::super::started::{PAUSE_MS, STARTED, STARTS_WITHIN};
 use super::super::{Ran, SESSION, Stub, Then, fake, nothing};
-use super::{At, takes};
+use super::{At, account, takes};
 use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
 
@@ -163,8 +163,12 @@ const DEEP: (&str, &str, Option<&str>) = ("deep", "large", Some("high"));
 
 /// Launches on the tier `deep` with a yes over these looks, and gives what the command said and how often it looked.
 fn launches(at: &At, looks: Vec<Option<Value>>) -> (Ran, usize) {
+    launched_over(at, Follows::new(looks))
+}
+
+/// [`launches`], over this daemon.
+fn launched_over(at: &At, daemon: Follows) -> (Ran, usize) {
     at.pauses.borrow_mut().clear();
-    let daemon = Follows::new(looks);
     let words = ["--brief", "Go on.", "--tier", "deep"];
     let ran = at.launch(&daemon, &at.folder("shop"), &words, b"yes\n");
     let question = "  runs on  deep, by your word: the model large at the effort high\n";
@@ -284,6 +288,106 @@ fn the_account_on_which_the_session_runs_is_said_after_the_yes() {
         let now = [decision, launched(), started()];
         let (ran, _) = launches(&at, vec![Some(page(&now))]);
         assert!(!ran.output.contains("on the account"), "{}", ran.output);
+    }
+}
+
+/// With the decision the command says where the session pays by an API key: on which account, and what is left today of
+/// the budget of the accounts file. Of an account with a login it says the account alone. What the file and the daemon say
+/// of another account that pays by a key, which stands before this one in both, is none of it.
+#[test]
+fn a_session_that_pays_by_a_key_says_on_which_account_and_what_is_left_today() {
+    const PAID: &str = "019af463-8f9b-7003-8203-040506070803";
+    const SPARE: &str = "019af463-8f9b-7003-8203-040506070804";
+    let at = At::new("steer-launch-pays");
+    at.set_up(".claude-paid");
+    at.set_up(".claude-spare");
+    let placed = |on: &str| {
+        let (kind, mut data) = decided("advise", DEEP, None);
+        data["placement"]["account"] = json!({"kind": "listed", "account": on});
+        data["placement"]["reason"]["account"] = json!({"kind": "priority"});
+        (kind, data)
+    };
+    let on = |on: &str| vec![Some(page(&[placed(on), launched(), started()]))];
+    // An entry of the file with this line for its budget, and the daemon's view of the account.
+    let listed = |n: u8, name: &str, kind: &str, budget: &str| {
+        let text = account(n, name, kind, &format!(".claude-{name}"));
+        text.replacen("\n\n", &format!("\n{budget}\n"), 1)
+    };
+    let seen = |n: u16, (id, name, kind): (&str, &str, &str), (money, unpriced): (u32, u32)| {
+        let mut view = fake::account(n, Some(name), Some(u32::from(n)), json!([]));
+        view["reference"]["account"] = id.into();
+        view["account"]["id"] = id.into();
+        view["account"]["kind"] = kind.into();
+        view["today"] = json!({"money": money, "unpriced": unpriced});
+        view
+    };
+    let pays = "The session pays by an API key, on the account paid, so each request costs money.";
+    for (kind, budget, today, says) in [
+        (
+            "api",
+            "budget_per_day_usd = 60\n",
+            Some((18_250_000, 0)),
+            format!(
+                "{pays} Of the $60.00 a day that the accounts file lets it cost $41.75 is left today, by what Hive has counted.\n"
+            ),
+        ),
+        (
+            "api",
+            "budget_per_day_usd = 60\n",
+            Some((18_250_000, 2)),
+            format!(
+                "{pays} Of the $60.00 a day that the accounts file lets it cost $41.75 at the most is left today, by what Hive has counted.\n"
+            ),
+        ),
+        (
+            "api",
+            "budget_per_day_usd = 60\n",
+            None,
+            format!(
+                "{pays} Of the $60.00 a day that the accounts file lets it cost nobody says what is left today.\n"
+            ),
+        ),
+        ("api", "", Some((18_250_000, 0)), format!("{pays}\n")),
+        (
+            "subscription",
+            "",
+            Some((18_250_000, 0)),
+            "It runs on the account paid.\n".to_owned(),
+        ),
+    ] {
+        let spare = listed(4, "spare", "api", "budget_per_day_usd = 33\n");
+        let text = spare + &listed(3, "paid", kind, budget);
+        at.write("hive/accounts.toml", &text);
+        let mut daemon = Follows::new(on(PAID));
+        if let Some(today) = today {
+            let spare = seen(4, (SPARE, "spare", "api"), (5_000_000, 7));
+            let views = json!([spare, seen(3, (PAID, "paid", kind), today)]);
+            let fake = std::mem::take(&mut daemon.stub.fake);
+            daemon.stub.fake = fake.with("/v1/accounts", fake::page(views));
+        }
+        let (ran, _) = launched_over(&at, daemon);
+        assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+        let ends = format!("{says}{STARTED}");
+        assert!(ran.output.ends_with(&ends), "{}\n{ends}", ran.output);
+        let pays = ran.output.contains("pays by");
+        assert_eq!(pays, kind == "api", "{}", ran.output);
+    }
+
+    // It stands with the decision, so also where the start fails, comes late or is not seen.
+    at.write(
+        "hive/accounts.toml",
+        &account(3, "paid", "api", ".claude-paid"),
+    );
+    let recorded = || Some(page(&[placed(PAID), launched()]));
+    let crashed = page(&[placed(PAID), launched(), ended("crashed")]);
+    for (looks, code) in [
+        (vec![recorded()], Code::Done),
+        (vec![recorded(), None], Code::Done),
+        (vec![Some(crashed)], Code::Failed),
+    ] {
+        let (ran, _) = launched_over(&at, Follows::new(looks));
+        assert_eq!(ran.code, code, "{}", ran.errors);
+        assert!(ran.output.ends_with(&format!("{pays}\n")), "{}", ran.output);
     }
 }
 

@@ -43,7 +43,8 @@
 //!    on the same files. So the command says that nobody knows it and where to look ([`MAY_STAND`]), as it
 //!    does of a prompt.
 //! 7. Once the launch is recorded the command follows it for a short time, and says whether the session started,
-//!    and on which model it runs where that is not the one of the question (`started.rs`).
+//!    on which model it runs where that is not the one of the question, and who pays where that is an API key
+//!    (`started.rs`).
 //!
 //! What the question says of the tier is what the files say, and no promise: a budget can lower it or refuse
 //! the session. No route says before the launch what the budgets would leave of it. The words of the API name
@@ -66,7 +67,6 @@ use hive_core::id::{ProjectId, SessionId, WorkspaceId};
 use hive_core::place::{Spelling, System};
 use hive_core::placement::Tier;
 use hive_registry::file::{Disk as FilesOnDisk, Files, Root};
-use hive_registry::kinds::accounts;
 use hive_registry::problem::{Problem, Severity};
 use hive_registry::registry::Snapshot;
 use hive_router::contract::{For, Request};
@@ -339,14 +339,8 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
     if let Some(session) = follows
         && code == Code::Done
     {
-        let listed = accounts::accounts(&at.snapshot);
-        return follow(
-            call,
-            &look,
-            session,
-            (shown.as_deref(), &listed),
-            here.pause,
-        );
+        let of_files = (shown.as_deref(), &*at.snapshot);
+        return follow(call, &look, session, of_files, here.pause);
     }
     if finds_no_yes {
         return said(call, ANOTHER_BUILD, code);

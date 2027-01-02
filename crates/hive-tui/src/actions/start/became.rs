@@ -107,6 +107,11 @@ pub fn lowered(session: SessionId, chosen: &Chosen, runs: &str, not: &str) -> Op
     ))
 }
 
+/// What is said of a session that runs on the account `shown`, which pays by an API key.
+pub fn pays(shown: &str) -> String {
+    format!("The session pays by an API key, on the account {shown}, so each request costs money.")
+}
+
 /// What is said where the daemon did not say what the router decided.
 pub fn not_told(session: SessionId) -> String {
     format!(

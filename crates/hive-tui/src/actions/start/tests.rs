@@ -1149,6 +1149,79 @@ fn a_launch_whose_tier_a_budget_lowered_says_so_under_its_name_and_no_other_says
     }
 }
 
+/// Where the decision names an account of the list, the accounts are read at once, and one line says of the launch what a
+/// budget did to its tier and that it pays by an API key. Of an account with a login it says the first alone. While the
+/// accounts are not read nothing is said of either, and they are read again as something happens. Nothing more is read of
+/// a session that started. What is said is of the account of the decision, and not of another that pays by a key and
+/// stands before it.
+#[test]
+fn a_launch_that_pays_by_a_key_says_so_in_the_line_of_its_tier() {
+    let mut page = Table::new().answers["/v1/accounts"].clone();
+    let purse = page["items"][0]["reference"].clone();
+    assert_eq!(purse["kind"], "listed", "{purse}");
+    let mut spare = page["items"][0].clone();
+    let other = json!("019af463-8f9b-7003-8203-0405060708ff");
+    spare["reference"]["account"] = other.clone();
+    spare["account"]["id"] = other;
+    spare["account"]["name"] = json!("spare");
+    spare["account"]["kind"] = json!("api");
+    spare["today"] = json!({"money": 3_000_000, "unpriced": 0});
+    page["items"][0]["account"]["name"] = json!("work");
+    page["items"][0]["today"] = json!({"money": 18_250_000, "unpriced": 0});
+    let listed = page["items"].as_array_mut().expect("the accounts");
+    listed.insert(0, spare);
+    let lowered = "A budget lowered it from deep to standard: it runs on ";
+    let pays = "The session pays by an API key, on the account work, so each request costs money. $18.25 is counted there today.";
+    for (kind, from, has_started, fails) in [
+        ("api", None, false, false),
+        ("api", Some("deep"), true, false),
+        ("api", Some("deep"), false, true),
+        ("subscription", Some("deep"), true, false),
+        ("subscription", None, false, false),
+    ] {
+        let case = format!("{kind}, {from:?}, {has_started}, {fails}");
+        page["items"][1]["account"]["kind"] = json!(kind);
+        let (mut cockpit, now, what, read) = launched();
+        let (number, _) = read.expect("the event is read");
+        let recorded = outcome(&cockpit);
+        let effects = cockpit.on(Input::Read(number, Ok(event())), now);
+        let (number, _) = route(&effects).expect("the decision is read");
+        let (named, mut data) = decision("advise", from);
+        data["placement"]["account"] = purse.clone();
+        data["placement"]["reason"]["account"] = json!({"kind": "priority"});
+        let mut events = vec![(named, data)];
+        events.extend(has_started.then(started));
+        let effects = cockpit.on(Input::Read(number, Ok(log(&events))), now);
+        let (mut number, target) = route(&effects).expect("the accounts are read");
+        assert_eq!(target, "/v1/accounts", "{case}");
+        assert_eq!(outcome(&cockpit), recorded, "{case}: both in one line");
+        if fails {
+            let effects = cockpit.on(Input::Read(number, Err(Asked::NoDaemon)), now);
+            assert_eq!(
+                (route(&effects), outcome(&cockpit)),
+                (None, recorded.clone())
+            );
+            let again = happens(&mut cockpit, now).expect("they are read again");
+            assert_eq!(again.1, target, "{case}");
+            number = again.0;
+        }
+        let answer = page.to_string().into_bytes();
+        let next = route(&cockpit.on(Input::Read(number, Ok(answer)), now));
+        assert_eq!(next.is_some(), fails, "what happened since is read: {case}");
+        let (named, said) = outcome(&cockpit);
+        assert_eq!(said.starts_with(lowered), from.is_some(), "{case}: {said}");
+        assert_eq!(said.ends_with(pays), kind == "api", "{case}: {said}");
+        if kind != "api" && from.is_none() {
+            assert_eq!(said, recorded.1, "{case}");
+        }
+        assert_eq!(named, what, "{case}");
+        let more = next.or_else(|| happens(&mut cockpit, now));
+        let more = more.map(|read| read.1);
+        let of_events = more.is_some_and(|target| target.starts_with("/v1/events?"));
+        assert_eq!(of_events, !has_started, "{case}");
+    }
+}
+
 /// An answer that does not say it is one that says it no more. A read without an answer is made again as something
 /// happens, and nothing is said of it, however often it fails.
 #[test]

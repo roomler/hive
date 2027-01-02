@@ -23,7 +23,9 @@
 //! goes out again only after the form said so and where to look.
 //!
 //! Once the daemon recorded a launch, its events are read for the decision of the router. Where a budget lowered the
-//! tier, a line says so under the name of the launch ([`became`]), and where nobody can say, that is said. They are read
+//! tier, a line says so under the name of the launch ([`became`]), and where nobody can say, that is said. Where the
+//! decision names an account of the person's list, the accounts are read once as well, and the same line says of one
+//! that pays by an API key that each request costs money there, and what is counted there today. They are read
 //! again each time that something happens until the session started. Where it did not, that stands in the place of what
 //! was said of the launch before. What the launch was sent with is kept beside the form: one that is opened with
 //! nothing written holds it, and one that stands open is changed by the person alone, who swaps the two with ctrl+t.
@@ -38,11 +40,12 @@ use std::collections::BTreeSet;
 use hive_api::contract::command::Accepted;
 use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::live::EventPage;
-use hive_api::contract::views::{Installation, ProjectView};
+use hive_api::contract::views::{AccountPage, Installation, ProjectView};
+use hive_core::account::AccountKind;
 use hive_core::event::EventId;
 use hive_core::id::{NodeId, ProjectId, SessionId};
 use hive_core::place::Folder;
-use hive_core::placement::Tier;
+use hive_core::placement::{AccountRef, Tier};
 use hive_core::time::Timestamp;
 use serde_json::Value;
 
@@ -54,6 +57,7 @@ use crate::extend::{Ask, Panel, PanelStep, Said};
 use crate::load::Asked;
 use crate::page::Page;
 use crate::page::needs::plain;
+use crate::page::words;
 use crate::view::Selected;
 use crate::view::keys::Key;
 
@@ -77,6 +81,9 @@ const ROWS_BESIDE: usize = 3;
 /// The routes that the form reads, one after the other.
 const PROJECTS: &str = "/v1/projects";
 const INSTALLATION: &str = "/v1/installation";
+
+/// The route of the accounts, which is read where a launch goes onto one of the list.
+const ACCOUNTS: &str = "/v1/accounts";
 
 /// The path of the project in which the home files the work of a folder that no project file declares. No session
 /// is launched there, since a launch takes a folder that a project file declares.
@@ -248,6 +255,29 @@ struct Recorded {
     tier_told: bool,
     /// Whether an answer is under way.
     asked: bool,
+    /// The account of the list that it was placed on, until it is read how that one pays.
+    on: Option<On>,
+}
+
+/// The account of a launch, until the accounts are read.
+struct On {
+    account: AccountRef,
+    /// What is said of its tier, which goes into one line with who pays.
+    tier: Option<String>,
+    /// Whether the session started, so that nothing more is read of it.
+    started: bool,
+}
+
+/// What is said of who pays on `account`, where that is an API key by the accounts of `page`.
+fn who_pays(page: &AccountPage, account: &AccountRef) -> Option<String> {
+    let view = page.items.iter().find(|one| one.reference == *account)?;
+    let listed = view.account.as_ref();
+    let listed = listed.filter(|one| one.kind == AccountKind::Api)?;
+    Some(format!(
+        "{} {} is counted there today.",
+        became::pays(&plain(listed.name.as_str())),
+        words::money(&view.today)
+    ))
 }
 
 /// Hears which event records the call of a launch.
@@ -263,6 +293,7 @@ pub(super) fn recorded(what: &str, accepted: &Accepted) {
                 session: None,
                 tier_told: false,
                 asked: false,
+                on: None,
             });
         });
     }
@@ -288,14 +319,15 @@ fn is_answer(answer: &Result<Vec<u8>, Asked>) -> bool {
     }
 }
 
-/// The route to read next of a launch that was recorded: its event, which names the session, and then what became of
-/// that session.
+/// The route to read next of a launch that was recorded: its event, which names the session, then what became of
+/// that session, and the accounts where one of the list takes it.
 pub(super) fn reads() -> Option<String> {
     ASKED_OF.with_borrow_mut(|all| {
         let one = all.iter_mut().find(|one| !one.asked)?;
         one.asked = true;
         Some(match one.session {
             None => format!("/v1/events/{}", one.event),
+            Some(_) if one.on.is_some() => ACCOUNTS.to_owned(),
             Some(session) => format!(
                 "/v1/events?session={session}&kind={}&limit=100",
                 became::KINDS
@@ -305,7 +337,8 @@ pub(super) fn reads() -> Option<String> {
 }
 
 /// Takes the answer to the route that was read last. Gives what is said of the launch: that a budget lowered its tier,
-/// or that the daemon does not say whether one did, one of the two and once, and that its session did not start. What it
+/// or that the daemon does not say whether one did, one of the two and once, who pays where that is an API key, in the
+/// same line, and that its session did not start. What it
 /// was sent with then waits beside the form, unless somebody stopped the session. A read without an answer is made again
 /// as something happens, and nothing is said of it.
 pub(super) fn read(answer: Result<Vec<u8>, Asked>) -> Option<Said> {
@@ -330,6 +363,20 @@ pub(super) fn read(answer: Result<Vec<u8>, Asked>) -> Option<Said> {
             let said = says::TIER_NOT_KNOWN.to_owned();
             return is_unnamed.then_some(Said { what, said });
         };
+        if let Some(on) = one.on.take_if(|_| is_answered) {
+            let page = body.and_then(|body| serde_json::from_slice::<AccountPage>(&body).ok());
+            let pays = page.and_then(|page| who_pays(&page, &on.account));
+            if !on.started {
+                all.push(one);
+            }
+            let said: Vec<String> = on.tier.into_iter().chain(pays).collect();
+            let said = said.join(" ");
+            return (!said.is_empty()).then_some(Said { what, said });
+        }
+        if one.on.is_some() {
+            all.push(one);
+            return None;
+        }
         let page = body.and_then(|body| serde_json::from_slice::<EventPage>(&body).ok());
         let stands = page.as_ref().map(Stands::of);
         if let Some(said) = stands.as_ref().and_then(Stands::failed) {
@@ -352,8 +399,20 @@ pub(super) fn read(answer: Result<Vec<u8>, Asked>) -> Option<Said> {
                 became::lowered(session, chosen, &runs, "")
             }),
         };
+        let started = stands.as_ref().is_some_and(|stands| stands.started);
+        let account = stands.and_then(|stands| stands.decided?.account);
+        let listed = account.filter(|on| !one.tier_told && matches!(on, AccountRef::Listed { .. }));
         one.tier_told |= is_answered;
-        if !stands.is_some_and(|stands| stands.started) {
+        if let Some(account) = listed {
+            one.on = Some(On {
+                account,
+                tier: said,
+                started,
+            });
+            all.push(one);
+            return None;
+        }
+        if !started {
             all.push(one);
         }
         said.map(|said| Said { what, said })
