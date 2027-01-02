@@ -46,6 +46,8 @@ Nobody closes a task that has an open line, the person included.
 - **A verifier** ticks a line that names its role, and only where Hive gave it that role and it never owned the task. It may be a worker of the owner.
 - **A line of the person** is asked for last, once no other line is open and the task is in review.
 - A line is never rewritten. A changed line is a new one with a tick of its own, and the old one goes, with its tick.
+- **A title** is given by whoever gives the work: the person and the head of the run. Over a title that the person gave, only the person gives another one.
+- **A tick is taken back** by the person alone, whoever gave it. The line is open again and is ticked as before, and only by who judged the work after the tick was taken back: a verifier that read it earlier, or a script that started earlier, ticks nothing. A closed task is taken up again first.
 - **A tick stands while the task is worked on for the first time**, also where it goes from review back to work. A task that was done and is taken up again, which a worker cannot do, needs each tick anew, whoever gave it: the earlier ticks judged the work as it stood then. They stay to be read, with their times. A tick names what it judged, so a review or a script that began before the task was taken back ticks nothing after it.
 - The changes and ticks of a task stand in the order in which Hive took them, also where a clock was set back.
 - An agent that ended changes nothing more, and a checklist has 50 lines at the most.

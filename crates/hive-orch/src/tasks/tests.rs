@@ -1,6 +1,7 @@
 //! The tests of the rules of a task: each cell of the table of the module, and what holds after
 //! any row of commands.
 
+mod correct;
 mod drawn;
 mod world;
 
@@ -572,6 +573,10 @@ fn a_mirror_and_a_task_of_another_run_are_left_alone() {
             tick(&mirror, &asker, line_id(1), own.clone(), world::now()),
             Err(Refusal::Mirror)
         );
+        assert_eq!(
+            untick(&mirror, &asker, line_id(1), world::now()),
+            Err(Refusal::Mirror)
+        );
     }
     let stranger = Asker::Agent(&world.stranger);
     assert_eq!(
@@ -610,6 +615,11 @@ fn a_refusal_is_a_sentence() {
         Refusal::Open(vec![line_id(1)]),
         Refusal::OfRole("reviewer".parse().unwrap()),
         Refusal::JudgedBefore,
+        Refusal::TitleOfLead,
+        Refusal::TitleOfPerson,
+        Refusal::UntickOfPerson,
+        Refusal::Closed,
+        Refusal::NotChecked,
         Refusal::Rule(TaskError::Workspace),
     ] {
         let text = refusal.to_string();

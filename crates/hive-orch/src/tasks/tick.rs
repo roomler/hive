@@ -53,7 +53,7 @@ pub enum ScriptEnd {
 /// # Errors
 ///
 /// A line is ticked by the one that it names and by nobody else, once, and for the work as it stands
-/// since the task was last taken back from `done`.
+/// since the task was last taken back from `done` and since a tick of the line was last taken back.
 pub fn tick(
     held: &Held,
     asker: &Asker<'_>,
@@ -86,7 +86,7 @@ pub fn tick(
         }
         (Checker::Person {}, Asker::Person(_)) | (Checker::Agent {}, _) => {}
     }
-    held.judges_this_round(judged)?;
+    held.judges_this_round(line, judged)?;
     let at = held.next(clock);
     let check = Check::new(CheckFields {
         at,
@@ -112,7 +112,8 @@ pub fn tick(
 /// # Errors
 ///
 /// The task was dropped, the line went or was ticked while the script ran, the line names another
-/// script, or the task was taken back from `done` since the script started. Then nothing is written.
+/// script, or the task was taken back from `done` or a tick of the line was taken back since the script
+/// started. Then nothing is written.
 pub fn script_ended(
     held: &Held,
     line: ChecklistItemId,
@@ -129,7 +130,7 @@ pub fn script_ended(
     if item.by != of_line {
         return Err(Refusal::OtherScript);
     }
-    held.judges_this_round(ran.judged)?;
+    held.judges_this_round(line, ran.judged)?;
     let (task, item) = (held.task.id, line);
     let Ran {
         exit, took, output, ..

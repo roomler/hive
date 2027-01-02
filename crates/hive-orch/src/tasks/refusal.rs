@@ -56,10 +56,21 @@ pub enum Refusal {
     OfRole(RoleName),
     /// The agent owned the task, so it verifies none of its lines.
     DidTheWork,
-    /// What was judged is the task as it stood before it was last taken back from `done`.
+    /// What was judged is the task as it stood before it was last taken back from `done`, or before a tick of
+    /// the line was taken back.
     JudgedBefore,
     /// The script that ran is not the one that the line names.
     OtherScript,
+    /// Only the head of the run and the person give a task another title.
+    TitleOfLead,
+    /// The person gave the title.
+    TitleOfPerson,
+    /// Only the person takes a tick back.
+    UntickOfPerson,
+    /// The task is done or dropped.
+    Closed,
+    /// The line holds no tick to take back.
+    NotChecked,
     /// A rule of the task or of the check, as the core names it.
     Rule(TaskError),
 }
@@ -130,9 +141,18 @@ impl fmt::Display for Refusal {
                 f.write_str("An agent that owned the task verifies none of its lines.")
             }
             Self::JudgedBefore => f.write_str(
-                "The task was done and is worked on again since you read it: read it anew and judge the work as it stands now.",
+                "The task was done and is worked on again since you read it, or the person took a tick of this line back: read it anew and judge the work as it stands now.",
             ),
             Self::OtherScript => f.write_str("The line names another script than the one that ran."),
+            Self::TitleOfLead => {
+                f.write_str("A worker gives a task no other title: ask your coordinator.")
+            }
+            Self::TitleOfPerson => {
+                f.write_str("The person gave the task its title, so only they change it.")
+            }
+            Self::UntickOfPerson => f.write_str("Only the person takes a tick back."),
+            Self::Closed => f.write_str("The task is closed: take it up again first."),
+            Self::NotChecked => f.write_str("The line is not checked."),
             Self::Rule(rule) => write!(f, "Not written: {rule}."),
         }
     }
