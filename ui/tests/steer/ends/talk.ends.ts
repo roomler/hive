@@ -29,6 +29,7 @@ const ROUND = 17;
 const FIELD = ".conversation .talk textarea";
 const LINE = ".conversation .talk .why";
 const SEND = ".conversation .talk button[type=submit]";
+const INTERRUPT = ".conversation .talk button[data-does=interrupt]:not([aria-disabled])";
 const ON_THE_WAY = ".conversation .on-the-way article";
 const DIALOG = ".over-talk dialog";
 
@@ -166,7 +167,9 @@ test("the arrows step through what the person said before, and Escape interrupts
     assert.equal(await written(tab), "typed");
     assert.deepEqual(commands(tab), [], "a step sends nothing");
     // Escape presses no button, so the control takes it as the click of a reader of the screen: it has to stand for half
-    // a second, and a second click within that is the first one once more. One press is enough then.
+    // a second, and a second click within that is the first one once more. One press is enough then. The page that came
+    // back may not know yet that a turn runs: until then no control is there that takes it, and Escape does nothing.
+    await tab.wait(INTERRUPT);
     const before = await tab.run<number>("performance.now()");
     await tab.waitFor((before) => performance.now() - Number(before) > 600, before);
     await tab.press("Escape");
