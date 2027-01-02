@@ -7,6 +7,7 @@
 
 mod alike;
 mod all;
+mod budget;
 mod hub;
 mod launching;
 mod over;

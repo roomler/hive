@@ -293,7 +293,7 @@ pub(super) struct NotTaken {
     /// Why, for the person.
     pub fault: Fault,
     /// Whether the daemon may have taken it all the same.
-    may_stand: bool,
+    pub may_stand: bool,
 }
 
 impl NotTaken {
