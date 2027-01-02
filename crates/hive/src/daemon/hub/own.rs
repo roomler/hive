@@ -47,8 +47,8 @@
 //! # When it is asked
 //!
 //! When the command comes ([`judged`]), and once more right before the harness starts ([`stands_still`]): the two
-//! looks at the file have to find the same length ([`OnDisk::is_as`]). What the hub holds is taken under its lock,
-//! and the disk is looked at with no lock, so the judgement stands apart from both.
+//! looks at the file have to find the same length ([`OnDisk::is_as`]). What the hub holds is taken under its lock
+//! ([`Hub::facts_of`]), and the disk is looked at with no lock, so the judgement stands apart from both.
 //!
 //! **The gaps that stay.** Between the second look and the first line of the new process somebody can take the
 //! session up in a terminal. Its first hook names that process then, and the watch knows of two. A terminal without the
@@ -68,8 +68,12 @@ use hive_core::id::{AgentId, ExternalId, RunId, SessionId};
 use hive_core::placement::Placement;
 use hive_core::spine::{EndCause, SessionEnd};
 use hive_core::time::Timestamp;
+use hive_store::contract::{Reader, Store};
+use hive_store::projections::tree::last::Last;
 
+use super::{Hub, end_of, lock, tree_of};
 use crate::daemon::watch::ran::Ran;
+use crate::enforce::launch;
 
 /// The field of `sessions.continue` with which the person says that they closed the session on another system.
 pub const CLOSED_ELSEWHERE: &str = "closed_elsewhere";
@@ -374,6 +378,8 @@ pub struct Known {
     pub harness_id: Option<ExternalId>,
     /// Its last placement.
     pub placement: Placement,
+    /// Whether Hive goes on with such a session at all, as the run tree says it of who started it.
+    pub goes_on: bool,
     /// Whether it is of the node of this daemon.
     pub is_of_this_node: bool,
     /// What the log lost that waits for the word of the person.
@@ -396,6 +402,80 @@ impl Lost {
         let mut problem = Problem::new(ErrorCode::CommandRefused, self.says.as_str());
         problem.parameter = Some(UNKNOWN_EVENTS.into());
         problem
+    }
+}
+
+impl<S: Store> Hub<S>
+where
+    S::Reader: Reader + Send + Sync,
+{
+    /// What the log holds of `session`, and `None` where it holds no start of it.
+    pub(crate) fn known_of(&self, session: SessionId) -> Option<Known> {
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        let (run, agent) = tree.run_and_agent(session)?;
+        let records = tree.sessions(agent);
+        let record = records.into_iter().find(|record| record.id == session)?;
+        let last = tree.placements(session).pop();
+        let placement = last.map_or_else(|| record.placement.clone(), |(_, last)| last);
+        Some(Known {
+            run,
+            agent,
+            harness_id: record.harness_id.clone(),
+            is_of_this_node: placement.node() == self.installation.node,
+            placement,
+            goes_on: tree.goes_on_in_hive(session),
+            lost: self.lost_now(),
+        })
+    }
+
+    /// What the log lost that waits for the word of the person, where something did.
+    fn lost_now(&self) -> Option<Lost> {
+        let lost = self.standing.lost()?;
+        let waits = lost.waits()?;
+        let what = launch::lost(waits.told().into());
+        let apart = waits.apart().map(|apart| format!(" {apart}"));
+        Some(Lost {
+            shown: lost.shown(),
+            says: format!(
+                "{what} Until then Hive goes on with no session without your yes, for each return anew.{}",
+                apart.unwrap_or_default()
+            ),
+        })
+    }
+
+    /// What the hub holds of `session`, and `None` where the log holds no start of it.
+    pub(crate) fn facts_of(&self, session: SessionId) -> Option<Facts> {
+        let waits = self.waiting_live().contains_key(&session);
+        let here = |session: SessionId| {
+            self.launches.now().is_some_and(|launches| {
+                let held = launches.held();
+                // Nobody says what it holds as before it runs, so nothing is started then.
+                launches.beginning().contains_key(&session)
+                    || held.is_none_or(|held| held.contains(&session))
+            })
+        };
+        let now = self.clock.now();
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        let mut watch = lock(&self.watch);
+        let (_, agent) = tree.run_and_agent(session)?;
+        let others = tree.sessions(agent).into_iter().map(|other| other.id);
+        let another = others.filter(|other| *other != session).find(|other| {
+            let may_run = matches!(watch.ran(*other), Ran::May(_));
+            may_run || here(*other) || end_of(tree, *other).is_none()
+        });
+        Some(Facts {
+            here: here(session),
+            ran: watch.ran(session),
+            another,
+            is_hives: (tree.processes(session)).is_some_and(Last::is_hives),
+            end: end_of(tree, session).cloned(),
+            last: tree.lost_at(session)?,
+            waits,
+            started: watch.system_started(now),
+            now,
+        })
     }
 }
 
