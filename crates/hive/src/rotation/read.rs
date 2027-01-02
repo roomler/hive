@@ -14,6 +14,7 @@ use hive_core::event::turn::GoesOn;
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
+use hive_orch::rotation::policy::Beside;
 use hive_orch::rotation::read::{Held, Inside, Life, Word, inside};
 use hive_orch::timers::book::Book;
 use hive_store::contract::{
@@ -148,6 +149,11 @@ fn begins() -> [(i64, Value); 2] {
     [(0, start), (1, prompt)]
 }
 
+/// The stop of the turn by the person.
+fn interrupts() -> Value {
+    hook("Interrupt", json!({"source": "user", "reason": "stop"}))
+}
+
 /// What the log of the hub says of its one session.
 fn read(hub: &Hubbed) -> (Inside, Life) {
     let texts = hub.texts();
@@ -252,7 +258,7 @@ fn a_session_is_free_once_the_hook_of_its_end_counted_nothing() {
         ),
         (
             "a turn that was stopped",
-            hook("Interrupt", json!({"source": "user", "reason": "stop"})),
+            interrupts(),
             Some(Held::NotCounted),
         ),
     ] {
@@ -517,8 +523,21 @@ fn what_a_session_had_ends_with_its_process_but_for_a_prompt_that_waits() {
     }
 }
 
-/// A worker that the run tree holds as one that goes on holds its session, and the end of the process ends it, also
-/// where no hook told of its end. One that is over holds nothing, since the harness says what it left.
+/// One hook tells of a session of which the log holds nothing, as one that began before Hive was set up. That is one
+/// process, though the log has a start and a return of it.
+#[test]
+fn a_session_that_is_first_seen_as_it_goes_on_has_one_process() {
+    let mut hub = hub_with(7, |parts, _| Hub::new(parts));
+    let resumes = hook("SessionStart", json!({"source": "resume"}));
+    let prompt = hook("UserPromptSubmit", json!({"prompt": "Go on."}));
+    give(&mut hub, &[(0, resumes), (1, prompt), (10, stops())]);
+    let (inside, life) = read(&hub);
+    assert_eq!(inside.held(&life, &Word::Rests), None);
+}
+
+/// A worker that the run tree holds as one that goes on holds its session until a hook tells of its end, its process
+/// ends, or a turn ended since and nothing says that it goes on: an interrupt ends a worker, and no hook tells of it.
+/// Each row says what holds the session where its harness says that it rests, and where nobody says it.
 #[test]
 fn a_worker_holds_its_session_until_it_or_its_process_ends() {
     let mut rows = Rows::default();
@@ -528,14 +547,68 @@ fn a_worker_holds_its_session_until_it_or_its_process_ends() {
     let resumes = (100, hook("SessionStart", json!({"source": "resume"})));
     let prompt = in_turn("p2", hook("UserPromptSubmit", json!({"prompt": "Go on."})));
     let next = [(101, prompt), (110, in_turn("p2", stops()))];
-    let at_work = vec![starts(10), (15, stops())];
-    let gone = [&at_work[..], &[closes, resumes], &next].concat();
-    for (name, hooks, expected) in [
-        ("at work", at_work, Some(Held::Workers(1))),
-        ("done", vec![starts(10), ends(12), (15, stops())], None),
-        ("gone with its process", gone, None),
+    let counts = || {
+        let worker = json!([{"id": "a11", "type": "subagent", "status": "running"}]);
+        stops_with(worker, json!([]))
+    };
+    let (stopped, counted) = ((15, interrupts()), (15, counts()));
+    let gone = [&[starts(10), counted.clone(), closes, resumes][..], &next].concat();
+    let interrupted = [&[starts(10), stopped.clone()][..], &next].concat();
+    let works_on = [&next[..1], &[(110, in_turn("p2", counts()))]].concat();
+    let works_on = [&[starts(10), counted.clone()][..], &works_on].concat();
+    let worker = Some(Held::Workers(1));
+    let nobody_says = Word::Not {
+        why: "is none of Hive's".to_owned(),
+        beside: Beside::Unknown,
+    };
+    let unsaid = Some(Held::Said("is none of Hive's".to_owned(), Beside::Unknown));
+    for (name, hooks, where_it_rests, where_nobody_says) in [
+        (
+            "began behind the end of the turn",
+            vec![(10, stops()), starts(12)],
+            &worker,
+            &worker,
+        ),
+        // The harness says that it rests, so the worker that it counted then is over.
+        (
+            "counted at the end",
+            vec![starts(10), counted],
+            &None,
+            &worker,
+        ),
+        ("counted at the next end as well", works_on, &None, &worker),
+        (
+            "done",
+            vec![starts(10), ends(12), (15, stops())],
+            &None,
+            &unsaid,
+        ),
+        ("gone with its process", gone, &None, &unsaid),
+        (
+            "the turn was stopped",
+            vec![starts(10), stopped],
+            &Some(Held::NotCounted),
+            &worker,
+        ),
+        (
+            "the turn was stopped, and the next one ended",
+            interrupted,
+            &None,
+            &unsaid,
+        ),
     ] {
-        rows.row(name, held(&hooks).as_ref(), expected.as_ref());
+        let (inside, life) = read(&told(&hooks));
+        for (word, expected) in [
+            (&Word::Rests, where_it_rests),
+            (&nobody_says, where_nobody_says),
+        ] {
+            let held = inside.held(&life, word);
+            rows.row(
+                &format!("{name}, {word:?}"),
+                held.as_ref(),
+                expected.as_ref(),
+            );
+        }
     }
 }
 
@@ -742,6 +815,7 @@ fn a_session_is_free_where_its_hooks_and_its_stream_say_so_together() {
             hook("UserPromptSubmit", json!({"prompt": "Go on."})),
         ))
     };
+    let worker = || Hook(by_a_worker(hook("SubagentStart", json!({}))));
     let of_next = |came: Came| match came {
         Hook(input) => Hook(in_turn("p2", input)),
         line => line,
@@ -781,6 +855,44 @@ fn a_session_is_free_where_its_hooks_and_its_stream_say_so_together() {
                 state("running"),
                 prompts("p2"),
                 of_next(stops()),
+                result(),
+                state("idle"),
+            ],
+        ),
+        // An interrupt ends the worker as well, and no hook tells of that. It counts nothing either, so the session is
+        // free at the end of the next turn.
+        (
+            "an interrupt while the turn waits for a worker",
+            vec![
+                state("running"),
+                worker(),
+                Hook(interrupts()),
+                result(),
+                state("idle"),
+                state("running"),
+                prompts("p2"),
+                begins("h1"),
+                of_next(stops()),
+                ends("h1", "success"),
+                result(),
+                state("idle"),
+            ],
+        ),
+        (
+            "an interrupt while a worker runs in the background",
+            vec![
+                state("running"),
+                set(&["local_agent"]),
+                worker(),
+                Hook(interrupts()),
+                set(&[]),
+                result(),
+                state("idle"),
+                state("running"),
+                prompts("p2"),
+                begins("h1"),
+                of_next(stops()),
+                ends("h1", "success"),
                 result(),
                 state("idle"),
             ],

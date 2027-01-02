@@ -365,6 +365,27 @@ fn the_last_turn_has_to_have_an_end_that_counted_no_prompt() {
             ],
             counted(&[], 1),
         ),
+        (
+            "the end of a turn alone makes it the one of the last time",
+            vec![
+                begins(1, 20, "10:05:00"),
+                begins(2, 21, "10:06:00"),
+                ends(2, 22, "10:07:00", nothing()),
+                ends(1, 23, "10:08:00", count(&[], 1)),
+            ],
+            counted(&[], 1),
+        ),
+        // The clock was set back behind the first turn, and a turn of before came late behind the second.
+        (
+            "a prompt waits by a turn that is the last one by no order alone",
+            vec![
+                begins(1, 20, "10:01:00"),
+                ends(1, 21, "10:01:30", count(&[], 1)),
+                begins(2, 22, "10:00:30"),
+                ends(2, 23, "10:00:40", nothing()),
+            ],
+            counted(&[], 1),
+        ),
         // Two ends of one turn.
         (
             "a later end counts a prompt",
@@ -608,6 +629,26 @@ fn a_second_process_on_the_session_holds_it() {
             2,
         ),
         (
+            "one hook tells of a start and a return",
+            vec![
+                closes(20, "10:03:00", "closed"),
+                starts(21, "10:03:10"),
+                resumes(22, "10:03:10"),
+            ],
+            0,
+        ),
+        (
+            "it is taken up twice behind a start that was closed at once",
+            vec![
+                closes(20, "10:03:00", "closed"),
+                starts(21, "10:03:10"),
+                closes(22, "10:03:10", "closed"),
+                resumes(23, "10:03:10"),
+                resumes(24, "10:03:11"),
+            ],
+            2,
+        ),
+        (
             "more ends than starts",
             vec![
                 closes(20, "10:03:00", "closed"),
@@ -689,11 +730,11 @@ fn what_ran_in_a_process_is_gone_with_it() {
         };
         let workers = |workers: usize| Some(Held::Workers(workers));
         for (began, goes_on) in [
-            (&["10:02:00"][..], if is_gone { None } else { workers(1) }),
+            (&["10:02:40"][..], if is_gone { None } else { workers(1) }),
             (&["10:03:00"], if is_gone { None } else { workers(1) }),
             (&["10:03:01"], workers(1)),
             (
-                &["10:02:00", "10:03:01"],
+                &["10:02:40", "10:03:01"],
                 workers(if is_gone { 1 } else { 2 }),
             ),
         ] {
@@ -708,6 +749,95 @@ fn what_ran_in_a_process_is_gone_with_it() {
         resumes(31, "10:03:10"),
     ]);
     assert_eq!(held(&alarm), counted(&[], 1));
+}
+
+/// No hook tells of a worker that an interrupt ended. One that began before the last end of a turn is over where the
+/// harness says that the session rests, and where it counted no worker at that end. Each row says what came behind the
+/// turn of `rests`, which ended at 10:02:30 with a count of nothing, when the worker began, and whether it is over where
+/// the harness says that the session rests and where nobody says it.
+#[test]
+fn a_worker_from_before_the_last_end_is_over_where_nothing_says_that_it_goes_on() {
+    let end = |goes_on| vec![ends(0, 20, "10:02:40", goes_on)];
+    let set_back = || {
+        vec![
+            begins(1, 20, "10:01:00"),
+            ends(1, 21, "10:01:30", nothing()),
+        ]
+    };
+    let (before, both, neither) = ("10:02:00", (true, true), (false, false));
+    for (name, more, began, expected) in [
+        ("counted nothing", vec![], before, both),
+        ("at the time of the end", vec![], "10:02:30", neither),
+        ("behind the end", vec![], "10:02:31", neither),
+        (
+            "counted a worker",
+            end(count(&["worker"], 0)),
+            before,
+            (true, false),
+        ),
+        (
+            "counted a command",
+            end(count(&["command"], 0)),
+            before,
+            both,
+        ),
+        ("did not count", end(Value::Null), before, (true, false)),
+        (
+            "a turn runs",
+            vec![begins(1, 20, "10:05:00")],
+            before,
+            neither,
+        ),
+        ("the clock was set back", set_back(), "10:01:10", both),
+        ("before the clock was set back", set_back(), before, neither),
+    ] {
+        let life = life(&rests_and(&more));
+        let is_over = |rests| life.outlived(time(began), rests);
+        assert_eq!((is_over(true), is_over(false)), expected, "{name}");
+    }
+    let mut starts = events("10:00:00");
+    starts.retain(|event| event["turn"].is_null());
+    let no_turn = life(&starts);
+    assert!(
+        !no_turn.outlived(time("10:00:01"), true),
+        "no turn of it ended"
+    );
+}
+
+/// What a worker did ended with the process that it ran in. Where the clock was set back between the end of that
+/// process and the start of the next, a worker of the next has a time from before the end: it is none of the process
+/// that is gone.
+#[test]
+fn a_worker_of_the_next_process_is_not_gone_with_the_one_before() {
+    for (next, rows) in [
+        (
+            "10:03:10",
+            [
+                ("10:02:40", true),
+                ("10:03:00", true),
+                ("10:03:01", false),
+                ("10:03:20", false),
+            ],
+        ),
+        (
+            "10:02:35",
+            [
+                ("10:02:34", true),
+                ("10:02:35", false),
+                ("10:02:40", false),
+                ("10:03:01", false),
+            ],
+        ),
+    ] {
+        let more = [
+            closes(30, "10:03:00", "closed"),
+            opens(31, next, "session.resumed"),
+        ];
+        let life = life(&rests_and(&more));
+        for (began, is_gone) in rows {
+            assert_eq!(life.is_gone(time(began)), is_gone, "{next}: {began}");
+        }
+    }
 }
 
 /// The harness moves a call of a server that takes two minutes to the background, and nobody has seen it say so.
@@ -867,7 +997,7 @@ fn what_is_known_to_run_is_said_before_what_nobody_knows() {
     let silent = Life::default();
     let of = |doing: Doing, workers: usize| Inside {
         doing,
-        workers: vec![time("10:02:00"); workers],
+        workers: vec![time("10:09:00"); workers],
     };
     let rests = || of(Doing::Idle, 0);
     let says = |beside| Word::Not {
@@ -951,7 +1081,7 @@ fn each_reason_reads_behind_the_name_of_a_session() {
         ),
         (
             Held::Processes(2),
-            "is open 2 times, as in a terminal beside the one in which it began",
+            "may be open 2 times, as in a terminal beside the one in which it began",
         ),
         (
             Held::NotCounted,

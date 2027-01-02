@@ -64,22 +64,31 @@ fn a_handoff_that_lacks_one_section_is_not_whole() {
     }
 }
 
-/// An agent that answers "None." under every heading leaves the goal to the pack, and its word on the rest
-/// stands: a handoff that says nothing at all does not take the place of what the transcript knows.
+/// An agent that has no goal left leaves it to the pack, and its word on the rest stands.
 #[test]
 fn a_handoff_without_a_goal_takes_it_from_the_pack() {
-    let none = Section::ALL.map(|section| format!("## {}\nNone.\n", section.heading()));
-    for wanted in WANTED {
-        let (document, built) = settled(wanted, &Heard::Words(Words::said(&none.concat())));
-        let document = document.expect("a handoff");
-        assert!(built && !document.complete);
-        for section in Section::ALL {
-            let expected = if section == Section::Goal {
-                "from the pack"
+    for none in ["None.", "None", "none.", " NONE. "] {
+        let texts = Section::ALL.map(|section| {
+            let text = if section == Section::Done {
+                "from the agent"
             } else {
-                "None."
+                none
             };
-            assert_eq!(document.sections.get(section), Some(expected));
+            format!("## {}\n{text}\n", section.heading())
+        });
+        for wanted in WANTED {
+            let (document, built) = settled(wanted, &Heard::Words(Words::said(&texts.concat())));
+            let document = document.expect("a handoff");
+            assert!(built && !document.complete, "{none}");
+            for section in Section::ALL {
+                let expected = match section {
+                    Section::Goal => "from the pack",
+                    Section::Done => "from the agent",
+                    _ => none.trim(),
+                };
+                let stands = document.sections.get(section).map(str::trim);
+                assert_eq!(stands, Some(expected), "{none}: {section:?}");
+            }
         }
     }
 }
@@ -114,12 +123,16 @@ fn a_handoff_with_gaps_is_filled_from_the_pack() {
 }
 
 /// A rotation goes on with a pack where the agent gave no handoff or its session was lost, and a handoff
-/// that was only to be kept leaves nothing behind.
+/// that was only to be kept leaves nothing behind. An agent that has nothing under any heading gave none: that does not
+/// take the place of what the transcript knows.
 #[test]
 fn without_a_handoff_a_rotation_goes_on_with_a_pack() {
+    let none = Section::ALL.map(|section| format!("## {}\nNone.\n", section.heading()));
     for heard in [
         Heard::Words(Words::said("I cannot do that.")),
         Heard::Words(Words::said("")),
+        Heard::Words(Words::said(&none.concat())),
+        Heard::Words(Words::said("## Goal\nNone\n")),
         Heard::Ended(EndCause::Crashed {}),
         Heard::Ended(EndCause::Killed {}),
         Heard::Ended(EndCause::Lost {}),
