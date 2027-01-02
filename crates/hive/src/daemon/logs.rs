@@ -208,6 +208,14 @@ pub fn says(home: &Path, text: &str) -> bool {
     last().is_ok_and(|last| String::from_utf8_lossy(&last).contains(text))
 }
 
+/// Whether any file of the logs of a home holds `text`, the rotated ones as well. One that does not read says nothing.
+pub fn say_anywhere(home: &Path, text: &str) -> bool {
+    (0..=Rotation::DAEMON.kept).any(|place| {
+        fs::read(Rotating::file_of(&home.join(LOGS), place))
+            .is_ok_and(|log| String::from_utf8_lossy(&log).contains(text))
+    })
+}
+
 /// A sink that starts each line with the time of the clock of the daemon, in UTC.
 pub struct Stamped<W> {
     sink: W,

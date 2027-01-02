@@ -377,7 +377,8 @@ fn what_counts_is_said_the_same_at_each_start() {
 }
 
 /// One bit of the number of a page in the index of the kinds leads to a page of the table, which SQLite refuses as one of
-/// the index. Nothing is written over that page: no event is lost with it, and each start gives the same of the log.
+/// the index. Nothing is written over that page: the start makes a new file with each event and a whole index, and the one
+/// after it finds nothing wrong.
 #[test]
 fn a_start_writes_no_index_over_a_page_of_the_table() {
     let home = TestHome::new("reindexed-leads").expect("a home of the test");
@@ -422,7 +423,16 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
         let views = views(&started, &texts);
         stop(started).expect("the daemon stops");
         assert_eq!(counts.held, 1_000, "the start {start}: {said}");
-        for says in ["is lost", ": made anew: "] {
+        let made = "Hive made a new one of everything that still read. It holds every event that the damaged file names, 1000 in all";
+        assert_eq!(said.contains(made), start == 0, "the start {start}: {said}");
+        // The store was closed, so none of its last events is missing unseen.
+        for says in [
+            "is lost",
+            "made anew: ",
+            "a part of the store is damaged",
+            "may be missing",
+            "did not stop cleanly",
+        ] {
             assert!(!said.contains(says), "the start {start}, {says}: {said}");
         }
         assert!(
@@ -431,6 +441,61 @@ fn a_start_writes_no_index_over_a_page_of_the_table() {
         );
         assert_eq!(first.get_or_insert_with(|| views.clone()), &views);
     }
+    let kept = hive_store::sqlite::anew::kept(home.folder()).expect("the home reads");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let was = fs::read(&kept[0].file).expect("the old file reads");
+    assert!(was == bytes, "the old file is as it was");
+}
+
+/// SQLite refuses a page of an index, and no new file can be made, here as a folder has its name. Each start goes on with the old
+/// file, serves every event, and says why it made no other and what nobody can say of that page. Once the name is free, the
+/// next start makes the new file.
+#[test]
+fn a_start_that_makes_no_new_file_says_what_nobody_can_say_of_a_refused_page() {
+    let home = TestHome::new("reindexed-refused").expect("a home of the test");
+    let mut store = store_of(&home);
+    let mut texts = Sample::Ep7.read().expect("the sample reads").texts;
+    texts.truncate(64);
+    store.append(texts.clone()).expect("the texts are taken");
+    store.close().expect("the store closes");
+    let file = home.folder().join(hive_store::sqlite::FILE);
+    let mut bytes = fs::read(&file).expect("the file reads");
+    let kind = b"tool.finished";
+    let page = (bytes.chunks_mut(PAGE))
+        .find(|page| page[0] == 10 && page.windows(kind.len()).any(|part| part == kind));
+    page.expect("a page of the index of the kinds").fill(0);
+    fs::write(&file, &bytes).expect("the file is written");
+    let part = home.folder().join(hive_store::sqlite::anew::PART);
+    fs::create_dir(&part).expect("a folder");
+    for start in 0..2 {
+        let (started, said) = start_of(&home);
+        let views = views(&started, &texts);
+        stop(started).expect("the daemon stops");
+        assert!(
+            views.iter().all(|(_, status, _)| *status == 200),
+            "{views:?}"
+        );
+        for says in [
+            "and Hive made no new one of it: ",
+            ". The next start tries again. It goes on with the file as it is",
+            "a part of the store is damaged: the index of the kinds. ",
+            "not made anew: the index of the kinds. The store stays as it was, and each event that the log holds is served. ",
+            "SQLite refuses a page of the index of the kinds, so nobody can say what stood there. No event is known to be missing",
+            "the index of the kinds does not agree with the log: no event is known to be missing with that",
+        ] {
+            assert!(said.contains(says), "the start {start}, {says}: {said}");
+        }
+        for says in ["said is lost", ": made anew: ", "Hive made a new one"] {
+            assert!(!said.contains(says), "the start {start}, {says}: {said}");
+        }
+    }
+    fs::remove_dir(&part).expect("the folder goes");
+    let (started, said) = start_of(&home);
+    stop(started).expect("the daemon stops");
+    assert!(
+        said.contains("It holds every event that the damaged file names, 64 in all"),
+        "{said}"
+    );
 }
 
 /// The log holds an event twice, so no index of the ids can be made, and that index lost another id as well. Each start tries it,
@@ -544,7 +609,8 @@ fn views(started: &Started, texts: &[String]) -> Vec<(String, u16, String)> {
 
 /// The index of the ids is damaged in each of three ways: a page of it holds zeros, holds what another one holds, or lost
 /// an entry. The store opens, the daemon starts, takes a hook and starts again, and each view is that of the same log in
-/// a whole store, from the first start on. The index is made anew at the first start, but where SQLite refuses the page.
+/// a whole store, from the first start on. The index is made anew at the first start, and where SQLite refuses the page a new
+/// file is made, with that index.
 #[test]
 fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
     let base = TestHome::new("reindexed-ids").expect("a home of the test");
@@ -627,18 +693,19 @@ fn a_damaged_index_of_the_ids_takes_nothing_from_any_view() {
                 );
             }
             stop(started).expect("the daemon stops");
-            // Of a page that SQLite refuses a start says what it does with it. Nothing is lost there either.
-            let of_each = |says: &str| !is_refused || says == "said is lost";
-            let says = [
+            for (says, is_said) in [
                 ("not made anew: ", false),
                 ("does not agree with the log: ", false),
+                (
+                    "It holds every event that the damaged file names, 1000 in all",
+                    start == 0 && is_refused,
+                ),
                 (
                     ": made anew: the index of the ids. No event of the log is lost with it",
                     start == 0 && !is_refused && case != "whole",
                 ),
                 ("said is lost", false),
-            ];
-            for (says, is_said) in says.into_iter().filter(|(says, _)| of_each(says)) {
+            ] {
                 assert_eq!(said.contains(says), is_said, "{what}, {says}: {said}");
             }
         }
