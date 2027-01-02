@@ -10447,17 +10447,19 @@ fn a_prompt_that_comes_while_the_session_is_stopped_takes_no_stop_back() {
     assert!(!replayed(&folder, CARRY), "the prompt is sent");
 }
 
-/// A launched session that the person resumed by hand in a terminal, after its harness ended, runs in a process
-/// that no keeper holds: the next start of the part lets it go and writes no loss of it, whether or not the log
-/// holds the end of the harness that Hive started. Where no hook told of the resume, it is lost.
+/// A launched session that the person resumed by hand in a terminal, after its harness ended, runs in a process that
+/// no keeper holds: the next start of the part lets it go and writes no loss of it. Where the log does not hold the
+/// end of the harness that Hive started, the loss of that one stands before the resume, so that the log says whose
+/// process runs the session now, and the session goes on. Where no hook told of the resume, it is lost.
 #[test]
 fn a_session_resumed_by_hand_is_not_lost_at_the_next_start() {
-    for (seen, resumed, expected) in [
-        (true, true, &["closed"][..]),
-        (false, true, &[]),
-        (false, false, &["lost"]),
+    for (seen, told, resumed, expected) in [
+        (true, false, true, &["closed"][..]),
+        (false, true, true, &["closed"]),
+        (false, false, true, &["lost"]),
+        (false, false, false, &["lost"]),
     ] {
-        let case = format!("its end seen: {seen}, resumed: {resumed}");
+        let case = format!("its end seen: {seen}, told by its hook: {told}, resumed: {resumed}");
         let home = Home::new("launched-part-by-hand").expect("a folder");
         let _ends = Ends(home.folder().to_owned());
         let kit = installed(home.folder());
@@ -10476,6 +10478,17 @@ fn a_session_resumed_by_hand_is_not_lost_at_the_next_start() {
             drop(launched);
             last_turn(&daemon, &folder);
         }
+        if told {
+            let reason = r#","reason":"other""#;
+            hook_after(
+                &daemon,
+                versions.clone(),
+                300_000,
+                &id,
+                "SessionEnd",
+                reason,
+            );
+        }
         if resumed {
             let source = r#","source":"resume""#;
             hook_after(&daemon, versions, 600_000, &id, "SessionStart", source);
@@ -10489,6 +10502,150 @@ fn a_session_resumed_by_hand_is_not_lost_at_the_next_start() {
             expected,
             "{case}: look at Ender::end in crates/hive/src/daemon/launched/part.rs"
         );
+        // The end that the keeper saw is by the clock of this machine, which is later than the hook of the test.
+        if !seen {
+            let stands = standing_end(&daemon, session);
+            assert_eq!(stands.is_none(), resumed, "{case}: {stands:?}");
+        }
+        let stores = daemon.memory.0.lock().expect("the store");
+        let tree = tree_of(&stores);
+        let last = tree.processes(session).expect("it was launched");
+        assert_eq!(last.is_hives(), !resumed, "{case}: whose process it is");
+    }
+}
+
+/// The process of Hive goes while the daemon runs, beside a terminal of the person: it is killed with its keeper, or
+/// alone, so that the keeper tells how it ended. Its end stands before the start of that terminal. So the session goes on
+/// there, also after the next start of a part that holds it still.
+#[test]
+fn an_end_beside_a_terminal_is_that_of_hives_process_alone() {
+    let killed = if cfg!(unix) { "killed" } else { "crashed" };
+    for (with_its_keeper, cause) in [(true, "lost"), (false, killed)] {
+        let home = Home::new("launched-part-beside").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(2));
+        let (id, versions) = (id_in(&folder), launched.versions());
+        let source = r#","source":"startup""#;
+        hook(&daemon, &launched, &id, "SessionStart", source);
+        let source = r#","source":"resume""#;
+        hook_after(
+            &daemon,
+            versions.clone(),
+            1_000,
+            &id,
+            "SessionStart",
+            source,
+        );
+        let prompt = r#","prompt":"On in the terminal.""#;
+        hook_after(&daemon, versions, 2_000, &id, "UserPromptSubmit", prompt);
+        let read = |name| std::fs::read(folder.join(name)).expect("what the keeper left");
+        let reach: Reach = serde_json::from_slice(&read(REACH)).expect("the reach");
+        let record: Record = serde_json::from_slice(&read(TREE)).expect("the record");
+        if with_its_keeper {
+            hive_testkit::fake::orphan::kill(reach.keeper);
+            assert!(gone_within(reach.keeper), "the keeper goes");
+        }
+        if start_of(record.harness).is_some() {
+            hive_testkit::fake::orphan::kill(record.harness);
+        }
+        assert!(gone_within(record.harness), "the harness goes");
+        daemon.within("its end is recorded", || !ends(&daemon).is_empty());
+        drop(launched);
+        for start in ["before the next start", "after it"] {
+            assert_eq!(
+                ends(&daemon),
+                [cause],
+                "{start}: look at launched/ending.rs"
+            );
+            assert_eq!(standing_end(&daemon, session), None, "{cause}, {start}");
+            let mut again = part(every_seam(home.folder()), &kit, &Arc::default());
+            daemon.start(&mut again);
+            daemon.within("the part lets the session go", || again.held().is_empty());
+        }
+        let stores = daemon.memory.0.lock().expect("the store");
+        let tree = tree_of(&stores);
+        let last = tree.processes(session).expect("it was launched");
+        assert!(!last.is_hives(), "{cause}: the terminal runs it");
+    }
+}
+
+/// The person opens a session of Hive in a terminal, closes it there, and goes on in Hive's own field. Then the process
+/// of Hive is killed with its keeper, or alone. Its end is recorded and stands, as nobody is in the session any more,
+/// and the next start of the part writes no second one.
+#[test]
+fn hives_process_has_its_end_after_a_terminal_beside_it_closed() {
+    let killed = if cfg!(unix) { "killed" } else { "crashed" };
+    for (with_its_keeper, cause) in [(true, "lost"), (false, killed)] {
+        let home = Home::new("launched-part-beside-closed").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        let (id, versions) = (id_in(&folder), launched.versions());
+        let tells = |millis, point: &str, more: &str| {
+            hook_after(&daemon, versions.clone(), millis, &id, point, more);
+        };
+        tells(0, "SessionStart", r#","source":"startup""#);
+        tells(1_000, "SessionStart", r#","source":"resume""#);
+        tells(2_000, "SessionEnd", r#","reason":"prompt_input_exit""#);
+        assert_eq!(ends(&daemon), ["closed"], "the terminal is closed");
+        let lines = stream_lines(&folder).len();
+        (daemon.ask(
+            &launched,
+            "sessions.prompt",
+            Some(session),
+            &text("On in Hive."),
+        ))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+        daemon.within("the prompt gets its turn", || {
+            stream_lines(&folder).len() > lines
+        });
+        // The kit dates each command at the start of the session, and a daemon as it comes: behind the end.
+        let prompt = of_kind(&daemon, "session.prompted").pop();
+        let prompt = Event::new(EventFields {
+            id: EventId::new(at(), [97; RANDOM_BYTES]),
+            at: after_the_start(2_500).now(),
+            ..(*prompt.expect("the prompt")).clone()
+        });
+        let prompt = serde_json::to_string(&prompt.expect("an event")).expect("JSON");
+        daemon.memory.run(|writing| {
+            (writing.writer().append(vec![prompt])).expect("the store takes it");
+        });
+        tells(3_000, "UserPromptSubmit", r#","prompt":"On in Hive.""#);
+        assert!(
+            standing_end(&daemon, session).is_none(),
+            "{cause}: the turn takes the end of the terminal back"
+        );
+        let read = |name| std::fs::read(folder.join(name)).expect("what the keeper left");
+        let reach: Reach = serde_json::from_slice(&read(REACH)).expect("the reach");
+        let record: Record = serde_json::from_slice(&read(TREE)).expect("the record");
+        if with_its_keeper {
+            hive_testkit::fake::orphan::kill(reach.keeper);
+            assert!(gone_within(reach.keeper), "the keeper goes");
+        }
+        if start_of(record.harness).is_some() {
+            hive_testkit::fake::orphan::kill(record.harness);
+        }
+        assert!(gone_within(record.harness), "the harness goes");
+        let is_recorded = || ends(&daemon).len() > 1;
+        if !with_its_keeper {
+            daemon.within(
+                "its end is recorded: look at launched/ending.rs",
+                is_recorded,
+            );
+        }
+        drop(launched);
+        // That of a process whose keeper is gone as well is written at the next start, and nothing is at the one after it.
+        for start in ["the next start", "the one after it"] {
+            let mut again = part(every_seam(home.folder()), &kit, &Arc::default());
+            daemon.start(&mut again);
+            daemon.within(
+                "the part lets the session go: look at launched/ending.rs",
+                || is_recorded() && again.held().is_empty(),
+            );
+            assert_eq!(ends(&daemon), ["closed", cause], "{start}");
+            assert!(standing_end(&daemon, session).is_some(), "{cause}, {start}");
+        }
     }
 }
 

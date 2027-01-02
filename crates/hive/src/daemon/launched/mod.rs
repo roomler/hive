@@ -18,6 +18,7 @@
 //! - [`keys`]: the key of an account that pays by one, which a launch asks for last, with the record of its use.
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
 //! - [`unstarted`]: settles the end of a session that never started, and of the run that its launch opened.
+//! - [`ending`]: when an end stands that Hive writes for a process of its own.
 //! - [`conversation`]: where the harness keeps the conversation of each session, so that the daemon follows it.
 //! - [`acts`]: the acts of the part toward a session that hang on the setting steer, each under what the daemon gives
 //!   for it.
@@ -29,6 +30,7 @@ pub mod acts;
 pub(crate) mod closed;
 pub mod commands;
 pub mod conversation;
+mod ending;
 pub mod keeper;
 pub mod keys;
 pub mod part;
