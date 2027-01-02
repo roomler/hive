@@ -222,11 +222,17 @@ fn a_session_that_is_open_on_another_node_is_named() {
         let record = invented_of(pid, "s-odd", &here).replace(&MADE.to_string(), "late");
         put(&config, &format!("{pid}.json"), &record);
     }
+    // One that holds another process than the one that its file names: the session may run in either.
+    put(&config, "4800.json", &invented_of(4900, "s-two-ids", &here));
     let unjudged = |session: &str, pids: &[u32]| (id(session), pids.iter().copied().collect());
     let mut expected = Elsewhere {
         sessions: ["s-old", "s-one", "s-two"].map(id).into(),
         unnamed: [4500, 4510].into(),
-        unjudged: [unjudged("s-odd", &[4600, 4700])].into(),
+        unjudged: [
+            unjudged("s-odd", &[4600, 4700]),
+            unjudged("s-two-ids", &[4800, 4900]),
+        ]
+        .into(),
         ..Elsewhere::default()
     };
     // On these systems the reader judges no record.
@@ -309,8 +315,36 @@ fn a_folder_that_does_not_list_is_said() {
     let entries = [Ok(entry), broke];
     let listed = listed_of(entries.into_iter());
     assert_eq!(listed, (found, false));
-    let said = told_by(listed, &names());
+    let said = told_by(listed, &names(), || true);
     assert!(said.is_unlisted, "what was listed says that there is more");
+}
+
+/// A record went between the listing and the look at it. That says something of its process only where the folder that
+/// was listed is still at its place: a share that is taken away meanwhile takes the records of all that runs.
+#[test]
+fn a_record_that_went_with_its_folder_is_no_end_of_its_process() {
+    let config = config("elsewhere-went");
+    let folder = config.join(FOLDER);
+    let listed = || (vec![(4100, folder.join("4100.json"))], true);
+    let of = |stands: bool| told_by(listed(), &names(), || stands);
+    assert_eq!(of(true), Elsewhere::default(), "its process ended");
+    let is_away = Elsewhere {
+        is_unlisted: true,
+        ..Elsewhere::default()
+    };
+    assert_eq!(of(false), is_away);
+
+    let before = lies_at(&folder);
+    let stands = || before.is_some() && lies_at(&folder) == before;
+    assert!(stands(), "nothing happened to it");
+    fs::rename(&folder, config.join("before")).expect("the folder goes");
+    assert!(!stands());
+    // Windows names the record here, by a number of its own, and the others say that it is gone.
+    let said = told_by(listed(), &names(), stands);
+    assert_ne!(said, Elsewhere::default());
+    fs::create_dir(&folder).expect("another folder");
+    assert_eq!(stands(), cfg!(windows), "the numbers tell the two apart");
+    fs::remove_dir_all(&config).expect("the folder goes");
 }
 
 /// A record went with its process only where the system says that no such file is there. What does not answer, or
@@ -321,9 +355,9 @@ fn a_record_is_gone_where_the_system_says_so_alone() {
     assert!(is_gone(&fs::symlink_metadata(config.join("4100.json"))));
     assert!(!is_gone(&fs::symlink_metadata(&config)), "it is there");
     fs::remove_dir_all(&config).expect("the folder goes");
-    // On Windows: no access, a server and a share that are not found, which the standard library calls not found as
+    // On Windows: a folder above it that is not there, no access, a server and a share that are not found, which the standard library calls not found as
     // well, one that broke off, a sign-in that failed, and a network that does not answer.
-    for number in [5, 53, 67, 59, 64, 1326, 1231] {
+    for number in [3, 5, 53, 67, 59, 64, 1326, 1231] {
         let error = io::Error::from_raw_os_error(number);
         assert!(!is_gone(&Err(error)), "{number}");
     }
