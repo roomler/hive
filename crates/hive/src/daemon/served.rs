@@ -245,6 +245,7 @@ use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
 use super::inbox::unbriefed::NotBriefed;
 use super::inbox::uninterrupted::NotInterrupted;
+use super::inbox::unresumed::NotResumed;
 use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
@@ -1169,6 +1170,17 @@ pub trait Write: Send + Sync {
         Ok(())
     }
 
+    /// Says that Hive did not go on with a session, though the log holds the record that it does (`inbox/unresumed.rs`),
+    /// and the person has an item about it. A writer that serves no hub keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    fn not_resumed(&self, told: NotResumed) -> Result<(), NotWritten> {
+        let _ = told;
+        Ok(())
+    }
+
     /// Takes away each item about an interrupt of `session`, a session of `agent`, that waits, once `cause` records a
     /// later one that reached it. A writer that serves no hub keeps nothing.
     ///
@@ -1567,6 +1579,12 @@ where
 
     fn not_briefed(&self, told: NotBriefed) -> Result<(), NotWritten> {
         let tell = |hub: &mut Hub<S>| hub.not_briefed(told);
+        let waiting = with_the_turn(&self.0, |_| false, tell)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn not_resumed(&self, told: NotResumed) -> Result<(), NotWritten> {
+        let tell = |hub: &mut Hub<S>| hub.not_resumed(told);
         let waiting = with_the_turn(&self.0, |_| false, tell)?;
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
     }
