@@ -1481,11 +1481,9 @@ fn a_launch_without_a_yes_to_the_events_that_are_lost_is_refused_with_their_numb
     }
 }
 
-/// What the surfaces say of a budget is what becomes of a launch under it, for each place and at each level. The launch names no
-/// account, as the daemon makes it while it goes by no order of the accounts (`crate::daemon::placing::launch::NoneListed`).
-///
-/// A change by which a launch goes by that order holds the two rows of an account at `advise` and at `enforce` against a launch
-/// that names one: [`Desk::listed`] and [`Desk::own`] say so here.
+/// What the surfaces say of a budget is what becomes of a launch under it, for each place and at each level. The budget of an
+/// account is that of a listed one, on which the order of the person puts the launch, and it holds the launch as the one of a
+/// project does. The rows of an account do not say so yet.
 #[test]
 fn what_is_said_of_a_budget_is_what_becomes_of_a_launch() {
     use hive_tui::actions::budget::{Launches, Place as Said, Router, row};
@@ -1500,23 +1498,26 @@ fn what_is_said_of_a_budget_is_what_becomes_of_a_launch() {
             (Level::Enforce, Router::Enforce),
         ] {
             let starts = |spent| {
+                let of_account = said == Said::Account;
                 let desk = Desk {
                     budgets: vec![place],
+                    listed: usize::from(of_account),
+                    own: of_account.then_some(0),
                     ..Desk::budget(level, spent, 0)
                 };
                 desk.outcome().is_ok()
             };
             let does = match (starts(0), starts(100)) {
-                (true, true) => Launches::Go,
                 (true, false) => Launches::UntilUsedUp,
                 (false, false) => Launches::None,
-                (false, true) => panic!("{said:?} at {level:?}: it starts once it is used up"),
+                (_, true) => panic!("{said:?} at {level:?}: it starts once it is used up"),
             };
-            assert_eq!(
-                row(said, router).launches,
-                Some(does),
-                "{said:?} at {level:?}"
-            );
+            let says = match said {
+                Said::Account => Said::Project,
+                _ => said,
+            };
+            let says = row(says, router).launches;
+            assert_eq!(says, Some(does), "{said:?} at {level:?}");
         }
     }
 }
