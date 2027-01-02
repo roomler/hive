@@ -1,7 +1,7 @@
 //! The words and the ids of the items about a stop. What the hub writes is held in `hub/inboxed/unstopped.rs`.
 
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::id::{NodeId, RANDOM_BYTES};
+use hive_core::id::{NodeId, PersonId, RANDOM_BYTES};
 use hive_store::blobs::clean::Clean;
 use hive_store::contract::{MemoryStore, StoreId};
 
@@ -45,7 +45,7 @@ fn written(harness: Harness, ends: &Ends) -> Vec<(String, i64)> {
 fn an_end_that_stands_is_taken_back_after_its_time() {
     let ends = |stands, last: i64| Ends {
         launched: true,
-        stops: vec![of(1).1],
+        stops: vec![(of(1).1, Asked::Stop)],
         interrupts: Vec::new(),
         stands,
         last: Timestamp::from_unix_millis(Timestamp::MIN.unix_millis() + last).ok(),
@@ -84,15 +84,16 @@ fn a_question_names_the_process_and_the_command_that_ends_it() {
         (true, "taskkill -F -T -PID 4321"),
         (false, "kill -s KILL -- -4321"),
     ] {
-        let runs = question(session, Harness::Runs(4321), on_windows);
+        let question = |harness| question(session, Asked::Stop, harness, on_windows);
+        let runs = question(Harness::Runs(4321));
         assert!(runs.contains("still runs, as the process 4321"), "{runs}");
-        let unknown = question(session, Harness::Unknown(Some(4321)), on_windows);
+        let unknown = question(Harness::Unknown(Some(4321)));
         for words in [&runs, &unknown] {
             assert_eq!(words.lines().last(), Some(command), "{words}");
             assert!(words.contains(&session.to_string()), "{words}");
         }
         for harness in [Harness::Unknown(Some(4321)), Harness::Unknown(None)] {
-            let words = question(session, harness, on_windows);
+            let words = question(harness);
             assert!(
                 words.contains("does not know whether it still runs"),
                 "{words}"
@@ -100,6 +101,54 @@ fn a_question_names_the_process_and_the_command_that_ends_it() {
             assert!(!words.contains("its harness still runs"), "{words}");
             assert!(words.contains(&session.to_string()), "{words}");
         }
+    }
+}
+
+/// The question says who asked for the end, and that no new session begins where the agent was to go on in one. An end
+/// that no command of Hive asked for is none.
+#[test]
+fn a_question_says_who_asked_for_the_end_and_what_becomes_of_the_agent() {
+    let (session, _) = of(1);
+    let person = Actor::Person {
+        person: PersonId::new(Timestamp::MIN, [9; RANDOM_BYTES]),
+    };
+    let rule = Actor::Rule {
+        rule: "rotation".parse().expect("the name of a rule"),
+        project: None,
+    };
+    for (cause, actor, begins, no_new) in [
+        (
+            EndCause::Stopped {},
+            &person,
+            "You stopped the session",
+            false,
+        ),
+        (
+            EndCause::Rotated {},
+            &person,
+            "You had the agent of the session",
+            true,
+        ),
+        (
+            EndCause::Rotated {},
+            &rule,
+            "A rule had the agent of the session",
+            true,
+        ),
+    ] {
+        let asked = Asked::of(cause, Some(actor)).expect("a command of Hive");
+        for harness in [
+            Harness::Runs(4321),
+            Harness::Unknown(Some(4321)),
+            Harness::Unknown(None),
+        ] {
+            let words = question(session, asked, harness, true);
+            assert!(words.starts_with(&format!("{begins} {session}")), "{words}");
+            assert_eq!(words.contains("No new session begins."), no_new, "{words}");
+        }
+    }
+    for cause in [EndCause::Closed {}, EndCause::Lost {}] {
+        assert_eq!(Asked::of(cause, Some(&person)), None, "{cause:?}");
     }
 }
 
