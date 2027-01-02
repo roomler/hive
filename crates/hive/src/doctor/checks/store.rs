@@ -11,9 +11,12 @@
 //!   message of `NotTaken::Newer` where it is. While the log written ahead (`-wal`) holds changes,
 //!   the first page of a new database may wait there: the file's header then says the application
 //!   id 0 of SQLite, which is no finding, and the quick check, which reads the page from the log,
-//!   holds the id. The database then passes `hive_store::sqlite::backup::check` with
-//!   `Depth::Quick`, also where no daemon holds it open: problems that it names, and a database
-//!   that it cannot check, are a `fail`, which says to run `hive db check`. The check makes and
+//!   holds the id. The check then asks what the next start of the daemon does with the database
+//!   (`crate::cli::db::next_start`), also where no daemon holds it open, and says it in the words of
+//!   `hive db check`. A damaged one is a `fail`, whether that start tries to make a new one of what still reads, goes on with it or
+//!   refuses it, with the command for it or the way back to a backup. Where no new one is made for a reason of the moment, as a full
+//!   disk, the command comes before the backup, since the next start tries again. An index that the start holds
+//!   against the log is a `fail` as well, and so is a database that the check cannot read, which says to run `hive db check`. The check makes and
 //!   removes the files of a read and changes nothing on the whole: where the log is beside the
 //!   file it reads on a connection that only reads, and the log and its index stay, as the
 //!   daemon's; where none is, its connection writes nothing of its own and makes the log and its
@@ -24,7 +27,10 @@
 //!   whether events of the log are lost (`GET /v1/unknown-events`), as it knows them from its start: a `warn` where some wait
 //!   for the word of the person, in the words of `hive status`, with the command that takes the word or the backup where
 //!   nobody can give one. Those that the person accepted are said in the `pass`. Where no daemon answers, nothing is said of
-//!   them, and the check `daemon` says that.
+//!   them, and the check `daemon` says that. As long as a database lies in the home that a start replaced with a new one
+//!   (`hive_store::sqlite::anew::kept`), it is a `warn` that says when that was, how many events are known to be lost, where the old one
+//!   lies and that the person may delete it. One that is still the database itself, as after a start that stopped before the new one
+//!   had its place, is a `warn` that says to restart the daemon and to delete nothing before it.
 //! - `bodies`: the folder of the bodies (`hive_store::blobs::FOLDER`) lists, and each entry in it,
 //!   to the depth that the store writes, gives its metadata and each file opens to be read. A
 //!   folder that does not list is a `fail`: the store's sweep of the bodies is owed for ever then,
@@ -41,11 +47,14 @@ use std::path::{Path, PathBuf};
 
 use hive_api::contract::unknown_events::UnknownEvents;
 use hive_store::blobs;
-use hive_store::sqlite::backup::{self, Depth};
+use hive_store::contract::StoreError;
+use hive_store::sqlite::anew::{self, Kept};
+use hive_store::sqlite::backup::{self, Depth, Integrity};
 use hive_store::sqlite::local;
 use hive_store::sqlite::schema::{self, NotTaken};
 
 use super::{Given, daemon, earlier, needs};
+use crate::cli::db::{Damaged, Does, NextStart, next_start, runs, steps_back};
 use crate::daemon::home::{others_may_write, rights_line};
 use crate::daemon::placing::lost::Waits;
 use crate::doctor::report::{Check, Findings, Id, State};
@@ -198,14 +207,6 @@ fn anew(file: &Path) -> String {
     )
 }
 
-/// What a person does to put a backup in the place of `file`, as [`anew`] says.
-fn restore(file: &Path) -> String {
-    format!(
-        "stop the daemon with hive daemon stop, move {} away with the files -wal and -shm beside it, put a backup that hive db backup made in its place, and start the daemon with hive daemon start",
-        file.display()
-    )
-}
-
 /// The check `home`.
 pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
     let _ = done;
@@ -347,71 +348,168 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
             return Check::fail(
                 Id::Database,
                 format!("{} is no store of Hive: {why}", file.display()),
-                format!("{}; or {}", restore(&file), anew(&file)),
+                format!(
+                    "take back a backup that hive db backup made: {}. What came after the backup is not in it. Or {}",
+                    steps_back(),
+                    anew(&file)
+                ),
             );
         }
     };
     let known = schema::known();
     if head.schema > known {
-        return Check::fail(
-            Id::Database,
-            NotTaken::Newer {
-                found: head.schema,
-                known,
-            }
-            .to_string(),
-            "run the newer Hive that wrote it, with hive setup from its download",
-        );
+        return newer(head.schema, known);
     }
-    let integrity = match backup::check(&file, Depth::Quick) {
-        Ok(integrity) => integrity,
-        Err(error) => {
-            return Check::fail(
-                Id::Database,
-                format!("the database cannot be checked: {}", backup::cause(&error)),
-                format!(
-                    "run hive db check, and where it names a damage {}",
-                    restore(&file)
-                ),
-            );
+    let checked = match next_start(&given.home, runs(&given.home)) {
+        Ok(NextStart::Damaged(one)) => damaged(&one, daemon::unknown_events(given).as_ref()),
+        Ok(NextStart::Takes(quick)) => taken(&quick, daemon::unknown_events(given).as_ref()),
+        Err(error) => unchecked(&error, &file),
+    };
+    // A home that does not list is the finding of another check.
+    with_the_kept(checked, &file, &anew::kept(&given.home).unwrap_or_default())
+}
+
+/// The finding of a `damaged` database. Where the next start goes on with it, what waits for the word of
+/// the person by the `list` of the daemon waits now, and else it is known after that start.
+fn damaged(damaged: &Damaged, list: Option<&UnknownEvents>) -> Check {
+    let mut says = format!("{}. {}", damaged.says(), finds(&damaged.problems));
+    if let Does::GoesOn(_) = damaged.does
+        && let Some(waits) = list.and_then(Waits::of)
+    {
+        says.push_str(&format!(". {}", waiting(&waits)));
+    }
+    Check::fail(Id::Database, says, damaged.advice())
+}
+
+/// The finding of a database of which nobody can say what the next start does with it, by the `error`. The first page of a new
+/// database may wait in the log, so the file itself did not say a newer schema then, and the quick check does.
+fn unchecked(error: &StoreError, file: &Path) -> Check {
+    let known = schema::known();
+    if let Ok(quick) = backup::check(file, Depth::Quick)
+        && quick.schema > known
+    {
+        return newer(quick.schema, known);
+    }
+    Check::fail(
+        Id::Database,
+        format!("the database cannot be checked: {}", backup::cause(error)),
+        "run hive db check once no other program holds the file. Where it names a damage, it says what to do",
+    )
+}
+
+/// The finding of a database of a later schema than this build knows.
+fn newer(found: u32, known: u32) -> Check {
+    Check::fail(
+        Id::Database,
+        NotTaken::Newer { found, known }.to_string(),
+        "run the newer Hive that wrote it, with hive setup from its download",
+    )
+}
+
+/// What the quick check finds, with the first of its problems.
+fn finds(problems: &[String]) -> String {
+    let first: Vec<&str> = (problems.iter().take(PROBLEMS_SAID))
+        .map(String::as_str)
+        .collect();
+    let many = match problems.len() {
+        1 => "1 problem".to_owned(),
+        many => format!("{many} problems"),
+    };
+    format!(
+        "The quick check finds {many} in the database: {}",
+        first.join("; ")
+    )
+}
+
+/// The finding of a database that the next start takes as it is, by what the `quick` check finds of it and by the `list` of the
+/// daemon, where that gives one.
+///
+/// What is wrong with it is an index that does not agree with the log. The daemon makes it anew from the log: at a start where
+/// nothing is lost with that, and else after the word of the person.
+fn taken(quick: &Integrity, list: Option<&UnknownEvents>) -> Check {
+    if quick.problems.is_empty() {
+        let says = format!(
+            "the database passes the quick check: schema {}, {} events",
+            quick.schema, quick.counts.held
+        );
+        return with_the_lost(says, list);
+    }
+    let waits = list.and_then(Waits::of);
+    // What an index alone hides wants no word.
+    let asks = list.is_some_and(|list| list.held.get() > list.hidden.get());
+    let says = match &waits {
+        Some(waits) => format!("{}. {}", finds(&quick.problems), waiting(waits)),
+        None => finds(&quick.problems),
+    };
+    let advice = match &waits {
+        Some(waits) if asks && waits.told().nameless() > 0 => {
+            "run hive db accept in a terminal of your own, which shows what is lost, and says which start may still help and how a backup is taken back"
+        }
+        Some(_) if asks => {
+            "run hive db accept in a terminal of your own, which shows what waits and asks for your word. After it Hive makes the index anew from the log, and every event that the log holds stays"
+        }
+        _ => {
+            "run hive daemon restart: the start holds each index against the log, and makes it anew where nothing is lost with that. Where it asks for your word first, run hive db accept"
         }
     };
-    if integrity.schema > known {
-        return Check::fail(
-            Id::Database,
-            NotTaken::Newer {
-                found: integrity.schema,
-                known,
-            }
-            .to_string(),
-            "run the newer Hive that wrote it, with hive setup from its download",
+    Check::fail(Id::Database, says, advice)
+}
+
+/// A finding with the databases that lie in the home since a start replaced them, a line for each.
+///
+/// One that is still the database `file` was not replaced: a start stopped before the new one had its place. Its journal may lie
+/// beside the other name and hold the last events alone, and the next start puts it back.
+fn with_the_kept(checked: Check, file: &Path, kept: &[Kept]) -> Check {
+    let mut all = Findings::of(Id::Database);
+    match checked.state {
+        State::Fail => all.fail(checked.says, checked.advice.unwrap_or_default()),
+        State::Warn => all.warn(checked.says, checked.advice.unwrap_or_default()),
+        State::Pass | State::Skip => all.pass(checked.says),
+    }
+    for one in kept {
+        let at = one.at.to_string();
+        let (at, lost) = (at.split('.').next().unwrap_or(&at), one.lost);
+        // Of a page that did not read nothing may say which events stood on it, nor of the last ones before a stop that was not
+        // clean.
+        let lost = match lost {
+            0 => "no event is known to be lost".to_owned(),
+            1 => "1 event is known to be lost".to_owned(),
+            many => format!("{many} events are known to be lost"),
+        };
+        // The events of the last writes may stand in the journal alone, so the two go together.
+        let (journal, it) = match one.journal() {
+            Some(journal) => (
+                format!(", with its journal at {}", journal.display()),
+                "both",
+            ),
+            None => (String::new(), "it"),
+        };
+        if anew::is_the_same(&one.file, file) {
+            all.warn(
+                format!(
+                    "a start of the daemon stopped before a new database had its place, and the damaged one lies at {} as well{journal}",
+                    one.file.display()
+                ),
+                "run hive daemon restart, which puts these files in order first. Delete none of them before it, since the last events may stand in one of them alone",
+            );
+            continue;
+        }
+        all.warn(
+            format!(
+                "a start of the daemon found the database damaged at {at}Z and made a new one: {lost}, and the old one lies at {}{journal}",
+                one.file.display()
+            ),
+            format!("look at the disk, which may lose more. Hive needs the old database no more, so you may delete {it} once you miss nothing"),
         );
     }
-    if !integrity.problems.is_empty() {
-        let said: Vec<&str> = integrity
-            .problems
-            .iter()
-            .take(PROBLEMS_SAID)
-            .map(String::as_str)
-            .collect();
-        return Check::fail(
-            Id::Database,
-            format!(
-                "the quick check finds {} problems in the database: {}",
-                integrity.problems.len(),
-                said.join("; ")
-            ),
-            format!(
-                "run hive db check for all of them, and then {}",
-                restore(&file)
-            ),
-        );
-    }
-    let says = format!(
-        "the database passes the quick check: schema {}, {} events",
-        integrity.schema, integrity.counts.held
-    );
-    with_the_lost(says, daemon::unknown_events(given).as_ref())
+    all.check()
+}
+
+/// What waits for the word of the person, in the words of `hive status`.
+fn waiting(waits: &Waits) -> String {
+    let apart = waits.apart();
+    let apart = apart.map(|apart| format!(" {apart}")).unwrap_or_default();
+    format!("{}{apart}", launch::lost(waits.told().into()))
 }
 
 /// The finding of a database that passes the quick check, as `says` tells it, with what its log lost by the `list` of the
@@ -430,12 +528,10 @@ fn with_the_lost(says: String, list: Option<&UnknownEvents>) -> Check {
         return Check::pass(Id::Database, says);
     };
     let told = waits.told();
-    let apart = waits.apart();
-    let apart = apart.map(|apart| format!(" {apart}")).unwrap_or_default();
     let nobody_can = told.indexes() == 0 && told.nameless() == told.events();
     Check::warn(
         Id::Database,
-        format!("{says}. {}{apart}", launch::lost(told.into())),
+        format!("{says}. {}", waiting(&waits)),
         if nobody_can {
             "take back a backup from before the damage, as hive db accept says"
         } else {
@@ -550,6 +646,7 @@ mod tests {
     use hive_store::sqlite::moving::Pause;
 
     use super::*;
+    use crate::cli::db::Why;
     use crate::doctor::report::State;
     use crate::doctor::testing::{Fake, record};
 
@@ -705,6 +802,218 @@ mod tests {
         );
     }
 
+    /// The way back from an index that does not agree with the log: the start that makes it anew, or the word where an event waits
+    /// beside it, and what else may help where nobody can name one. A backup is named for none of them, and an index that is hidden
+    /// alone wants no word.
+    #[test]
+    fn of_an_index_the_start_is_named_or_the_word_where_something_waits_for_it() {
+        let list = |held: u64, unlisted: u64, hidden: u64, indexes: &[&str]| -> UnknownEvents {
+            let rows = held - unlisted - u64::try_from(indexes.len()).expect("a number");
+            let rows: Vec<_> = (0..rows)
+                .map(|row| serde_json::json!({ "change": row + 1, "why": "its text is no JSON" }))
+                .collect();
+            let indexes: Vec<_> = (indexes.iter())
+                .map(|index| serde_json::json!({ "index": index, "why": "it does not agree" }))
+                .collect();
+            let list = serde_json::json!({
+                "held": held, "accepted": 0, "unlisted": unlisted, "hidden": hidden, "rows": rows, "indexes": indexes,
+            });
+            serde_json::from_value(list).expect("a list")
+        };
+        let quick = Integrity {
+            schema: 8,
+            counts: hive_store::contract::Counts::default(),
+            problems: vec!["an index lacks one".to_owned()],
+            damaged: Vec::new(),
+        };
+        const FINDS: &str = "The quick check finds 1 problem in the database: an index lacks one";
+        const START: &str = "run hive daemon restart: the start holds each index against the log, and makes it anew where nothing is lost with that. Where it asks for your word first, run hive db accept";
+        const WORD: &str = "run hive db accept in a terminal of your own, which shows what waits and asks for your word. After it Hive makes the index anew from the log, and every event that the log holds stays";
+        const NAMELESS: &str = "run hive db accept in a terminal of your own, which shows what is lost, and says which start may still help and how a backup is taken back";
+        for (list, advice) in [
+            (None, START),
+            (Some(list(0, 0, 0, &[])), START),
+            (Some(list(1, 1, 1, &[])), START),
+            (Some(list(1, 0, 0, &["kinds"])), WORD),
+            (Some(list(2, 0, 0, &["kinds"])), WORD),
+            (Some(list(2, 1, 1, &[])), WORD),
+            (Some(list(2, 1, 0, &["kinds"])), NAMELESS),
+            (Some(list(2, 2, 1, &[])), NAMELESS),
+        ] {
+            let waits = list.as_ref().and_then(Waits::of);
+            let waits = waits.map_or(String::new(), |waits| format!(". {}", waiting(&waits)));
+            let check = taken(&quick, list.as_ref());
+            let says = format!("{FINDS}{waits}");
+            assert_eq!(check, Check::fail(Id::Database, says, advice), "{list:?}");
+        }
+    }
+
+    /// Each database that a start replaced has a line of its own, for as long as it lies there. It makes a warning of a pass, and
+    /// takes nothing from a finding that stands there already.
+    #[test]
+    fn a_replaced_database_is_named_until_it_is_gone() {
+        let kept = |at: &str, lost| Kept {
+            at: at.parse().expect("a time"),
+            lost,
+            file: PathBuf::from(format!("damaged-{lost}")),
+        };
+        let pass = || Check::pass(Id::Database, "it passes");
+        let file = Path::new("no-such-hive.db");
+        assert_eq!(with_the_kept(pass(), file, &[]), pass());
+        const DELETE: &str = "look at the disk, which may lose more. Hive needs the old database no more, so you may delete it once you miss nothing";
+        let line = |at: &str, lost: &str, file: &str| {
+            format!(
+                "a start of the daemon found the database damaged at {at}Z and made a new one: {lost}, and the old one lies at {file}"
+            )
+        };
+        let first = kept("2026-05-04T03:02:01.000Z", 2);
+        let check = with_the_kept(pass(), file, std::slice::from_ref(&first));
+        assert_eq!(check.state, State::Warn);
+        let two = line(
+            "2026-05-04T03:02:01",
+            "2 events are known to be lost",
+            "damaged-2",
+        );
+        assert!(check.says.contains(&two), "{check:?}");
+        assert_eq!(check.advice.as_deref(), Some(DELETE));
+
+        let failed = Check::fail(Id::Database, "it is hurt", "mend it");
+        let more = [
+            first,
+            kept("2026-05-05T03:02:01.000Z", 1),
+            kept("2026-05-06T03:02:01.000Z", 0),
+        ];
+        let check = with_the_kept(failed, file, &more);
+        assert_eq!(check.state, State::Fail);
+        for says in [
+            "it is hurt",
+            &two,
+            &line(
+                "2026-05-05T03:02:01",
+                "1 event is known to be lost",
+                "damaged-1",
+            ),
+            &line(
+                "2026-05-06T03:02:01",
+                "no event is known to be lost",
+                "damaged-0",
+            ),
+        ] {
+            assert!(check.says.contains(says), "{says}: {check:?}");
+        }
+        let advice = check.advice.expect("an advice");
+        assert!(advice.contains("mend it"), "{advice}");
+
+        // An old one that had a journal is one store with it.
+        let folder = Folder::new("journal");
+        let one = Kept {
+            file: folder.0.join("damaged-9"),
+            ..kept("2026-05-07T03:02:01.000Z", 9)
+        };
+        fs::write(&one.file, "").expect("a file");
+        let journal = folder.0.join("damaged-9-wal");
+        fs::write(&journal, "1").expect("a file");
+        let check = with_the_kept(pass(), file, std::slice::from_ref(&one));
+        let at = one.file.display();
+        let says = format!(
+            "the old one lies at {at}, with its journal at {}",
+            journal.display()
+        );
+        assert!(check.says.ends_with(&says), "{check:?}");
+        let both = DELETE.replace("delete it", "delete both");
+        assert_eq!(check.advice, Some(both));
+
+        // One that is still the database was not replaced, so nobody is told to delete it.
+        let file = folder.0.join(hive_store::sqlite::FILE);
+        fs::write(&file, "").expect("a file");
+        let check = with_the_kept(pass(), &file, std::slice::from_ref(&one));
+        assert_eq!(check.state, State::Warn);
+        let says = format!(
+            "a start of the daemon stopped before a new database had its place, and the damaged one lies at {at} as well, with its journal at {}",
+            journal.display()
+        );
+        assert!(check.says.ends_with(&says), "{check:?}");
+        let advice = check.advice.expect("an advice");
+        assert!(advice.starts_with("run hive daemon restart, "), "{advice}");
+        assert!(!advice.contains("you may delete"), "{advice}");
+    }
+
+    /// A file that is no store wants a backup or a new store, and the two are told apart as two sentences.
+    #[test]
+    fn a_file_that_is_no_store_wants_a_backup_or_a_new_one() {
+        let folder = Folder::new("no-store-long");
+        let machine = Fake::in_folder(&folder.0);
+        let file = folder.0.join(hive_store::sqlite::FILE);
+        fs::write(&file, vec![0x5a; 4_096]).expect("a file of another program");
+        let check = database(&machine.given(&folder.0), &[]);
+        assert_eq!(check.state, State::Fail, "{check:?}");
+        let back = format!(
+            "take back a backup that hive db backup made: {}. What came after the backup is not in it",
+            steps_back()
+        );
+        assert_eq!(check.advice, Some(format!("{back}. Or {}", anew(&file))));
+    }
+
+    /// The first page of a new database may wait in the log, and with it the schema, which the header of the file does not say then.
+    /// The look of the start names it, so the person runs the newer Hive. Any other reason why nobody can say what the start does
+    /// sends them to `hive db check`, which names the way: another program may hold the file for now, and a backup loses events.
+    #[test]
+    fn a_newer_schema_that_only_the_start_sees_names_the_newer_hive() {
+        let (found, known) = (schema::known() + 1, schema::known());
+        let folder = Folder::new("newer");
+        let file = stopped(&folder.0);
+        let held = StoreError::new("it is held");
+        let check = unchecked(&held, &file);
+        let mut bytes = fs::read(&file).expect("the database reads");
+        bytes[60..64].copy_from_slice(&found.to_be_bytes());
+        fs::write(&file, bytes).expect("a newer one");
+        assert_eq!(unchecked(&held, &file), newer(found, known));
+        assert_eq!(check.state, State::Fail);
+        assert_eq!(check.says, "the database cannot be checked: it is held");
+        let advice = check.advice.expect("an advice");
+        assert_eq!(
+            advice,
+            "run hive db check once no other program holds the file. Where it names a damage, it says what to do"
+        );
+    }
+
+    /// What waits for the word of the person is said of a damaged database with which the next start goes on. Before a try to make a
+    /// new one and where the start refuses it, it is not. A way back to a backup stands behind each of them, and where the reason is one
+    /// of the moment, the start that tries again comes first.
+    #[test]
+    fn of_a_damaged_database_what_waits_is_said_where_the_start_goes_on_with_it() {
+        let list = serde_json::json!({
+            "held": 1, "accepted": 0, "unlisted": 0, "hidden": 0, "indexes": [],
+            "rows": [{ "change": 7, "why": "its text is no JSON" }],
+        });
+        let list: UnknownEvents = serde_json::from_value(list).expect("a list");
+        let waits = format!(". {}", waiting(&Waits::of(&list).expect("one waits")));
+        let why = |for_now| Why {
+            reason: "it lacks a row".to_owned(),
+            for_now,
+        };
+        const RESTART: &str = "do what the reason names, and then run hive daemon restart. Take a backup from before the damage back only where that does not help, since a backup costs each event that came after it. To take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start";
+        for (does, waits, tries_again) in [
+            (Does::MakesAnew, "", false),
+            (Does::GoesOn(why(false)), &waits[..], false),
+            (Does::GoesOn(why(true)), &waits[..], true),
+            (Does::Refuses(why(false)), "", false),
+            (Does::Refuses(why(true)), "", true),
+        ] {
+            let one = Damaged {
+                problems: vec!["a page is lost".to_owned()],
+                does,
+            };
+            let says = format!("{}. {}{waits}", one.says(), finds(&one.problems));
+            let back = one.advice();
+            assert_eq!(back == RESTART, tries_again, "{back}");
+            let again = says.contains(". The next start of the daemon tries again. ");
+            assert_eq!(again, tries_again, "{says}");
+            let check = damaged(&one, Some(&list));
+            assert_eq!(check, Check::fail(Id::Database, says, back));
+        }
+    }
+
     #[test]
     fn no_database_warns_and_fails_where_setup_started_the_daemon() {
         let folder = Folder::new("no-database");
@@ -784,7 +1093,8 @@ mod tests {
             bytes_before,
             "the check changes no byte of the database"
         );
-        // A damaged page: every page after the first, which holds the schema, is overwritten.
+        // Every page after the first, which holds the schema, is overwritten. The row of the store is on one of them, so the start
+        // makes no new database and goes on with none, and the doctor says why, in the words of the start.
         let mut bytes = fs::read(&file).expect("the database reads");
         let size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
             1 => 65_536,
@@ -797,14 +1107,22 @@ mod tests {
         fs::write(&file, &bytes).expect("a damaged page");
         let damaged = database(&machine.given(&folder.0), &[]);
         assert_eq!(damaged.state, State::Fail, "{damaged:?}");
+        const NONE: &str = "SQLite finds this database damaged, and no new one is made of it: ";
+        assert!(damaged.says.starts_with(NONE), "{damaged:?}");
+        const REFUSES: &str = ". The next start of the daemon refuses it and leaves it as it is. ";
+        assert!(damaged.says.contains(REFUSES), "{damaged:?}");
+        let advice = damaged.advice.as_deref().unwrap_or_default();
         assert!(
-            damaged
-                .advice
-                .as_deref()
-                .is_some_and(|advice| advice.contains("hive db check")),
+            advice.starts_with("do what the reason names before hive daemon start. "),
             "{damaged:?}"
         );
+        assert!(advice.ends_with(&steps_back()), "{damaged:?}");
         assert_eq!(names(&folder.0), before, "the check leaves no file");
+        let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(8))
+            .expect("a seeded source never fails");
+        let opened = SqliteStore::open(&folder.0, made, &Roots::default(), Pause::none());
+        assert!(opened.is_err(), "the start refuses it");
+        assert_eq!(anew::kept(&folder.0).expect("the folder lists"), []);
     }
 
     #[test]
