@@ -66,6 +66,13 @@ const runs = (pid) => {
     return false;
   }
 };
+/** Whether a killed process is gone. The system may end it a moment after the script that had it killed, so it is asked
+ * again until it is, for ten seconds at most. */
+const gone = (pid) => {
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < 1000 && runs(pid); i += 1) Atomics.wait(nap, 0, 0, 10);
+  return !runs(pid);
+};
 const CONFIGURE = "dpkg --configure -a";
 
 test("the first try that works installs both packages, with short waits for a source, and says so in one line", LINUX, (t) => {
@@ -90,7 +97,7 @@ test("an update that hangs and does not end at the first signal is killed, with 
   assert.deepEqual(ran.out, [1, 2, 3].map((n) => `Try ${n} of 3 failed: apt-get update did not end within 0.4 seconds.`));
   assert.match(ran.err, /^The secret service of the store tests could not be installed in 3 tries: apt-get update did not end within 0\.4 seconds\.$/m);
   assert.equal(ran.hung.length, 3);
-  for (const pid of ran.hung) assert.equal(runs(pid), false, "nothing of a killed call lives on");
+  for (const pid of ran.hung) assert.ok(gone(pid), "nothing of a killed call lives on");
 });
 
 test("an install that hangs once is killed, what it left is put right, and the second try installs", LINUX, (t) => {
@@ -98,7 +105,7 @@ test("an install that hangs once is killed, what it left is put right, and the s
   assert.equal(ran.code, 0, ran.err);
   assert.deepEqual(ran.asked, ["update", "install", CONFIGURE, "update", "install"]);
   assert.deepEqual(ran.out, ["Try 1 of 3 failed: apt-get install did not end within 0.4 seconds.", "Try 2 of 3 installed the secret service."]);
-  assert.equal(runs(ran.hung[0]), false);
+  assert.ok(gone(ran.hung[0]));
 });
 
 test("an update that fails is tried again, and one that always fails ends the script with a plain sentence", LINUX, (t) => {
@@ -115,7 +122,7 @@ test("the repair between two tries has a limit too, and the next try is made whe
   const ran = run(t, { update: first(1, FAIL, ":"), dpkg: HANG });
   assert.equal(ran.code, 0, ran.err);
   assert.equal(ran.out[1], "Before the next try: dpkg --configure -a did not end within 0.4 seconds.");
-  assert.equal(runs(ran.hung[0]), false);
+  assert.ok(gone(ran.hung[0]));
 });
 
 test("where both programs are there nothing is fetched, and where one is missing it is", LINUX, (t) => {
