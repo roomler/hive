@@ -912,8 +912,12 @@ fn a_prompt_after_a_stop_that_was_not_done_takes_back_what_was_told_of_it() {
         });
     assert_eq!(left_pending(&case.folder), 2, "the stop and the prompt");
     case.told.refuses.store(false, Ordering::SeqCst);
-    case.daemon.within("the stop is kept no more", || {
-        left_pending(&case.folder) == 1
+    // Its file goes with that of the prompt, and says until then that the stop was taken back.
+    case.daemon.within("the stop is none any more", || {
+        let kept = pending_files(&case.folder);
+        let kept = kept.iter().filter_map(|path| std::fs::read(path).ok());
+        kept.filter_map(|kept| serde_json::from_slice(&kept).ok())
+            .any(|kept| matches!(kept, Pending::TakenBack { .. }))
     });
     let prompted = of_kind(&case.daemon, "session.prompted")
         .pop()
