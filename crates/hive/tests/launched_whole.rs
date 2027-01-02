@@ -9,7 +9,8 @@
 //! a turn (the second line of the person in the block B32). A launch that is sent again after a kill starts
 //! no second session. A budget that is used up refuses the worker of a session that runs, and a session stops
 //! at what its budget left it. While the router only watches, nothing is launched under a budget that it would
-//! not hold. With the setting steer off nothing is launched. Where the word of the person that capped the project is
+//! not hold. A worker that runs goes on as its run reaches its budget, and the next one alone is refused. With the
+//! setting steer off nothing is launched. Where the word of the person that capped the project is
 //! lost with its row of the log, no worker starts without their yes, one yes is enough for the session, and nothing is
 //! launched. A row that only told of the work of an agent holds nothing up.
 //!
@@ -2083,6 +2084,317 @@ fn a_budget_that_is_used_up_refuses_the_worker_of_a_session_that_runs() {
     );
     let words = whole.refused("One more.");
     assert!(words.contains("budget"), "{words}");
+    whole.ends(&session);
+}
+
+/// The worker of these tests, as the hooks say who it is.
+const WORKER: &str = "a7d3c1b9e5f20846a";
+
+/// The model on which the worker of these tests runs, which has a price.
+const ITS_MODEL: &str = "claude-sonnet-5-6";
+
+/// The call `id` of a worker that runs in the background: the call is over at once, and its worker goes on.
+fn sends_a_worker(id: &str) -> Step {
+    Step::Tool {
+        id: id.into(),
+        name: "Agent".into(),
+        input: worker("opus").to_string(),
+        takes_ms: 10,
+        ends: ToolEnd::Result {
+            text: format!("the worker of {id} runs"),
+        },
+    }
+}
+
+impl Whole {
+    /// The call `call` of the turn `turn` of `session` started [`WORKER`] in the background, as Claude Code says it: the
+    /// start of the worker, and the result of the call, which names the worker and the model that it runs on. The call ran with
+    /// `input`.
+    fn has_a_worker(&self, session: &str, turn: usize, call: &str, (input, model): (&Value, &str)) {
+        let by = json!({ "agent_id": WORKER, "agent_type": "reviewer" });
+        self.hooks(session, "SubagentStart", turn, by);
+        let result = json!({
+            "tool_name": "Agent",
+            "tool_input": input,
+            "tool_use_id": call,
+            "tool_response": {
+                "isAsync": true,
+                "status": "async_launched",
+                "agentId": WORKER,
+                "resolvedModel": model,
+            },
+        });
+        self.hooks(session, RAN, turn, result);
+    }
+
+    /// The call `id` of [`WORKER`] in the turn `turn` of `session`, as the hook of the launch and that of the profile
+    /// get it.
+    fn of_the_worker(id: &str) -> Value {
+        json!({
+            "agent_id": WORKER,
+            "agent_type": "reviewer",
+            "tool_name": "Bash",
+            "tool_input": { "command": "just test" },
+            "tool_use_id": id,
+        })
+    }
+
+    /// The worker of `session` makes the call `id`, and no rule holds it back. A busy machine may bring no answer in
+    /// time, and the worker then makes the call anew, with an id of its own. Gives the id of the call that runs.
+    fn worker_calls(&self, session: &str, turn: usize, id: &str) -> String {
+        let mut tries = 0;
+        let mut ran = String::new();
+        self.within(&format!("the worker makes the call {id}"), || {
+            tries += 1;
+            ran = format!("{id}-{tries}");
+            let call = Self::of_the_worker(&ran);
+            match self.read_before(session, turn, &call) {
+                Before::GoesOn(_) => {
+                    self.hooks(session, CALLED, turn, call);
+                    true
+                }
+                Before::Unasked => false,
+                Before::HeldBack(said) => panic!("the worker is held back: {said}"),
+            }
+        });
+        ran
+    }
+
+    /// The call `id` of the worker of `session` ran.
+    fn worker_ran(&self, session: &str, turn: usize, id: &str) {
+        let mut ran = Self::of_the_worker(id);
+        ran["tool_response"] = json!({ "stdout": "ok", "stderr": "", "interrupted": false });
+        self.hooks(session, RAN, turn, ran);
+    }
+
+    /// Writes one answer of `output` tokens into the transcript of [`WORKER`] in `session`, or into that of the session
+    /// itself, on a model that has a price.
+    fn spends(&self, session: &str, is_worker: bool, output: u64) {
+        let own = self.transcript(session);
+        let stem = own.file_stem().and_then(|stem| stem.to_str());
+        let n = u8::from(is_worker);
+        let mut line = json!({
+            "parentUuid": Value::Null,
+            "isSidechain": is_worker,
+            "type": "assistant",
+            "message": {
+                "id": format!("msg_{n:020}"),
+                "type": "message",
+                "role": "assistant",
+                "model": ITS_MODEL,
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "The change reads well so far." }],
+                "usage": { "input_tokens": 2, "output_tokens": output },
+            },
+            "requestId": format!("req_{n:020}"),
+            "uuid": format!("00000000-0000-4000-8000-{n:012}"),
+            "timestamp": SystemClock.now(),
+            "cwd": self.resolved(),
+            "sessionId": stem,
+            "version": self.version,
+            "userType": "external",
+            "gitBranch": "main",
+        });
+        let mut path = own.clone();
+        if is_worker {
+            line["agentId"] = json!(WORKER);
+            let folder = own.with_extension("").join("subagents");
+            std::fs::create_dir_all(&folder).expect("the folder of the workers");
+            path = folder.join(format!("agent-{WORKER}.jsonl"));
+        }
+        std::fs::write(path, format!("{line}\n")).expect("the transcript");
+        self.within("the log holds what was spent", || {
+            self.count(session, "model_request.completed") == usize::from(n) + 1
+        });
+    }
+
+    /// The events of the kind `kind` in the log.
+    fn told(&self, kind: &str) -> Vec<Value> {
+        let page = self.asked(&format!("/v1/events?kind={kind}&limit=1000"));
+        let items = page.and_then(|page| page["items"].as_array().cloned());
+        let items = items.unwrap_or_default().into_iter();
+        items.map(|mut item| item["event"].take()).collect()
+    }
+
+    /// What the call `id` of `session` reads as its result, once it has one, and whether that is an error.
+    fn result_of(&self, session: &str, id: &str) -> (String, bool) {
+        let mut result = Value::Null;
+        self.within(&format!("the call {id} has its result"), || {
+            let lines = self.stream(session).into_iter();
+            let mut parts = lines.flat_map(|line| {
+                let parts = line["message"]["content"].as_array().cloned();
+                parts.unwrap_or_default()
+            });
+            let of_it = parts.find(|part| part["tool_use_id"] == id);
+            result = of_it.unwrap_or_default();
+            !result.is_null()
+        });
+        let words = result["content"].as_str().unwrap_or_default().to_owned();
+        (words, result["is_error"] == true)
+    }
+
+    /// The enforced placement of the worker of `session`, once the log holds it.
+    fn placed(&self, session: &str) -> Value {
+        let mut placed = Value::Null;
+        self.within("the log holds the placement of the worker", || {
+            let mut told = self.told("placement.decided").into_iter();
+            let of_it = told.find(|event| {
+                let reason = &event["data"]["placement"]["reason"];
+                event["session"] == session
+                    && event["data"]["level"] == "enforce"
+                    && reason["harness"]["kind"] == "parent"
+            });
+            placed = of_it.unwrap_or_default();
+            !placed.is_null()
+        });
+        placed
+    }
+
+    /// The person gives `session` the prompt `text` of its turn `turn`, in which it calls a worker by the call `call`:
+    /// what that call reads, and whether it is an error.
+    fn calls_for(&self, session: &str, (text, turn): (&str, usize), call: &str) -> (String, bool) {
+        self.done(&["steer", "prompt", session, text]);
+        self.takes(session, text, turn);
+        self.result_of(session, call)
+    }
+}
+
+/// The router enforces, and a rule of the person sends the reviews to the tier `fast`. A session that Hive launched calls
+/// a reviewer and names the top model for it. The call runs with the model and the effort of `fast`, and the log holds
+/// the placement of the worker, whose reason names the rule.
+#[test]
+fn a_worker_called_on_the_top_model_gets_its_routed_tier_and_its_placement_names_the_rule() {
+    let mut whole = Whole::steered("launched-whole-routed");
+    whole.stops();
+    whole.routes("enforce", 200);
+    let rule = "[[rule]]\nname = \"reviews\"\nmatch = { kind = \"reviewer\" }\ntier = \"fast\"\n";
+    std::fs::write(whole.home().join("router.toml"), rule).expect("the rules of the router");
+    whole.starts();
+    let mut steps = turn().to_vec();
+    steps.push(sends_a_worker("call-1"));
+    steps.extend(turn());
+    let session = whole.launch("Prepare the review.", steps);
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    let (words, is_error) = whole.calls_for(&session, ("Have it reviewed.", 2), "call-1");
+    assert!(!is_error, "{words}");
+    let parts = whole.stream(&session).into_iter().flat_map(|line| {
+        let parts = line["message"]["content"].as_array().cloned();
+        parts.unwrap_or_default()
+    });
+    let called = (parts.into_iter()).find(|part| part["id"] == "call-1");
+    let mut wanted = worker("haiku");
+    wanted["effort"] = json!("low");
+    assert_eq!(called.expect("the call")["input"], wanted);
+
+    let small = "claude-haiku-5-5";
+    whole.has_a_worker(&session, 2, "call-1", (&wanted, small));
+    let placed = whole.placed(&session);
+    let placement = &placed["data"]["placement"];
+    assert_eq!(placement["tier"], "fast", "{placed}");
+    assert_eq!(placement["model"], small, "{placed}");
+    let tier = &placement["reason"]["tier"];
+    assert_eq!(
+        (&tier["kind"], &tier["rule"]),
+        (&json!("rule"), &json!("reviews")),
+        "{placed}"
+    );
+    whole.finishes(&session, 2);
+    whole.ends(&session);
+}
+
+/// The person caps the run of a session at five dollars, while a worker of it runs in the background. The worker is in
+/// the middle of a call as what it spent reaches ten. The next worker that the session calls is refused, in words that
+/// name the budget of the run, and one item of the inbox says that the budget is reached. Nothing of that touches the
+/// worker that runs: its call ends, it makes one more, and it ends by itself. The session goes on as well, in the same
+/// process, and the worker that it calls after that is refused too, with no second item.
+#[test]
+fn a_run_at_its_budget_refuses_the_next_worker_and_the_one_that_runs_finishes_its_step() {
+    let mut whole = Whole::chats("launched-whole-run-cap");
+    whole.stops();
+    whole.routes("enforce", 200);
+    whole.starts();
+    let mut steps = turn().to_vec();
+    for call in ["call-1", "call-2", "call-3"] {
+        steps.push(sends_a_worker(call));
+        steps.extend(turn());
+    }
+    let session = whole.launch("Prepare the review.", steps);
+    whole.finishes(&session, 1);
+    whole.within("the session waits", || whole.state(&session) == "idle");
+    whole.spends(&session, false, 1);
+    let process = whole.harness(&session);
+    let started = whole.told("session.started");
+    let run = started[0]["run"].as_str().expect("the run").to_owned();
+
+    let (words, is_error) = whole.calls_for(&session, ("Have it reviewed.", 2), "call-1");
+    assert!(!is_error, "{words}");
+    whole.has_a_worker(&session, 2, "call-1", (&placed_worker(), ITS_MODEL));
+    let agent = whole.placed(&session)["agent"].take();
+    whole.finishes(&session, 2);
+    let call = whole.worker_calls(&session, 2, "work-1");
+    whole.done(&["steer", "budget", "set", "5usd", "--run", &run, "--yes"]);
+    whole.spends(&session, true, 1_000_000);
+
+    let again = ("Have it read once more.", 3);
+    let (words, is_error) = whole.calls_for(&session, again, "call-2");
+    let spent = "$10.00 of $5.00 spent";
+    assert!(
+        is_error && words.contains("the budget of the run") && words.contains(spent),
+        "the call reads why: {words}"
+    );
+    whole.finishes(&session, 3);
+    let reached = whole.told("budget.reached");
+    assert_eq!(reached.len(), 1, "{reached:?}");
+    assert_eq!(reached[0]["run"], run, "{reached:?}");
+    let items = || {
+        let inbox = whole.asked("/v1/inbox").expect("the inbox");
+        let items = inbox["items"].as_array().cloned().unwrap_or_default();
+        let of_it = items.into_iter().filter(|item| item["state"] == "open");
+        of_it.collect::<Vec<_>>()
+    };
+    let item = json!({ "kind": "budget", "reached": reached[0]["id"] });
+    let raised = items();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(
+        (&raised[0]["kind"], &raised[0]["run"]),
+        (&item, &json!(run))
+    );
+    let question = raised[0]["said"]["question"]["text"].as_str();
+    let question = question.expect("the words of the item");
+    assert!(
+        question.contains(spent) && question.contains("The workers that have started go on."),
+        "{question}"
+    );
+
+    // The worker was in the middle of its call all the while. It ends that one, makes another and is done.
+    let ran = || {
+        let events = whole.told("tool.finished").into_iter();
+        events.filter(|event| event["agent"] == agent).count()
+    };
+    assert_eq!(ran(), 0, "its call still runs");
+    assert_eq!(whole.told("agent.finished"), Vec::<Value>::new());
+    whole.worker_ran(&session, 2, &call);
+    let call = whole.worker_calls(&session, 2, "work-2");
+    whole.worker_ran(&session, 2, &call);
+    whole.within("both calls of the worker ran", || ran() == 2);
+    let by = json!({ "agent_id": WORKER, "agent_type": "reviewer", "stop_hook_active": false });
+    whole.hooks(&session, "SubagentStop", 2, by);
+    whole.within("the worker is done", || {
+        let ended = whole.told("agent.finished");
+        ended
+            .iter()
+            .any(|event| event["agent"] == agent && event["data"]["outcome"] == "done")
+    });
+
+    let (words, is_error) = whole.calls_for(&session, ("And once more.", 4), "call-3");
+    assert!(is_error && words.contains(spent), "{words}");
+    whole.finishes(&session, 4);
+    let still = items();
+    assert_eq!(still.len(), 1, "one item says it: {still:?}");
+    assert_eq!(still[0]["item"], raised[0]["item"], "the same: {still:?}");
+    assert_eq!(whole.harness(&session), process, "the session goes on");
+    assert_eq!(whole.count(&session, "session.ended"), 0);
     whole.ends(&session);
 }
 
