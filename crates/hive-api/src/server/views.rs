@@ -49,6 +49,7 @@ use hive_store::projections::time::uses::ToolUsed;
 use hive_store::projections::tree::AgentNode;
 use hive_store::projections::tree::activity::{Idle, Online, State, StateAt};
 use hive_store::projections::tree::decisions::Decision;
+use hive_store::projections::tree::last::Last;
 
 use super::lists::{Order, Place};
 use super::read::{Keep, Projected};
@@ -1033,6 +1034,8 @@ pub(crate) fn session_view(state: &Projected<'_>, run: &Run, session: &Session) 
         requests: count(amounts.requests),
         tokens: tokens(&amounts.tokens),
         run_by_hive: state.tree.run_by_hive(session.id),
+        taken_since: (state.tree.processes(session.id)).and_then(Last::in_it_since),
+        goes_on_in_hive: state.tree.goes_on_in_hive(session.id),
     }
 }
 

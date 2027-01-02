@@ -115,8 +115,9 @@ pub const COSTS: &str = "cost";
 pub const ROUTER: &str = "router";
 
 /// The format of the rows that this build writes and reads, which the mark of the rows holds, so
-/// that rows of another format are never read as these.
-pub const FORMAT: u32 = 5;
+/// that rows of another format are never read as these. It is raised as well where a rule of another
+/// crate gives another answer that a row holds, as `Tree::goes_on_in_hive` of `hive-store`.
+pub const FORMAT: u32 = 6;
 
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;

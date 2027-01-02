@@ -131,13 +131,25 @@ pub struct PromptBody {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "filled")]
     pub text: String,
+    /// Whether the person says that they know of another process in the session, such as their own terminal, and that
+    /// the prompt goes in all the same. Both then write into one conversation, and neither sees what the other one
+    /// said. So while the session holds `taken_since`, a server can refuse a prompt without this word,
+    /// `422 command_refused`, and `parameter` of the answer names this field. Not every server of this revision does: a
+    /// client that wants the person to know reads `taken_since` before it sends. The word takes that refusal away and no
+    /// other one. It counts of a person alone, and for this prompt alone: a client sends it on the word of the person,
+    /// and never by itself. It is `false` where it is left out.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub open_elsewhere: bool,
 }
 
 impl PromptBody {
     /// The prompt `text`, with nothing else said of it. A caller sets what it says and takes the rest from here, so
     /// that the body can take another optional field.
     pub fn new(text: String) -> Self {
-        Self { text }
+        Self {
+            text,
+            open_elsewhere: false,
+        }
     }
 }
 
@@ -219,6 +231,30 @@ mod tests {
             let said = &problem.message;
             assert!(said.contains("setting steer"), "{id}: the setting: {said}");
             assert!(said.ends_with(nothing), "{id}: what is not done: {said}");
+        }
+    }
+
+    /// A prompt says that the session is open elsewhere, or it does not. One that does not is written as before the word
+    /// was there, so that a server of an earlier revision takes it.
+    #[test]
+    fn a_prompt_may_say_that_the_session_is_open_elsewhere_too() {
+        let reads = |body: serde_json::Value| serde_json::from_value::<PromptBody>(body).ok();
+        let bare = serde_json::json!({"text": "Now the tests."});
+        let prompt = reads(bare.clone()).expect("a prompt reads");
+        assert!(!prompt.open_elsewhere, "nobody said it");
+        assert_eq!(PromptBody::new(prompt.text.clone()), prompt);
+        assert_eq!(serde_json::to_value(&prompt).expect("it writes"), bare);
+        let said = serde_json::json!({"text": "Now the tests.", "open_elsewhere": true});
+        let prompt = reads(said.clone()).expect("a prompt reads");
+        assert!(prompt.open_elsewhere, "the person said it");
+        assert_eq!(serde_json::to_value(&prompt).expect("it writes"), said);
+        for wrong in [
+            serde_json::json!({"text": "Now the tests.", "open_elsewhere": null}),
+            serde_json::json!({"text": "Now the tests.", "open_elsewhere": "yes"}),
+            serde_json::json!({"text": "", "open_elsewhere": true}),
+            serde_json::json!({"open_elsewhere": true}),
+        ] {
+            assert_eq!(reads(wrong.clone()), None, "{wrong}");
         }
     }
 

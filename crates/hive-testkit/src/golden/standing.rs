@@ -35,6 +35,8 @@
 //! | a session's generation | its place among the sessions of its agent, by their starts. The contract counts an agent's generations as its sessions, so each later session counts as the next generation |
 //! | a session's state | `starting` from its start; `running` from a turn's start, a permission's decision, or an answer to its question; `waiting` from a permission's request or a question raised in it, and for as long as another request that names its call or another question is open there: a request closes with the decision or the end of its call, the answer, the expiry or the withdrawal of its item, the end of its agent, or a decision that names no call, and the start and the end of a turn close all of them. A request whose call was over before it makes nothing wait, and so does one that a rule refused at its time and for its agent, unless the shim took that back or an item asks the person for it; `idle` from a turn's end, for the person where the turn finished and for nothing known otherwise. A worker's finished turn waits for nothing known too, by the contract's "waits for the person": the worker hands its work to the agent that started it, and that agent goes on; a compaction leaves the state as it was, since its own time; `ended` from its end; a resume takes the end back, `idle` for nothing known; `lost` where it has not ended and its node is offline, since the node went offline. No event says that an agent waits for its workers, so no session is idle for its workers |
 //! | whose process was the last one on a session | Hive's from its launch, or from a resume that Hive recorded with an actor, until a process has ended and a resume of another source came, whichever of the two is first. The first such resume behind that record is the hook of Hive's own process, unless an end stands between. A resume that Hive recorded without an actor says that the process of an end runs on |
+//! | since when somebody else is in a session | the first resume of another source that is not the hook of Hive's own process, in a session that Hive launched or went on with. Any end and any resume that Hive recorded take it back |
+//! | whether Hive goes on with a session | with each that Hive did not launch and whose placement is observed. A launch stays one whoever takes the session up later |
 //! | a session's cache | none until a request writes to the cache, as the contract says. Then the lifetime of the last write, the longest where a request wrote with two; cold a lifetime after the last request that wrote to the cache or read from it; the cold start priced as writing the session's context, as the next row states it, to the cache with that lifetime, by the model of its last request and under the conditions of that request without its uses, at the time of the answer: the contract's "its context written again", which leaves open how the next message is billed, so the reading takes it to run as the last one ran. A compaction leaves the cache as it was, and where it states the context after it, the cold start writes that context |
 //! | a session's context | the prompt of its last request, or the context after a later compaction where the compaction says it; the window of that request's model as the world states it; its share rounded down |
 //! | a request | `model_request.completed` alone; priced at its own time by the prices of the world, and counted unpriced where they cannot price it; it counts where its session has started, under its own agent where that agent has started and under the agent of its session otherwise |
@@ -152,6 +154,8 @@ struct SessionFacts {
     placed: Vec<(Option<AgentId>, Placement)>,
     end: Option<SessionEnd>,
     processes: Processes,
+    /// Hive launched it. A later process of somebody else takes nothing of that back.
+    launched: bool,
     state: Option<(SessionState, Timestamp, Option<IdleFor>)>,
     waits: Waits,
     /// The calls that were decided or ended. No request of one opens after that.
@@ -189,6 +193,8 @@ struct Processes {
     other: bool,
     /// One ended since.
     ended: bool,
+    /// When somebody else started one that is in the session still, as far as the log tells.
+    others_since: Option<Timestamp>,
 }
 
 impl Processes {
@@ -198,6 +204,27 @@ impl Processes {
             hive: true,
             hook_to_come: goes_on,
             ..Self::default()
+        }
+    }
+
+    /// One is gone, and the log does not say which.
+    fn one_ended(&mut self) {
+        (self.ended, self.hook_to_come, self.others_since) = (true, false, None);
+    }
+
+    /// The process of Hive runs on, and is alone in the session.
+    fn hives_runs_on(&mut self) {
+        (self.ended, self.others_since) = (false, None);
+    }
+
+    /// Another source than Hive says at `at` that one started.
+    fn started(&mut self, at: Timestamp) {
+        if core::mem::take(&mut self.hook_to_come) {
+            return;
+        }
+        self.other = true;
+        if self.hive && self.others_since.is_none() {
+            self.others_since = Some(at);
         }
     }
 
@@ -783,6 +810,7 @@ impl Standing {
                 let session = event.session.ok_or_else(|| missing("session"))?;
                 let facts = self.sessions.entry(session).or_default();
                 facts.processes = Processes::by_hive(false);
+                facts.launched = true;
                 if facts.rotation.is_none() {
                     facts.rotation = data.rotation;
                 }
@@ -820,8 +848,7 @@ impl Standing {
                     at,
                     cause: data.cause,
                 });
-                facts.processes.ended = true;
-                facts.processes.hook_to_come = false;
+                facts.processes.one_ended();
                 facts.state = Some((SessionState::Ended, at, None));
                 facts.asked = None;
                 facts.waits = Waits::default();
@@ -845,9 +872,8 @@ impl Standing {
                 facts.end = None;
                 match (&event.source, &event.actor) {
                     (Source::Hive, Some(_)) => facts.processes = Processes::by_hive(true),
-                    (Source::Hive, None) => facts.processes.ended = false,
-                    _ if facts.processes.hook_to_come => facts.processes.hook_to_come = false,
-                    _ => facts.processes.other = true,
+                    (Source::Hive, None) => facts.processes.hives_runs_on(),
+                    _ => facts.processes.started(at),
                 }
                 facts.state = Some((SessionState::Idle, at, Some(IdleFor::Unknown)));
                 facts.asked = None;
@@ -1625,6 +1651,8 @@ impl<'a> Reading<'a> {
                 requests: amounts.requests,
                 tokens: amounts.tokens,
                 run_by_hive: facts.processes.last_is_hives(),
+                taken_since: facts.processes.others_since,
+                goes_on_in_hive: !facts.launched && record.placement.reason().is_none(),
             });
         }
         views.sort_by(|one, other| {
@@ -4275,65 +4303,136 @@ mod tests {
         };
         let launched = like(
             &by_hive,
-            minute(&log, 84),
-            84,
+            minute(&log, 85),
+            85,
             false,
             person.clone(),
             launched,
         );
         let mut texts = log.texts.clone();
-        for (what, text, run_by_hive) in [
-            ("the person closed it", ends(70), false),
+        for (what, text, run_by_hive, taken) in [
+            (
+                "the person is alone in it, in a second terminal",
+                goes_on(&session, 69, None),
+                false,
+                None,
+            ),
+            ("the person closed it", ends(70), false, None),
             (
                 "a stop was not carried out",
                 goes_on(&by_hive, 71, None),
                 false,
+                None,
             ),
             (
                 "Hive goes on with it",
                 goes_on(&by_hive, 72, person.clone()),
                 true,
+                None,
             ),
-            ("the hook of its process", goes_on(&session, 73, None), true),
-            ("a terminal beside it", goes_on(&session, 74, None), true),
-            ("a stop of Hive's process", ends(75), false),
+            (
+                "the hook of its process",
+                goes_on(&session, 73, None),
+                true,
+                None,
+            ),
+            (
+                "a terminal beside it",
+                goes_on(&session, 74, None),
+                true,
+                Some(74),
+            ),
+            ("a stop of Hive's process", ends(75), false, None),
             (
                 "which was not carried out",
                 goes_on(&by_hive, 76, None),
                 true,
+                None,
             ),
-            ("Hive's process is gone", ends(77), false),
+            ("Hive's process is gone", ends(77), false, None),
             (
                 "Hive goes on once more",
                 goes_on(&by_hive, 78, person.clone()),
                 true,
+                None,
             ),
             (
                 "the hook of that process",
                 goes_on(&session, 79, None),
                 true,
+                None,
             ),
-            ("which ends, and nobody else came", ends(80), true),
-            ("Hive goes on again", goes_on(&by_hive, 81, person), true),
-            ("its process ends before its hook came", ends(82), true),
+            ("which ends, and nobody else came", ends(80), true, None),
+            (
+                "Hive goes on again",
+                goes_on(&by_hive, 81, person),
+                true,
+                None,
+            ),
+            (
+                "its process ends before its hook came",
+                ends(82),
+                true,
+                None,
+            ),
             (
                 "so the next hook is that of a terminal",
                 goes_on(&session, 83, None),
                 false,
+                Some(83),
             ),
-            ("Hive launches it", launched, true),
+            (
+                "and of a second one",
+                goes_on(&session, 84, None),
+                false,
+                Some(83),
+            ),
+            ("Hive launches it", launched.clone(), true, None),
             (
                 "no hook of a launch says a resume, so this is a terminal",
-                goes_on(&session, 85, None),
+                goes_on(&session, 86, None),
                 true,
+                Some(86),
             ),
-            ("which stays as Hive's process ends", ends(86), false),
+            (
+                "which was killed, and Hive says that its own process runs on",
+                goes_on(&by_hive, 87, None),
+                true,
+                None,
+            ),
+            (
+                "one more terminal",
+                goes_on(&session, 88, None),
+                true,
+                Some(88),
+            ),
+            ("which stays as Hive's process ends", ends(89), false, None),
         ] {
             texts.push(text);
             let views = standing_of(&world, &texts).views(minute(&log, 90));
             let view = session_view(&views, session.session);
             assert_eq!(view.run_by_hive, run_by_hive, "{what}");
+            let taken = taken.map(|minutes| minute(&log, minutes));
+            assert_eq!(view.taken_since, taken, "{what}");
+            let is_launched = texts.contains(&launched);
+            assert_eq!(view.goes_on_in_hive, !is_launched, "{what}");
         }
+    }
+
+    /// A placement that the router chose speaks against it without the launch, which a log may have lost.
+    #[test]
+    fn hive_goes_on_with_no_session_that_the_router_placed() {
+        let folder = crate::golden::logs().join("export-214");
+        let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+        let last = log.views.checkpoints.last().expect("a checkpoint");
+        let launch = r#""kind":"session.launched""#;
+        let rest = log.texts.iter().filter(|text| !text.contains(launch));
+        let views = standing_of(&kit_world(&log, last), rest).views(last.at);
+        let (chosen, observed): (Vec<_>, Vec<_>) =
+            (views.sessions.iter()).partition(|view| view.session.placement.reason().is_some());
+        assert!(!chosen.is_empty() && !observed.is_empty());
+        assert!(chosen.iter().all(|view| !view.goes_on_in_hive));
+        assert!(observed.iter().all(|view| view.goes_on_in_hive));
     }
 
     /// A run is quiet only where its id is derived from the first session of a root agent of the

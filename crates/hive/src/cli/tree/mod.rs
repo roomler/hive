@@ -584,6 +584,8 @@ mod tests {
             requests: Count::ZERO,
             tokens: TokenCounts::ZERO,
             run_by_hive: false,
+            taken_since: None,
+            goes_on_in_hive: false,
         }
     }
 

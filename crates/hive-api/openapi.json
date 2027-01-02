@@ -8385,6 +8385,10 @@
         "additionalProperties": false,
         "description": "`POST /v1/sessions/{session}/prompt`: a follow-up prompt into a live session. The command that\nrecords it as `session.prompted`.",
         "properties": {
+          "open_elsewhere": {
+            "description": "Whether the person says that they know of another process in the session, such as their own terminal, and that\nthe prompt goes in all the same. Both then write into one conversation, and neither sees what the other one\nsaid. So while the session holds `taken_since`, a server can refuse a prompt without this word,\n`422 command_refused`, and `parameter` of the answer names this field. Not every server of this revision does: a\nclient that wants the person to know reads `taken_since` before it sends. The word takes that refusal away and no\nother one. It counts of a person alone, and for this prompt alone: a client sends it on the word of the person,\nand never by itself. It is `false` where it is left out.",
+            "type": "boolean"
+          },
           "text": {
             "description": "The prompt.",
             "minLength": 1,
@@ -11426,6 +11430,10 @@
             "$ref": "#/components/schemas/CostSum",
             "description": "The cost of its requests."
           },
+          "goes_on_in_hive": {
+            "description": "Whether the session is one that `sessions.continue` may take: one that Hive did not launch. One that Hive launched\nhas a budget and a role, and this server does not go on with it. A client offers the act for no session without\nthis field, and goes by it and not by the placement: where the router decided in shadow or as advice, a session\nthat Hive launched is placed as it was observed.\n\nIt is no promise. It does not say whether the session ended, and the server judges each call as it comes. It can\nrefuse one for another reason, as where something still runs in the session, where its agent goes on in another\none, or where it is of another machine or of a harness that this server starts no process of. The field is left\nout where it is `false`. A server of a revision before 57 never says it, so a client offers nothing there.",
+            "type": "boolean"
+          },
           "idle_for": {
             "anyOf": [
               {
@@ -11464,6 +11472,17 @@
           "state": {
             "$ref": "#/components/schemas/SessionState",
             "description": "Its state now."
+          },
+          "taken_since": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Since when a process that Hive did not start is in a session in which Hive had one, as where the person opened\nit in a terminal beside the process of Hive, or took it into one after that process was gone. It is the first\nstart that the log holds of such a process behind the last end. The field is left out again once an end of the\nsession follows, as where the person leaves that terminal, and once the server found the other process gone.\n\nIt says what the log was told and proves nothing of now. It is left out of a session in which Hive never had a\nprocess, whoever runs it. Its absence is no proof that nobody else is in the session: where two terminals are open\nand one of them is closed, it is left out though the other one stays. A server of a revision before 57 never says\nit."
           },
           "tokens": {
             "$ref": "#/components/schemas/TokenCounts",
@@ -14543,7 +14562,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.56.0"
+    "version": "1.57.0"
   },
   "openapi": "3.1.1",
   "paths": {
