@@ -2522,8 +2522,7 @@ fn a_script_in_a_session_on_an_account_that_the_project_does_not_allow_is_held_a
 }
 
 /// What the surfaces say of a budget is what becomes of a worker once it is used up, for each place and at each level. The
-/// session runs on a listed account, whose budget holds its workers as the one of a project does. The rows of an account do
-/// not say so yet.
+/// session runs on a listed account, whose budget holds its workers as the one of a project does.
 #[test]
 fn what_is_said_of_a_budget_is_what_becomes_of_a_worker() {
     use hive_tui::actions::budget::{Place as Said, Router, row};
@@ -2544,11 +2543,7 @@ fn what_is_said_of_a_budget_is_what_becomes_of_a_worker() {
                     .is_some_and(|outcome| matches!(outcome.becomes, Becomes::Refused(_)))
             };
             assert!(!refused(0), "{said:?} at {level:?}");
-            let says = match said {
-                Said::Account => Said::Project,
-                _ => said,
-            };
-            let stops = row(says, router).stops_workers;
+            let stops = row(said, router).stops_workers;
             assert_eq!(stops, Some(refused(100)), "{said:?} at {level:?}");
         }
     }
