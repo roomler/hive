@@ -2052,6 +2052,15 @@ const WAITING_ROLE: &str = "HIVE_LAUNCHED_WAITING";
 const IS: &str = "is.txt";
 const GOES: &str = "goes.txt";
 
+/// The spec that the daemon hands to the keeper that this program plays, behind the name of its start.
+fn handed() -> serde_json::Value {
+    let mut text = Vec::new();
+    io::Read::read_to_end(&mut io::stdin().lock(), &mut text).expect("what the daemon hands");
+    let values = serde_json::Deserializer::from_slice(&text).into_iter::<serde_json::Value>();
+    let spec = values.last().expect("the spec of the session");
+    spec.expect("a spec that reads")
+}
+
 /// A program of the test below, which plays a keeper that was handed what it starts and did not start it yet: it
 /// writes the id of its process in the session's folder, waits for the word of the test and ends without a word of
 /// its own. Without its variable it passes at once.
@@ -2061,8 +2070,7 @@ fn waiting_keeper() {
     if std::env::var_os(WAITING_ROLE).is_none() {
         return;
     }
-    let spec: serde_json::Value =
-        serde_json::from_reader(io::stdin().lock()).expect("a spec that reads");
+    let spec = handed();
     let folder = PathBuf::from(spec["folder"].as_str().expect("the session's folder"));
     std::fs::write(folder.join(IS), std::process::id().to_string()).expect("its id");
     let deadline = Deadline::after(WAIT);
@@ -3753,9 +3761,7 @@ fn cut_keeper() {
     let Some(name) = std::env::var_os(CUT_ROLE) else {
         return;
     };
-    let mut text = Vec::new();
-    io::Read::read_to_end(&mut io::stdin().lock(), &mut text).expect("the spec of the session");
-    let spec: serde_json::Value = serde_json::from_slice(&text).expect("a spec that reads");
+    let spec = handed();
     let folder = PathBuf::from(spec["folder"].as_str().expect("the session's folder"));
     let text = std::env::var(CUT_TEXT).expect("what it writes");
     std::fs::write(folder.join(name), text).expect("the file of the keeper");
@@ -12933,6 +12939,8 @@ fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
 }
 
 mod acts;
+mod begun;
+mod gone_on;
 mod keys;
 mod unbriefed;
 mod unstarted;

@@ -90,7 +90,7 @@ use hive_claude::steer::begins_anew;
 use super::keeper::{REACH, Reach};
 use super::keys::{KeyOf, Records};
 use super::part::{
-    Act, Begins, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt,
+    Act, Begins, How, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt,
     keep_launching, keep_pending,
 };
 use super::spawn::left_behind;
@@ -100,6 +100,8 @@ use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Writing}
 use crate::daemon::through::Appends;
 use crate::enforce::launch::Left;
 use crate::sanitizer::HomeSanitizer;
+
+pub mod own;
 
 /// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
 /// agent.
@@ -420,6 +422,8 @@ pub struct Recording {
 enum Asks {
     /// A launch, whose place its job asks for.
     Launch(Box<ToLaunch>),
+    /// That Hive goes on with a session of which nothing runs.
+    GoesOn(Box<own::GoesOn>),
     /// Any other, with the text of a prompt, kept as a body in the job.
     Other(What, Option<String>),
 }
@@ -805,7 +809,7 @@ impl Recording {
     fn launch(&self) -> Option<&ToLaunch> {
         match &self.asks {
             Asks::Launch(launch) => Some(launch),
-            Asks::Other(..) => None,
+            Asks::GoesOn(..) | Asks::Other(..) => None,
         }
     }
 
@@ -847,6 +851,10 @@ impl Recording {
                     Err(refusal) => return Ok(Decided::Refused(refusal)),
                 }
             }
+            Asks::GoesOn(on) => match on.placed(&shared, writing, &mut fields, &folder)? {
+                Ok((what, launching, texts)) => (what, Some(launching), texts),
+                Err(refusal) => return Ok(Decided::Refused(refusal)),
+            },
             Asks::Other(what, text) => {
                 if let (Some(text), What::Prompt(_, _, prompt, _)) = (text, &what) {
                     let body = match kept_text(&shared, writing, &text)? {
@@ -900,7 +908,7 @@ impl Recording {
         };
         // Before the record, so that the log holds no launch that is not known to be under way.
         let launches = match &what {
-            What::Launch(_, kept) => Some(kept.session),
+            What::Launch(_, kept, _) => Some(kept.session),
             _ => None,
         };
         if let Some(session) = launches {
@@ -1076,7 +1084,8 @@ impl ToLaunch {
         launch.role = asked.body.role;
         launch.prompt = Some(prompt);
         launch.cap = cap;
-        Ok(Ok((What::Launch(Box::new(launch), kept), texts)))
+        let what = What::Launch(Box::new(launch), kept, How::Anew);
+        Ok(Ok((what, texts)))
     }
 }
 
