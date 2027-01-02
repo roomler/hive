@@ -1,6 +1,6 @@
-//! The wipe of a [`Secret`] at its drop, seen by the allocator of the tests of this crate: it
-//! watches one block of memory, and when that block is given back it reads whether every byte of
-//! it, the spare capacity too, is zero.
+//! The wipe of a [`Secret`] at its drop and where its bytes are given away, seen by the allocator of
+//! the tests of this crate: it watches one block of memory, and when that block is given back it
+//! reads whether every byte of it, the spare capacity too, is zero.
 
 #![allow(
     unsafe_code,
@@ -9,6 +9,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::Secret;
 
@@ -20,6 +21,9 @@ static WATCHED: AtomicUsize = AtomicUsize::new(0);
 
 /// What the watched block held as it was given back.
 static FREED: AtomicU8 = AtomicU8::new(NOT_YET);
+
+/// Held by the test that watches, since one block is watched at a time.
+static ONE: Mutex<()> = Mutex::new(());
 
 const NOT_YET: u8 = 0;
 const ZERO: u8 = 1;
@@ -54,8 +58,32 @@ unsafe impl GlobalAlloc for Watching {
 #[global_allocator]
 static WATCHING: Watching = Watching;
 
+/// Takes the bytes of a secret out and wipes them as far as they go, as whoever takes them does. Nothing of the value
+/// is left behind their end then, where the end of its first place stood.
+#[test]
+fn a_secret_that_is_given_away_leaves_nothing_behind_its_end() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut bytes = vec![0xa5_u8; 256];
+    bytes.drain(..56);
+    assert_eq!((bytes.len(), bytes.capacity()), (200, 256));
+    let at = bytes.as_ptr() as usize;
+    let mut given = Secret::new(bytes).into_bytes();
+    assert_eq!(given, [0xa5; 200]);
+    assert_eq!(given.as_ptr() as usize, at, "it is no copy");
+    given.fill(0);
+    FREED.store(NOT_YET, Ordering::SeqCst);
+    WATCHED.store(at, Ordering::SeqCst);
+    drop(given);
+    assert_eq!(
+        FREED.load(Ordering::SeqCst),
+        ZERO,
+        "the memory of the value is all zero as it is freed"
+    );
+}
+
 #[test]
 fn a_secret_is_wiped_with_its_spare_capacity_before_its_memory_is_freed() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     // Every byte of the block is written, and the value holds the first 200 of them, so the
     // last 56 are its spare capacity.
     let mut bytes = vec![0xa5_u8; 256];

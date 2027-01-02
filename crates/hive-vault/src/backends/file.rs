@@ -695,7 +695,8 @@ fn sealed(
 fn made_for(entry: &EntryName, bound: bool, text: &mut Vec<u8>) -> Result<(), BackendError> {
     let line = entry_line(entry);
     if text.starts_with(line.as_bytes()) {
-        // The bytes move within the one buffer, which is wiped whole when the value drops.
+        // The bytes move within the one buffer, which is wiped whole when the value drops. What they
+        // leave behind their end is wiped where the value is given away (`Secret::into_bytes`).
         text.drain(..line.len());
         return Ok(());
     }
