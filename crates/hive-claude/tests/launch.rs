@@ -34,7 +34,7 @@ use hive_claude::launch::env::{
     only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, SERVED, Settings, TAKES, Where};
-use hive_claude::launch::rest::{Busy, SAYS, WAKES_WITHIN};
+use hive_claude::launch::rest::{Busy, Rest, SAYS, WAKES_WITHIN};
 use hive_claude::launch::root::repository_root;
 use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
@@ -65,6 +65,7 @@ use hive_testkit::fake::claude::HARNESS;
 use hive_testkit::fake::install::Folder;
 use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
 use hive_testkit::runner::process::Deadline;
+use hive_testkit::scrub::{Class, Rules, Scrubber};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -6683,4 +6684,139 @@ fn a_secret_of_the_daemons_environment_reaches_no_session() {
         *spawn.left_out.lock().unwrap(),
         [left_out.clone(), left_out]
     );
+}
+
+/// The variable that names the folder of the recordings of the stream, one folder for each.
+const RECORDED_STREAMS: &str = "HIVE_RECORDED_STREAMS";
+
+/// Where the fixtures of the recorded streams stand, in the folder of this crate.
+const STREAMS: &str = "fixtures/stream/release-2.1.354";
+
+/// The two live sittings in which a turn is interrupted while a worker runs: the turn waits for the worker in the first,
+/// and it runs in the background in the second. Their settings had a hook at `SubagentStop` and one at `Stop`, and both ran
+/// in the same sitting without the interrupt.
+const INTERRUPTED: [&str; 2] = [
+    "interrupt-before-a-worker-ended",
+    "interrupt-before-a-worker-behind-ended",
+];
+
+/// The rules by which a recording of the stream is scrubbed: what Hive reads of a line, what it is about and when it came.
+/// Every other key becomes an invented word and its value is replaced. So the line of `init`, which has the folders, the
+/// tools and the plugins of the person, leaves nothing but its type.
+fn rules_of_the_stream() -> Rules {
+    let ids = [
+        "uuid",
+        "session_id",
+        "command_uuid",
+        "task_id",
+        "parent_task_id",
+        "tool_use_id",
+        "parent_tool_use_id",
+        "tasks[].task_id",
+        "tasks[].parent_task_id",
+        "message.content[].id",
+        "message.content[].tool_use_id",
+        "response.request_id",
+    ];
+    let words = [
+        "type",
+        "subtype",
+        "state",
+        "task_type",
+        "status",
+        "is_backgrounded",
+        "owned_by_subagent",
+        "spawn_depth",
+        "patch.status",
+        "tasks[].task_type",
+        "message.role",
+        "message.content[].type",
+        "message.content[].is_error",
+        "response.subtype",
+        "is_error",
+        "num_turns",
+        "terminal_reason",
+    ];
+    let times = ["written_at", "timestamp", "patch.end_time"];
+    let of = |class: Class| move |path: &str| (path.to_owned(), class);
+    let mut rules: Vec<(String, Class)> = ids.map(of(Class::Id)).into();
+    rules.extend(words.map(of(Class::Keep)));
+    rules.extend(times.map(of(Class::Time)));
+    rules.push(of(Class::Tool)("message.content[].name"));
+    Rules(rules)
+}
+
+/// Scrubs the recordings of [`INTERRUPTED`] into their fixtures, once: only where [`RECORDED_STREAMS`] names them, and it
+/// passes at once where it names nothing.
+#[test]
+fn recorded_streams_become_their_fixtures() {
+    let Some(recorded) = std::env::var_os(RECORDED_STREAMS).filter(|named| !named.is_empty())
+    else {
+        return;
+    };
+    let mut scrubber = Scrubber::new(rules_of_the_stream(), Vec::new());
+    for name in INTERRUPTED {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(STREAMS)
+            .join(name);
+        scrubber
+            .folder(&Path::new(&recorded).join(name), &fixture)
+            .unwrap_or_else(|why| panic!("{name} does not scrub: {why}"));
+    }
+}
+
+/// What Claude Code said on its stream as a turn was interrupted while a worker ran: it ends the worker and says so, and
+/// then that the session rests. No hook tells of it, so the run tree holds that worker as one that goes on.
+#[test]
+fn an_interrupt_ends_a_worker_and_the_stream_alone_says_so() {
+    for (name, in_the_background) in INTERRUPTED.into_iter().zip([false, true]) {
+        let stream = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(STREAMS)
+            .join(name)
+            .join("stream.jsonl");
+        let stream = fs::read_to_string(&stream).unwrap_or_else(|why| panic!("{name}: {why}"));
+        let lines: Vec<Value> = stream
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a line is JSON"))
+            .collect();
+        let tasks = |subtype: &str| -> BTreeSet<&str> {
+            let of_it = lines.iter().filter(|line| line["subtype"] == subtype);
+            of_it.filter_map(|line| line["task_id"].as_str()).collect()
+        };
+        let is_of_a_hook = |line: &Value| {
+            let subtype = line["subtype"].as_str();
+            subtype.is_some_and(|subtype| subtype.starts_with("hook_"))
+        };
+        assert!(!lines.iter().any(is_of_a_hook), "{name}: a hook ran");
+        assert!(!tasks("task_started").is_empty(), "{name}: no worker ran");
+        assert_eq!(tasks("task_started"), tasks("task_notification"), "{name}");
+
+        let (version, mut rest) = (HarnessVersion::from_reported(SAYS[0]), Rest::default());
+        let version = version.expect("a version");
+        let at = |second: i64| Timestamp::from_unix_millis(1_894_003_200_000 + second * 1_000);
+        let (now, long_ago) = (at(0).expect("a time"), at(-60).expect("a time"));
+        // The stream says that a hook runs once one ran, as Hive's own before a call.
+        for subtype in ["hook_started", "hook_response"] {
+            let line = json!({
+                "type": "system", "subtype": subtype, "hook_id": "h", "hook_event": "PreToolUse",
+                "outcome": "success", "exit_code": 0,
+            });
+            rest.take(line.to_string().as_bytes(), || Some(now));
+        }
+        let (last, before) = lines.split_last().expect("a line");
+        for line in before {
+            rest.take(line.to_string().as_bytes(), || Some(long_ago));
+            assert_eq!(
+                rest.busy(Some(&version), Some(now)),
+                Some(Busy::Works),
+                "{name}: {line}"
+            );
+        }
+        assert_eq!(last["state"], "idle", "{name}");
+        rest.take(last.to_string().as_bytes(), || Some(now));
+        assert_eq!(rest.busy(Some(&version), Some(now)), None, "{name}");
+        let of_the_set = |line: &&Value| line["subtype"] == "background_tasks_changed";
+        let set = lines.iter().rfind(of_the_set).map(|line| &line["tasks"]);
+        assert_eq!(set, in_the_background.then_some(&json!([])), "{name}");
+    }
 }
