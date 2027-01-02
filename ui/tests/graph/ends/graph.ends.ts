@@ -615,6 +615,8 @@ test("the graph of each sample run equals its snapshot of roles and names", asyn
   }
 });
 
-test("the recorded answers of the graph are what the mock answers now", async () => {
-  assert.deepEqual(await differing(false, server), [], "node tests/graph/record.ts writes them again");
+test("the recorded answers of the graph are what the mock answers now", async (t) => {
+  const gained = new Set<string>();
+  assert.deepEqual(await differing(false, server, gained), [], "node tests/graph/record.ts writes them again");
+  for (const name of gained) t.diagnostic(`${name} is new since the recording, and may be left out: the next recording takes it in`);
 });
