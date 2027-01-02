@@ -1,4 +1,6 @@
 // Phase 3 · Launch: runs, swarms, workflows, schedules. Format as in 0-foundations.mjs.
+// On the person's decision of 2027-01-02, B43, B45, B48, B49 and B50 join the blocks of phase 2 that they started
+// after until then: B32 and B36, B31, B29 and B30, B37, B38.
 export default [
   {
     id: "B41",
@@ -62,7 +64,7 @@ export default [
   {
     id: "B43",
     title: "Orchestrator: runs, swarms, worktrees (hive-orch)",
-    phase: 3, area: "orch", klass: "B", mix: "standard", lanes: 4, person: 45, deps: ["B32", "B36"], after: ["B42", "B46"], labels: ["platform"],
+    phase: 3, area: "orch", klass: "B", mix: "standard", lanes: 4, person: 45, deps: [], after: ["B32", "B36", "B42", "B46"], labels: ["platform"],
     goal: "`hive run` starts a coordinator and lets it start workers inside bounds: each placed by the router, each isolated worker in a worktree of its own.",
     tasks: [
       [1.5, "`hive run \"<goal>\" --swarm <name>`: a run with its trigger, goal and outcome. Start, stop, pause."],
@@ -93,7 +95,7 @@ export default [
       ["integration", "Worktrees with the real `git` on the three systems, including a file held open and a long path."],
       ["end to end", "The feature-delivery scenario with the fake harness, and its crash variants."],
     ],
-    needs: ["B32 and B36. Joins with B42 and B46."],
+    needs: ["Joins with B32, B36, B42 and B46."],
     platforms: [
       "Windows: a worktree cannot be removed while a process holds a file in it, and paths over 260 characters fail unless long paths are on. Cleanup retries and says what holds the file.",
       "macOS: a file system without case can collide two branch names.",
@@ -148,7 +150,7 @@ export default [
   {
     id: "B45",
     title: "Planner",
-    phase: 3, area: "orch", klass: "B", mix: "standard", lanes: 3, person: 45, deps: ["B11", "B31"], after: ["B33", "B43", "B44", "B46"],
+    phase: 3, area: "orch", klass: "B", mix: "standard", lanes: 3, person: 45, deps: ["B11"], after: ["B31", "B33", "B43", "B44", "B46"],
     goal: "Before any session starts, code finds the definition, checks that everything the run needs is there and says what it will cost. An agent is called only when the brief has gaps or nothing fits.",
     tasks: [
       [1.5, "Match, by code: the request names a definition, or its trigger is bound to one."],
@@ -177,7 +179,7 @@ export default [
       ["integration", "The fake harness plays the planner's agent: interview and draft, under the question limit and the budget."],
       ["end to end", "`hive run` on a request with a gap: questions, plan, approval, first session."],
     ],
-    needs: ["B11 and B31. Joins with B33, B43, B44 and B46."],
+    needs: ["B11. Joins with B31, B33, B43, B44 and B46."],
     open: [["How many questions may an interview ask?", "Seven, as the sketch has it. A question past the limit turns into an assumption that the plan lists."]],
     refs: ["docs/concepts/planner.md", "docs/concepts/run.md (from the trigger to the first agent)", "docs/architecture.md, decision D19"],
   },
@@ -257,7 +259,7 @@ export default [
   {
     id: "B48",
     title: "Tracker: tickets as triggers, publishing to a ticket (GitHub first)",
-    phase: 3, area: "orch", klass: "C", mix: "standard", lanes: 3, person: 45, deps: ["B29", "B30"], after: ["B42", "B44", "B45"],
+    phase: 3, area: "orch", klass: "C", mix: "standard", lanes: 3, person: 45, deps: [], after: ["B29", "B30", "B42", "B44", "B45"],
     goal: "A ticket that gets the trigger label starts a run, and the run writes its plan, its tree and its checklist back into the ticket, with no model call.",
     tasks: [
       [1.5, "The trigger: a ticket with the project's trigger label starts the bound workflow, through the planner. Found by polling with conditional requests, since the home has no inbound port."],
@@ -282,14 +284,14 @@ export default [
       ["integration", "A fake tracker that answers like the real API, with its rate limits and failures."],
       ["end to end", "The real tracker's sandbox repository, nightly: label, run, comment, close."],
     ],
-    needs: ["B29 and B30. Joins with B42, B44 and B45.", "A sandbox repository and a token, from the person."],
+    needs: ["Joins with B29, B30, B42, B44 and B45.", "A sandbox repository and a token, from the person."],
     open: [["Polling, or a relay for webhooks?", "Polling. A minute's delay does not matter, and the home needs no inbound port."]],
     refs: ["docs/concepts/project.md (tracker)", "docs/concepts/task-and-checklist.md", "docs/concepts/sanitizer.md (the doors)"],
   },
   {
     id: "B49",
     title: "Analyser: diagnosis and proposals",
-    phase: 3, area: "analyse", klass: "B", mix: "research", lanes: 3, person: 30, deps: ["B20", "B37"], after: ["B44", "B45", "B46"],
+    phase: 3, area: "analyse", klass: "B", mix: "research", lanes: 3, person: 30, deps: ["B20"], after: ["B37", "B44", "B45", "B46"],
     goal: "When a run ends or fails, its record is read, and what would make the next run better arrives as a diff to a definition file.",
     tasks: [
       [1.5, "The detectors that need phase 3's events. Structure: steps in sequence with nothing between them that required it, a fan-out held back by its cap, a gate answered the same way every time, a permission asked again for the same pattern. Work a script could do. The plan: estimate against outcome, a question that could have been asked at the start, an assumption that turned out wrong."],
@@ -312,14 +314,14 @@ export default [
       ["integration", "The fake harness plays the diagnosing agent, under its budget."],
       ["end to end", "A failing scenario run, the diagnosis, a proposal, its acceptance, and the next run on the changed definition."],
     ],
-    needs: ["B20 and B37. Joins with B44, B45 and B46."],
+    needs: ["B20. Joins with B37, B44, B45 and B46."],
     open: [["When does the diagnosing agent run?", "After a failed run, and after a run that cost more than twice its estimate. Otherwise the detectors are enough."]],
     refs: ["docs/concepts/analyser.md", "docs/concepts/workflow.md (getting better)", "docs/architecture.md, decision D18"],
   },
   {
     id: "B50",
     title: "Cockpit for launching",
-    phase: 3, area: "web", klass: "B", mix: "ui", lanes: 4, person: 60, deps: ["B38"], after: ["B43", "B44", "B45", "B46", "B47", "B49"],
+    phase: 3, area: "web", klass: "B", mix: "ui", lanes: 4, person: 60, deps: [], after: ["B38", "B43", "B44", "B45", "B46", "B47", "B49"],
     goal: "A run is started, planned, approved and followed from the cockpit, and everything that acts on it without being an agent has a card.",
     tasks: [
       [1.5, "`hive run` and `hive plan`, and starting a run in the browser: goal, swarm or workflow, project."],
@@ -343,7 +345,7 @@ export default [
       ["component", "Each new card and panel."],
       ["end to end", "Browser, terminal and command-line flows against a real daemon with fake sessions."],
     ],
-    needs: ["B38. Joins with B43, B44, B45, B46, B47 and B49."],
+    needs: ["Joins with B38, B43, B44, B45, B46, B47 and B49."],
     open: [["Does a drafted workflow get an editor?", "No. It is shown as text, and saved as a file to be edited where files are edited."]],
     refs: ["docs/concepts/cockpit.md", "docs/concepts/run.md (cards that are not agents)", "docs/concepts/template.md", "docs/concepts/planner.md (approval)"],
   },
