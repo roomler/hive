@@ -65,7 +65,7 @@ const TABLE = [
   // The sources whose words, limits and examples a unit test of the web UI reads, to hold the page
   // to them. Each file is named alone, since a file beside it needs its crate and no more.
   [/^crates\/(hive-api)\/src\/contract\/(inbox|query)\.rs$/, "crate", "ui"],
-  [/^crates\/(hive-tui)\/src\/(actions\/start\/became|transcript\/words)\.rs$/, "crate", "ui"],
+  [/^crates\/(hive-tui)\/src\/(actions\/(budget|start\/became)|transcript\/words)\.rs$/, "crate", "ui"],
   [/^crates\/(hive)\/src\/(cli\/steer\/started|daemon\/hub)\.rs$/, "crate", "ui"],
   [/^crates\/([^/]+)\/.+/, "crate"],
   [/^(Cargo\.lock|\.config\/deny\.toml)$/, "all", "deps"],
