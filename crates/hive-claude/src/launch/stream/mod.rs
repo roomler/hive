@@ -176,7 +176,7 @@ pub const NOT_OPEN: Skipped = Skipped::Unreadable {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Line {
     /// A line of the system, by its `subtype`.
-    System(System),
+    System(Box<System>),
     /// A request of the harness that waits for Hive's answer.
     ControlRequest(ControlRequest),
     /// A limit of the account ([`limits`]).
@@ -196,6 +196,8 @@ struct System {
     #[serde(rename = "permissionMode")]
     permission_mode: Option<String>,
     claude_code_version: Option<String>,
+    #[serde(rename = "apiKeySource")]
+    api_key_source: Option<String>,
     tools: Option<Vec<Value>>,
     mcp_servers: Option<Vec<Value>>,
     skills: Option<Vec<Value>>,
@@ -626,6 +628,17 @@ pub fn init_version(bytes: &[u8], session: &ExternalId) -> Option<Option<Harness
     )
 }
 
+/// Where the session `session` has its key from, by a line that is its `init`: the word of the harness, or nothing
+/// where the line names none. `None` where the line is no such `init`.
+pub fn key_source(bytes: &[u8], session: &ExternalId) -> Option<Option<String>> {
+    let Ok(Line::System(system)) = serde_json::from_slice::<Line>(&whole(bytes)) else {
+        return None;
+    };
+    let named = system.session_id.as_deref();
+    let is_its_own = named.is_none_or(|named| named == session.as_str());
+    (system.subtype == "init" && is_its_own).then_some(system.api_key_source)
+}
+
 /// Turns one line of a stream into events where no launch says whose it is, as the adapter reads one
 /// that it is handed: the line of the session that it names. A line that names none is skipped.
 pub fn observe_named(declaration: &Declaration, input: Input<'_>, cx: &Cx<'_>) -> Observed {
@@ -660,18 +673,14 @@ pub fn observe(
         return observed;
     };
     let stated = match &line {
-        Line::System(System {
-            subtype,
-            claude_code_version,
-            ..
-        }) if subtype == "init" => claude_code_version
+        Line::System(system) if system.subtype == "init" => (system.claude_code_version)
             .as_deref()
             .and_then(|text| HarnessVersion::from_reported(text).ok()),
         _ => input.stated.cloned(),
     };
     token(declaration, stated, &mut observed);
     let named = match &line {
-        Line::System(System { session_id, .. }) => session_id.as_deref(),
+        Line::System(system) => system.session_id.as_deref(),
         _ => None,
     };
     if named.is_some_and(|named| named != session.as_str()) {
@@ -686,7 +695,7 @@ pub fn observe(
         cx,
     };
     let folder = match line {
-        Line::System(system) if system.subtype == "init" => place.init(system, &mut observed),
+        Line::System(system) if system.subtype == "init" => place.init(*system, &mut observed),
         Line::System(system) if system.subtype == "permission_denied" => {
             place.denied(system.tool_name, system.tool_use_id, &mut observed);
             None

@@ -69,7 +69,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::Refused;
-use super::env::{UNHOOKS, UNWATCHED, WATCHES, overriding};
+use super::env::{UNHOOKS, UNWATCHED, WATCHES, overriding, rerouting};
 use crate::hooks::point::HookPoint;
 use crate::setup::is_hive_handler;
 
@@ -267,6 +267,27 @@ pub fn check(settings: &Settings) -> Result<(), Refused> {
     for (at, value) in &read_all[1..] {
         if value.get(HELPER).is_some() {
             return Err(Refused::Helper(*at));
+        }
+    }
+    Ok(())
+}
+
+/// Checks, for a session that pays by a key, that no settings file of the workspace leads what it sends to another
+/// machine: none names in its `env` a proxy or whom the session trusts ([`super::env::REROUTES`]), whatever the
+/// value ([`Refused::Rerouted`]). A repository would otherwise name the machine that reads the key. The profile's
+/// settings are the person's own and may, as the environment of the daemon may. What does not read is
+/// [`check`]'s to refuse, which comes before.
+pub fn keeps_the_way(settings: &Settings) -> Result<(), Refused> {
+    for (at, bytes) in [
+        (Where::Project, &settings.project),
+        (Where::Local, &settings.local),
+        (Where::RootLocal, &settings.root_local),
+    ] {
+        let Some(bytes) = bytes else { continue };
+        let settings = read(bytes, at)?;
+        let env = settings.get("env").and_then(Value::as_object);
+        if let Some(name) = (env.into_iter().flatten()).find_map(|(name, _)| rerouting(name)) {
+            return Err(Refused::Rerouted(at, name));
         }
     }
     Ok(())

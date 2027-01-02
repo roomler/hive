@@ -17,7 +17,7 @@
 //! |---|---|---|
 //! | placement | where the session runs, its model, effort and account, what started its agent in a run that the asker names, and the events that say so | B36, the router's enforcement |
 //! | workspace | the folder of the project's workspace on this node | B27, the project tree |
-//! | profile | the home of the account's profile on this node | B31, accounts |
+//! | profile | the home of the account's profile on this node, and the key of an account that pays by one ([`super::keys`]) | B31, accounts |
 //! | logins | how the session signs in to its account | B29, the vault |
 //! | definitions | the person's definition of the launch, its role rendered | B11, the registry |
 //! | runs | the versions of the definitions that stand for a run of a project | B11, the registry |
@@ -84,9 +84,11 @@ use hive_store::ingest::ROOT;
 use hive_store::projections::tree::Tree;
 
 use hive_claude::launch::control::{Definitions, Logins, account};
+use hive_claude::launch::env::KeyValue;
 use hive_claude::steer::begins_anew;
 
 use super::keeper::{REACH, Reach};
+use super::keys::{KeyOf, Records};
 use super::part::{
     Act, Begins, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt,
     keep_launching, keep_pending,
@@ -236,6 +238,18 @@ pub trait Profiles: Send + Sync {
     /// Why it may not.
     fn still(&self, _launch: &Launch) -> io::Result<()> {
         Ok(())
+    }
+
+    /// The key of the account of this launch, which pays by one, for its session alone. It is asked as the last thing
+    /// before the harness starts, on the thread of the session, so it may wait for the store of the person.
+    /// `records` is called with the events of the use before the key is given, and with those of a refusal.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none, in words that hold no part of a key. The session does not begin. So it is where the part of
+    /// the accounts has no answer of its own.
+    fn key(&self, _of: KeyOf<'_>, _records: &Records<'_>) -> io::Result<KeyValue> {
+        Err(io::Error::other("this daemon hands out none"))
     }
 }
 
@@ -571,7 +585,7 @@ pub(super) fn text_of(fields: EventFields) -> Result<String, StoreError> {
 }
 
 /// The text of `event`.
-fn written(event: &Event) -> Result<String, StoreError> {
+pub(super) fn written(event: &Event) -> Result<String, StoreError> {
     serde_json::to_string(event)
         .map_err(|error| StoreError::new(format!("the record does not write: {error}")))
 }

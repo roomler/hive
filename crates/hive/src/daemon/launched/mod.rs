@@ -15,6 +15,7 @@
 //!   restarts, takes each up again at its start, and does what their commands ask.
 //! - [`said`]: the launches that the person said yes to, with the print of what their folder and their profile
 //!   bring.
+//! - [`keys`]: the key of an account that pays by one, which a launch asks for last, with the record of its use.
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
 //! - [`unstarted`]: settles the end of a session that never started, and of the run that its launch opened.
 //! - [`conversation`]: where the harness keeps the conversation of each session, so that the daemon follows it.
@@ -29,6 +30,7 @@ pub(crate) mod closed;
 pub mod commands;
 pub mod conversation;
 pub mod keeper;
+pub mod keys;
 pub mod part;
 pub mod said;
 pub mod seeking;

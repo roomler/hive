@@ -8,7 +8,7 @@
 //! A launch and a carry-over then go in this order, and the first step that fails ends the call
 //! with nothing of the session started:
 //!
-//! 1. the person's definition of the launch and the login of its account, from their seams;
+//! 1. the person's definition of the launch and how its account signs in, from their seams;
 //! 2. the settings files that the session would read, the profile's and the workspace's two, read
 //!    as bytes, a file that is not there as none, one that does not read as [`Refused::Unread`], and
 //!    one of the workspace that leads to another machine as [`Refused::Away`]; with them the managed
@@ -22,7 +22,9 @@
 //! 5. the version of the program, asked with the environment of the plan, which must be the
 //!    token's: another is refused with [`ControlError::Untested`] before any process of the session
 //!    starts;
-//! 6. the process, and the brief as its first prompt under the id that Hive gave it
+//! 6. the key, where the account pays by one ([`Logins::key`]): nothing is left then that could refuse the
+//!    launch, so no key is handed for one that does not start;
+//! 7. the process, and the brief as its first prompt under the id that Hive gave it
 //!    ([`render::first_prompt`]). A brief that does not reach the process ends the process.
 //!
 //! A carry-over is a launch with another start ([`crate::carry`]).
@@ -38,6 +40,14 @@
 //! version that its reach holds until its `init`. A reattach is `Gone` only where the spawn says
 //! that the session's process no longer runs (`NotConnected`, [`attached`]); a process that runs
 //! and did not answer is `Harness`, so that the daemon keeps the session and asks again.
+//!
+//! Where the account pays by a key, the `init` has to say that the session has its key from the variable
+//! that the launch set ([`super::env::API_KEY`]). The vendor's reference of the stream names the words
+//! (`ApiKeySource`, <https://code.claude.com/docs/en/agent-sdk/typescript>). One that names another source, or none,
+//! would pay by another login than that of the placement. So the control ends its process, and its context says so
+//! ([`Observing::another_login`]). The first request may be out by then, since the `init` follows the first
+//! prompt. An end that fails is tried again with each line that the session writes. A session taken up again is not
+//! asked, since its reach does not say by what it pays.
 //!
 //! A race is left. The version is read with `--version` before the process starts, and the brief
 //! is sent as soon as it started, before the session's `init` says which version runs. A program
@@ -101,7 +111,7 @@ use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
     Capability, CarryOver, Control, ControlError, Cx, Declaration, HarnessVersion, Input, Launch,
@@ -116,7 +126,7 @@ use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::time::Timestamp;
 
 use super::args::Definition;
-use super::env::{Login, anthropic_folder, is_default, make_anthropic_folder};
+use super::env::{API_KEY, KeyValue, Login, anthropic_folder, is_default, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SERVED, SETTINGS, Settings, Where};
 use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
@@ -129,9 +139,19 @@ use crate::{render, steer};
 
 /// The logins of the placements' accounts: the vault's seam.
 pub trait Logins: Send + Sync {
-    /// How a session placed on this account signs in: the person's own login of the profile, or
-    /// the key of an API account, handed for this launch alone.
+    /// How a session placed on this account signs in: by the person's own login of the profile, or
+    /// by the key of an API account. It reads no key.
     fn login(&self, account: Option<&AccountRef>) -> io::Result<Login>;
+
+    /// The key of the account of `launch`, for this launch alone. It is asked where its login is
+    /// [`Login::Key`], right before the process starts, and whoever gives it records that first. An error says
+    /// why there is none, and never a part of it. Here none is given.
+    fn key(&self, launch: &Launch) -> io::Result<KeyValue> {
+        let _ = launch;
+        Err(io::Error::other(
+            "nobody gives this launch the key of its account",
+        ))
+    }
 
     /// Whether a session on this account could be given its login, asked before its launch is recorded: with
     /// none before it is placed, and with the account of its placement after. An error says why not. It
@@ -206,6 +226,12 @@ pub trait Observing: Send + Sync {
     /// anybody was asked. It is called on the thread that found it so, which holds no lock of the control.
     fn unasked(&self, request: &Unheard, names: bool) {
         let _ = (request, names);
+    }
+
+    /// The session `session` was launched on an account that pays by a key, and its harness says that it has its key
+    /// from `source`, or from nowhere. Its process is ended. It is called on the thread that reads the stream.
+    fn another_login(&self, session: &ExternalId, source: Option<&str>) {
+        let _ = (session, source);
     }
 
     /// Whoever gives the stream gave up before the reading came to where the stream stood when the session
@@ -570,7 +596,7 @@ impl ClaudeControl {
             launch,
             start,
             &definition,
-            &login,
+            login,
             &settings,
             &self.seams.program,
             &self.seams.sessions,
@@ -603,6 +629,12 @@ impl ClaudeControl {
             .map_err(harness_error)?;
         let key = plan.session.reported().into_owned();
         self.none_waits(&key);
+        let guard = (login == Login::Key).then(|| {
+            Arc::new(Guard {
+                spawn: Arc::clone(&self.seams.spawn),
+                heard: Mutex::default(),
+            })
+        });
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
             session: plan.session.clone(),
@@ -617,12 +649,21 @@ impl ClaudeControl {
             limited: Mutex::default(),
             workers: Mutex::default(),
             asks: self.asks(),
+            pays: guard.clone(),
         });
+        if login == Login::Key {
+            (plan.env).signs_in(self.seams.logins.key(launch).map_err(harness_error)?);
+        }
         let process = self
             .seams
             .spawn
             .start(&plan, lines)
             .map_err(harness_error)?;
+        // An `init` that came before the process had a name here was heard by nobody who could end it.
+        if guard.is_some_and(|guard| guard.started(&process)) {
+            let _ = self.seams.spawn.end(&process);
+            return Err(harness_error(AnotherLogin));
+        }
         if let Some(brief) = render::first_prompt(launch) {
             self.gives(&key, launch.prompt.as_ref());
             if let Err(error) = self.seams.spawn.send(&process, &brief) {
@@ -1144,9 +1185,92 @@ struct Reader {
     workers: Mutex<Workers>,
     /// How the id of each request of the control to the session begins ([`ClaudeControl::asks`]).
     asks: String,
+    /// What ends the session where it pays by another login than the key that the launch gave it.
+    pays: Option<Arc<Guard>>,
+}
+
+/// The harness of a session has its key from elsewhere than the launch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnotherLogin;
+
+impl std::fmt::Display for AnotherLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the harness does not pay by the API key that the launch gave it, so its process was ended")
+    }
+}
+
+impl std::error::Error for AnotherLogin {}
+
+/// Ends a session that was launched on an account that pays by a key, where its harness says that it has its key from
+/// elsewhere.
+struct Guard {
+    spawn: Arc<dyn Spawn>,
+    heard: Mutex<Heard>,
+}
+
+/// What is known of a session that should pay by the key of its launch.
+#[derive(Default)]
+struct Heard {
+    /// What reaches its process, once it started.
+    process: Option<String>,
+    /// Whether it said that it pays by another login.
+    another: bool,
+    /// Whether its end is under way or done.
+    ends: bool,
+}
+
+impl Guard {
+    fn heard(&self) -> MutexGuard<'_, Heard> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes what reaches the process, and gives whether it was heard by then to pay by another login.
+    fn started(&self, process: &str) -> bool {
+        let mut heard = self.heard();
+        heard.process = Some(process.to_owned());
+        heard.another
+    }
+
+    /// Ends the process of a session that pays by another login, on a thread of its own, since the one that calls it
+    /// reads the stream. Each line asks for it, so an end that failed is tried again with the next one: a session that
+    /// writes nothing spends nothing.
+    fn ends(self: &Arc<Self>) {
+        let mut heard = self.heard();
+        if !heard.another || heard.ends {
+            return;
+        }
+        let Some(process) = heard.process.clone() else {
+            return;
+        };
+        heard.ends = true;
+        drop(heard);
+        let guard = Arc::clone(self);
+        let ends = move || {
+            if guard.spawn.end(&process).is_err() {
+                guard.heard().ends = false;
+            }
+        };
+        let thread = std::thread::Builder::new().name("hive-another-login".into());
+        if thread.spawn(ends).is_err() {
+            self.heard().ends = false;
+        }
+    }
 }
 
 impl Reader {
+    /// Holds what the `init` of the session says of its key against the launch.
+    fn holds_the_key(&self, line: &[u8]) {
+        let Some(guard) = &self.pays else { return };
+        if let Some(source) = stream::key_source(line, &self.session)
+            && source.as_deref() != Some(API_KEY)
+        {
+            self.observing
+                .another_login(&self.session, source.as_deref());
+            guard.heard().another = true;
+        }
+        guard.ends();
+    }
+
     /// The prompt of Hive's that the line says the harness takes up, once: the control keeps it no longer.
     fn begun(&self, line: &[u8]) -> Option<ExternalId> {
         let begun = stream::begun(line)?;
@@ -1389,6 +1513,7 @@ impl Lines for Reader {
             }
             version.clone()
         };
+        self.holds_the_key(line);
         let opened = self.wait(line, of_the_past);
         let observed = if let Some(prompt) = self.begun(line) {
             self.observing
@@ -1587,6 +1712,7 @@ impl Control for ClaudeControl {
             limited: Mutex::default(),
             workers: Mutex::default(),
             asks: self.asks(),
+            pays: None,
         });
         self.seams
             .spawn

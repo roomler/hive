@@ -19,7 +19,7 @@
 //! default profile would find neither. A person who names the default folder by the variable in every
 //! shell of their own has the login under that other entry, and Hive does not know it.
 //! It sets the key of an API account where the login is
-//! one ([`API_KEY`]), and the folder of Anthropic profiles ([`ANTHROPIC_CONFIG`]) to one of the
+//! one ([`API_KEY`]), as the last thing of a launch ([`EnvPlan::signs_in`]), and the folder of Anthropic profiles ([`ANTHROPIC_CONFIG`]) to one of the
 //! session's own that holds no profile ([`make_anthropic_folder`]): an active federation profile
 //! in the machine's default folder of Anthropic profiles ranks above the login of a profile even
 //! with no variable set, and a folder with no `active_config` and no profile named `default` has
@@ -41,7 +41,9 @@
 //! which the daemon does not know either, reaches the session.
 //!
 //! A proxy goes along whatever its address holds, since the session may reach the vendor by nothing else:
-//! the password of a proxy reaches the session. The settings that git reads from its environment
+//! the password of a proxy reaches the session. A settings file of the workspace that names a proxy or what a
+//! proxy is trusted by ([`REROUTES`]) refuses a launch by a key all the same: the two together would show the key
+//! to whoever wrote that file. The settings that git reads from its environment
 //! ([`sets_git`]) go along together, or are left out together where one of them holds a secret, since git
 //! refuses every command where one of them is missing.
 //!
@@ -363,6 +365,29 @@ const NONE: [&str; 3] = [
 /// The variables that name a proxy, in any case.
 pub const PROXIES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
 
+/// The variables that lead what a session sends through another machine, or name whom it trusts there, in any case.
+/// Each proxy of [`PROXIES`] is one.
+pub const REROUTES: [&str; 13] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    "CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER",
+];
+
+/// The name of the variable of [`REROUTES`] that this name is, in any case.
+pub fn rerouting(name: &str) -> Option<&'static str> {
+    (REROUTES.into_iter()).find(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// Whether `name` is, in any case, one of the variables that together give git settings beside those of its
 /// files: `GIT_CONFIG_COUNT`, and `GIT_CONFIG_KEY_<n>` with `GIT_CONFIG_VALUE_<n>` for each. The key is the
 /// name of a setting.
@@ -450,10 +475,12 @@ impl KeyValue {
         std::mem::take(&mut self.0)
     }
 
-    /// Takes the value out, and gives the place that held it, overwritten.
+    /// Takes the value out, and gives the whole place that held it, overwritten, also behind the end of the value: one
+    /// that was moved within its place leaves a part of itself there.
     fn wiped(&mut self) -> Vec<u8> {
         let mut place = std::mem::take(&mut self.0).into_bytes();
         place.fill(0);
+        place.resize(place.capacity(), 0);
         std::hint::black_box(&place);
         place
     }
@@ -483,13 +510,14 @@ impl fmt::Debug for KeyValue {
     }
 }
 
-/// How a launched session signs in to its account.
-#[derive(Clone, Debug)]
+/// How a launched session signs in to its account. It holds no key: that is asked for last
+/// ([`super::control::Logins::key`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Login {
     /// The person's own login, as the profile holds it. Hive reads no credential of it.
     Profile,
-    /// An API account, with the key that the vault handed for this launch.
-    Key(KeyValue),
+    /// An API account, with a key that is handed for this launch alone.
+    Key,
 }
 
 /// A value that the environment of the process gets.
@@ -513,6 +541,9 @@ pub struct EnvPlan {
     /// The variables of the daemon removed as well, since each may hold a secret
     /// ([`EnvPlan::without_secrets`]).
     pub left_out: Vec<String>,
+    /// The variables for which the launch asked a value. Each has to be among those set, or nothing starts
+    /// ([`EnvPlan::handed`]).
+    pub asked: Vec<&'static str>,
 }
 
 /// What [`EnvPlan::handed`] gives: the names of the variables removed, and each variable set
@@ -520,6 +551,12 @@ pub struct EnvPlan {
 pub type Handed = (Vec<String>, Vec<(String, KeyValue)>);
 
 impl EnvPlan {
+    /// Sets the key of an API account, in its one variable. A launch does so right before its process starts, so
+    /// that no key is held for one that is refused. The variable of the daemon is among those removed ([`LOGINS`]).
+    pub fn signs_in(&mut self, key: KeyValue) {
+        self.set.push((API_KEY, EnvValue::Key(key)));
+    }
+
     /// Leaves out each of `vars`, the variables of the daemon, that is Hive's own, whose name says that it
     /// holds a secret, or in whose value `holds` knows one. The path of a folder is no such value: a name of
     /// a user that the vault keeps stands in `HOME` and in `PATH`, and no session works without them. A proxy
@@ -584,8 +621,19 @@ impl EnvPlan {
     /// The variables removed, and the variables set with each value as the process gets it, for
     /// the keeper of the daemon, which starts the process in its turn and takes them on its
     /// standard input. It is the one place that hands a key on. A path that is no text, which the
-    /// keeper could not take as the process gets it, is an error, before any key is copied.
+    /// keeper could not take as the process gets it, is an error, before any key is copied. So is a
+    /// variable for which the launch asked a value and got none, by its name: without its key a session
+    /// would pay by another login.
     pub fn handed(&self) -> io::Result<Handed> {
+        let is_set = |asked: &str| self.set.iter().any(|(name, _)| *name == asked);
+        if let Some(name) = self.asked.iter().find(|name| !is_set(name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "nothing starts: the launch asked for a value of {name}, and none was given"
+                ),
+            ));
+        }
         if let Some((name, _)) = self
             .set
             .iter()
@@ -640,11 +688,11 @@ impl EnvPlan {
 }
 
 /// The environment of a launch on the profile of the folder `profile`, or on the default one of the user
-/// where that is `None` ([`is_default`]), with this login: every override and every login removed, the
+/// where that is `None` ([`is_default`]): every override and every login removed, the
 /// profile named where it is not the default one, the folder of Anthropic profiles named as `anthropic`, the
-/// session's own ([`anthropic_folder`]), no mod loaded again while the session runs ([`WATCHES`]), and the key
-/// set where the login is an API account's.
-pub fn plan(profile: Option<&Path>, anthropic: &Path, login: &Login) -> EnvPlan {
+/// session's own ([`anthropic_folder`]), and no mod loaded again while the session runs ([`WATCHES`]). A key is
+/// set later ([`EnvPlan::signs_in`]).
+pub fn plan(profile: Option<&Path>, anthropic: &Path) -> EnvPlan {
     let mut remove: Vec<&'static str> = OVERRIDES
         .iter()
         .chain(LOGINS)
@@ -658,13 +706,10 @@ pub fn plan(profile: Option<&Path>, anthropic: &Path, login: &Login) -> EnvPlan 
         Some(folder) => set.insert(0, (CONFIG_DIR, EnvValue::Path(folder.to_path_buf()))),
         None => remove.push(CONFIG_DIR),
     }
-    if let Login::Key(key) = login {
-        set.push((API_KEY, EnvValue::Key(key.clone())));
-    }
     EnvPlan {
         remove,
         set,
-        left_out: Vec::new(),
+        ..EnvPlan::default()
     }
 }
 
@@ -1006,7 +1051,6 @@ mod tests {
         plan(
             Some(Path::new("profile-folder")),
             Path::new("anthropic-folder"),
-            &Login::Profile,
         )
         .apply(&mut command);
         for (name, _) in OVERRIDES.iter().chain(LOGINS) {
@@ -1039,7 +1083,7 @@ mod tests {
     #[test]
     fn the_default_profile_is_named_by_no_variable() {
         let anthropic = Path::new("anthropic-folder");
-        let plan = plan(None, anthropic, &Login::Profile);
+        let plan = plan(None, anthropic);
         let mut command = Command::new("harness");
         plan.apply(&mut command);
         assert_eq!(of(&command, CONFIG_DIR), Some(None));
@@ -1150,7 +1194,7 @@ mod tests {
     /// The names of `vars` that a launch leaves out, where the daemon knows a secret in each value that
     /// holds `planted`.
     fn left_out_of(vars: &[(&str, &str)]) -> Vec<String> {
-        let mut plan = plan(None, Path::new("anthropic-folder"), &Login::Profile);
+        let mut plan = plan(None, Path::new("anthropic-folder"));
         plan.without_secrets(
             (vars.iter()).map(|(name, value)| (OsString::from(name), OsString::from(value))),
             |value| value.contains("planted"),
@@ -1294,7 +1338,7 @@ mod tests {
             ("ORCHARD_PATHS", &paths),
             ("ORCHARD_PLACE", "/planted-2/is/not/there"),
         ];
-        let mut plan = plan(None, Path::new("anthropic-folder"), &Login::Profile);
+        let mut plan = plan(None, Path::new("anthropic-folder"));
         plan.without_secrets(
             vars.map(|(name, value)| (name.into(), value.into())),
             |value| value.contains("planted-2") || value.contains(HERE),
@@ -1320,11 +1364,11 @@ mod tests {
     #[test]
     fn a_key_is_handed_as_its_one_variable_and_reaches_no_command_and_no_debug() {
         let secret = "sk-planted-7f3e";
-        let plan = plan(
+        let mut plan = plan(
             Some(Path::new("profile-folder")),
             Path::new("anthropic-folder"),
-            &Login::Key(KeyValue::new(secret.into())),
         );
+        plan.signs_in(KeyValue::new(secret.into()));
         let mut command = Command::new("harness");
         plan.apply(&mut command);
         let (_, set) = plan.handed().expect("every path is text");
@@ -1353,8 +1397,11 @@ mod tests {
     /// The place of a value is overwritten as the value is let go, in full and with nothing beside.
     #[test]
     fn a_value_is_overwritten_as_it_is_let_go() {
-        let mut key = KeyValue::new("sk-planted-7f3e".into());
-        assert_eq!(key.wiped(), [0; 15]);
+        let mut value = String::with_capacity(64);
+        value.push_str("sk-planted-7f3e");
+        let room = value.capacity();
+        let mut key = KeyValue::new(value);
+        assert_eq!(key.wiped(), vec![0; room]);
         assert_eq!(key.into_value(), "");
     }
 
@@ -1393,6 +1440,7 @@ mod tests {
                     EnvValue::Key(KeyValue::new("invented-key-0000".into())),
                 ),
             ],
+            asked: vec![API_KEY],
             left_out: Vec::new(),
         };
         let (remove, set) = plan.handed().expect("every path is text");
@@ -1433,7 +1481,7 @@ mod tests {
                     EnvValue::Key(KeyValue::new("invented-key-0000".into())),
                 ),
             ],
-            left_out: Vec::new(),
+            ..EnvPlan::default()
         };
         let error = plan
             .handed()
