@@ -28,14 +28,14 @@
 //! | the log holds events that are not known, and the body gives no number or another one | `unknown_events` | the number of the installation as it is now, and a yes |
 //! | the session is at work, waits for the person or has something in its background, goes on as cheaply, or writes no handoff since it ended or has no turn left, or no document of it is kept | `way` | the way `pack`, with what it ends |
 //! | the server launches nothing on the account or at the tier that is named | `account`, `tier` | the same without it |
-//! | of a return: the harness keeps a record of another system that is of the session, or of which nobody can say that it is not | `closed_elsewhere` | "It is closed there, continue", as the word of the person |
+//! | of a return: the harness keeps a record of another system or machine that is of the session, or of which nobody can say that it is not | `closed_elsewhere` | "It is closed there, continue", as the word of the person |
 //! | of a return: a process still runs the session, or nothing says that it ended, or its agent goes on in another session | `null` | the words alone |
-//! | of a rotation: the session runs in a process that Hive did not start, or its agent is writing its handoff | `null` | the words alone |
+//! | of a rotation: the session runs in a process that Hive did not start, or nobody can say whether it ended, or its agent is writing its handoff | `null` | the words alone |
 //!
 //! The name `way` is given only where `pack` would be taken now. While the setting steer is off it is `null` too,
-//! since no field of the body turns the setting on. Where several things stand against a command, one that no field takes
-//! away is named first. [`Onward::held`] says the same beforehand, so a page has one
-//! rule for both, before the command and after it.
+//! since no field of the body turns the setting on. Where several things stand against a command, one is named, and the
+//! command that carries the word for it can be refused for the next one. [`Onward::held`] says the same beforehand, so a
+//! page has one rule for both, before the command and after it.
 //!
 //! **A rotation is of the session that the person was shown** ([`RotateBody::session`]). Where the agent has another
 //! one by then, it is refused `409 command_conflict` and nothing is done. So two rotations that are sent at once
@@ -51,8 +51,8 @@
 //! **`sessions.continue` holds for a session that the person started as for one that Hive launched.** Hive starts no
 //! second process on a session. So the command is refused, `422 command_refused`, while the session's own process
 //! still runs, and while nothing says that it has ended: a session that only fell silent did not end. The message
-//! says which of the two it is. Two systems of one machine can share the profile of a harness, and no server sees a
-//! process of the other one: there the person says that the session is closed ([`ContinueBody::closed_elsewhere`]).
+//! says which of the two it is. Several systems or machines can share the profile of a harness, and no server sees a
+//! process of another one: there the person says that the session is closed ([`ContinueBody::closed_elsewhere`]).
 //!
 //! Both commands need the setting [`steer`](super::launch::SETTING) on, as the other commands of a session
 //! do, and both are the person's word, as a prompt is (`docs/concepts/needs-you.md`, Whose an answer is).
@@ -127,7 +127,7 @@ pub struct RotateBody {
 #[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContinueBody {
-    /// What the person says, or `null` for nothing, and never empty. A field that is left out is `null`.
+    /// What the person says, or `null` for nothing, and never empty. It is `null` where it is left out.
     #[schemars(length(min = 1))]
     #[serde(default, deserialize_with = "words")]
     pub text: Option<String>,
@@ -137,11 +137,12 @@ pub struct ContinueBody {
     /// command comes, and the yes counts for this return alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_events: Option<NonZeroU32>,
-    /// Whether the person says that they closed the session on another system. Two systems of one machine can share
-    /// the profile of a harness, and no server sees a process of the other one. So while the harness keeps a record of
-    /// another system that is of the session, or of which nobody can say that it is not, a return without this word is
+    /// Whether the person says that they closed the session on another system or machine. Several of them can share the
+    /// profile of a harness, and no server sees a process of another one. So while the harness keeps a record of
+    /// another one that is of the session, or of which nobody can say that it is not, a return without this word is
     /// refused `422 command_refused`, and `parameter` of the answer names this field. It takes that refusal away and no
-    /// other one. It is `false` where it is left out.
+    /// other one. It counts for this return alone: a client sends it on the word of the person after that refusal, and
+    /// never by itself. It is `false` where it is left out.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub closed_elsewhere: bool,
 }
@@ -243,10 +244,10 @@ pub struct RotationView {
     pub document: DocumentKept,
     /// What the next request costs in the session as it stands, or `null` where nothing says its context.
     pub resume: Option<CostSum>,
-    /// What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is nothing to carry on, for an agent
-    /// with no session and for a session that has no id of the harness, and where this server offers nothing by the
-    /// command now. Where the command would be refused for another reason it is there, with `held`. A server that
-    /// carries the command out says it here.
+    /// What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is
+    /// nothing to carry on, for an agent with no session and for a session that has no id of the harness, and where
+    /// this server offers nothing by the command now. Where the command would be refused for another reason it is
+    /// there, with `held`. A server that carries the command out says it here.
     pub on_rotate: Option<Onward>,
     /// What `sessions.continue` of this session would do. It is `null` while Hive itself runs the session, which takes a
     /// prompt then, where there is nothing to carry on as above, and where this server offers nothing by the command

@@ -1705,6 +1705,7 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         cost: priced(420_000),
         requests: count(1),
         tokens: q1(),
+        run_by_hive: false,
     };
     let s1 = if stage == Stage::End {
         // The compaction leaves 2,500 tokens of context, and the cold start is that context
@@ -1753,6 +1754,7 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         cost: priced(90_000),
         requests: count(1),
         tokens: q2(),
+        run_by_hive: false,
     };
     if stage == Stage::Middle {
         return vec![s2, s1];
@@ -1782,6 +1784,7 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         cost: unpriced(1),
         requests: count(1),
         tokens: q3(),
+        run_by_hive: false,
     };
     // The two generations of the agent of promo-3, one after the other on the laptop, each closed
     // with no request.
@@ -1811,6 +1814,7 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         cost: priced(0),
         requests: Count::ZERO,
         tokens: TokenCounts::ZERO,
+        run_by_hive: false,
     };
     vec![lead(ids.s5, 2, 47, 49), lead(ids.s4, 1, 44, 46), s3, s2, s1]
 }

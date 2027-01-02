@@ -116,7 +116,7 @@ pub const ROUTER: &str = "router";
 
 /// The format of the rows that this build writes and reads, which the mark of the rows holds, so
 /// that rows of another format are never read as these.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;

@@ -133,6 +133,14 @@ pub struct PromptBody {
     pub text: String,
 }
 
+impl PromptBody {
+    /// The prompt `text`, with nothing else said of it. A caller sets what it says and takes the rest from here, so
+    /// that the body can take another optional field.
+    pub fn new(text: String) -> Self {
+        Self { text }
+    }
+}
+
 /// Reads a string that is not empty, as the document says of the brief of a launch and of the
 /// text of a prompt, which the schema holds to a length of one or more.
 pub(super) fn filled<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {

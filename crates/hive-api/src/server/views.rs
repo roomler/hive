@@ -1032,6 +1032,7 @@ pub(crate) fn session_view(state: &Projected<'_>, run: &Run, session: &Session) 
         cost: cost_sum(amounts.money, amounts.unpriced),
         requests: count(amounts.requests),
         tokens: tokens(&amounts.tokens),
+        run_by_hive: state.tree.run_by_hive(session.id),
     }
 }
 

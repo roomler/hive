@@ -616,6 +616,73 @@ fn a_list_leaves_out_the_empty_runs_and_counts_them_page_by_page() {
     hold(&Every(memory), "from whole lists");
 }
 
+/// A session that Hive launched is run by Hive, and no other one of the log is. Once the person takes it into a
+/// terminal, it is theirs, and Hive's again once Hive goes on with it at their word.
+#[test]
+fn a_session_says_whether_the_last_process_on_it_is_one_of_hive() {
+    let world = World::default();
+    let run_by_hive = |lines: Vec<String>| -> Vec<Value> {
+        let followers = followed(&store_of(lines));
+        let page = got(
+            &over(&followers, &world, None),
+            "sessions.list",
+            "limit=1000",
+        );
+        let items = page["items"].as_array().expect("the sessions").iter();
+        let said = items.filter(|item| !item["run_by_hive"].is_null());
+        said.map(|item| json!([item["session"]["id"], item["run_by_hive"]]))
+            .collect()
+    };
+    let launched = (RUNS_OF_LOG.iter()).position(|what| *what == What::Launched);
+    let (_, _, session) = ids(launched.expect("one that Hive launched"), What::Launched);
+    let hives = vec![json!([session, true])];
+    let mut lines = lines();
+    assert_eq!(run_by_hive(lines.clone()), hives, "Hive launched it");
+    let ended = lines
+        .iter()
+        .find(|line| line.contains("session.ended") && line.contains(&session.to_string()));
+    let ended: Value = serde_json::from_str(ended.expect("its end")).expect("a line");
+    let mut then = |number: u32, kind: &str, source: &str, actor: Value| {
+        let mut line = ended.clone();
+        line["id"] = json!(id::<hive_core::event::EventId>(0x30000 + number));
+        line["at"] = json!(format!("2030-01-07T09:00:{number:02}.000Z"));
+        (line["source"], line["actor"]) = (json!(source), actor);
+        if kind == "session.resumed" {
+            line["kind"] = json!(kind);
+            line["data"] = json!({"rotation": null, "placement": null});
+        }
+        lines.push(line.to_string());
+        run_by_hive(lines.clone())
+    };
+    let none = Vec::<Value>::new();
+    let person = json!({"kind": "person", "person": id::<hive_core::id::PersonId>(2)});
+    assert_eq!(
+        then(1, "session.resumed", "hook", Value::Null),
+        none,
+        "in a terminal"
+    );
+    assert_eq!(
+        then(2, "session.ended", "hook", Value::Null),
+        none,
+        "closed there"
+    );
+    assert_eq!(
+        then(3, "session.resumed", "hive", person),
+        hives,
+        "Hive goes on with it"
+    );
+    assert_eq!(
+        then(4, "session.resumed", "hook", Value::Null),
+        hives,
+        "the hook of Hive's own process"
+    );
+    assert_eq!(
+        then(5, "session.ended", "hook", Value::Null),
+        hives,
+        "it ended as one of Hive"
+    );
+}
+
 /// With every run that ended folded, or every second or third of them, each list and each item
 /// says what it says from memory.
 #[test]
