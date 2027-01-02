@@ -11,6 +11,10 @@
 //   `BUILD_BYTES` bytes. Another tab holds its own chunks to a budget of its own (B18 in
 //   `tests/graph/`): a chunk of its folder that the shell imports later, and what that chunk
 //   imports, count here in no budget.
+// - **What the conversation loads by itself**, the chunks of `src/converse/` that a part of the page imports later,
+//   with what those import and no chunk of the start does, is at most `CONVERSE_BYTES` bytes, and counts in the
+//   build of the shell and the Cockpit no more. What the start loads with itself counts there as before, wherever
+//   its source lies.
 // - **What the daemon serves**: `index.html` and files under `assets/`, and the manifest that this
 //   script reads, which the daemon does not embed. No map of the sources, and no file under
 //   `assets/` that no chunk of the manifest names, which no budget would count.
@@ -39,6 +43,9 @@ export const FIRST_LOAD_GZIP = 80 * 1024;
  * an answer came. What a page waits for is the first load, whose bound did not move. */
 export const BUILD_BYTES = 320 * 1024;
 
+/** The files that only a conversation loads, as embedded. */
+export const CONVERSE_BYTES = 60 * 1024;
+
 /** The module of the Cockpit, as the manifest names it. */
 export const COCKPIT = "src/tabs/cockpit/Cockpit.vue";
 
@@ -48,6 +55,9 @@ export const COCKPIT = "src/tabs/cockpit/Cockpit.vue";
 export function ownBudget(key: string): boolean {
   return /^src\/tabs\/[^/]+\//.test(key) && !key.startsWith("src/tabs/cockpit/");
 }
+
+/** Whether a module of the manifest is one that the conversation loads by itself. */
+const isConverse = (key: string): boolean => key.startsWith("src/converse/");
 
 /** A chunk of the manifest of Vite. */
 interface Chunk {
@@ -67,6 +77,8 @@ export interface Report {
   firstGzip: number;
   /** The shell and the Cockpit, as embedded. */
   built: number;
+  /** What the conversation loads by itself, as embedded. */
+  converse: number;
   /** Each breach, in words. */
   breaches: string[];
 }
@@ -161,11 +173,11 @@ export function check(dist: string): Report {
   /** The files of a chunk: its own, its styles and the files that it loads. */
   const own = (chunk: Chunk): string[] => [chunk.file, ...(chunk.css ?? []), ...(chunk.assets ?? [])];
 
-  /** The chunks that a chunk imports when it runs, but those of another tab. */
-  const laterOf = (chunk: Chunk): string[] => (chunk.dynamicImports ?? []).filter((key) => !ownBudget(key));
+  /** The chunks that a chunk imports when it runs, but those of a budget of their own. */
+  const laterOf = (chunk: Chunk): string[] => (chunk.dynamicImports ?? []).filter((key) => !ownBudget(key) && !isConverse(key));
 
   /** Adds to `seen` a chunk and every chunk that it imports, and with `later` every chunk that it
-   * imports when it runs, but those of another tab. */
+   * imports when it runs, but those of a budget of their own. */
   function walk(key: string, seen: Set<string>, later: boolean): void {
     if (seen.has(key)) return;
     seen.add(key);
@@ -186,7 +198,7 @@ export function check(dist: string): Report {
   for (const key of [...entries, COCKPIT]) walk(key, loadedFirst, false);
   const first = filesOf(loadedFirst);
   // What a chunk of the first load imports later, the shell's chunks and the Cockpit's, is of the
-  // build, and not of the first load; the chunks of another tab hold budgets of their own.
+  // build, and not of the first load; the chunks of another tab and those of the conversation hold budgets of their own.
   const loadedLater = new Set(loadedFirst);
   for (const key of loadedFirst) for (const imported of manifest[key] === undefined ? [] : laterOf(manifest[key])) walk(imported, loadedLater, true);
   const later = new Set([...filesOf(loadedLater)].filter((file) => !first.has(file)));
@@ -195,6 +207,11 @@ export function check(dist: string): Report {
   if (firstGzip > FIRST_LOAD_GZIP) breaches.push(`the first load is ${firstGzip} bytes compressed, over ${FIRST_LOAD_GZIP}`);
   const built = size("index.html") + [...first, ...later].reduce((sum, file) => sum + size(file), 0);
   if (built > BUILD_BYTES) breaches.push(`the build of the shell and the Cockpit is ${built} bytes, over ${BUILD_BYTES}`);
+
+  const ofConverse = new Set<string>();
+  for (const key of Object.keys(manifest).filter(isConverse)) walk(key, ofConverse, true);
+  const converse = [...filesOf(ofConverse)].filter((file) => !first.has(file) && !later.has(file)).reduce((sum, file) => sum + size(file), 0);
+  if (converse > CONVERSE_BYTES) breaches.push(`what the conversation loads by itself is ${converse} bytes, over ${CONVERSE_BYTES}`);
 
   const named = new Set(Object.values(manifest).flatMap(own));
   for (const path of all(dist)) {
@@ -208,7 +225,7 @@ export function check(dist: string): Report {
     if (ELSEWHERE.test(text)) breaches.push(`${name} names an address outside the page`);
   }
   breaches.push(...policyBreaches(readFileSync(join(dist, "index.html"), "utf8")));
-  return { firstGzip, built, breaches };
+  return { firstGzip, built, converse, breaches };
 }
 
 /** Whether Node runs this file, and not a test that imports it. The paths of Windows are compared
@@ -222,7 +239,7 @@ function run(): boolean {
 
 if (run()) {
   const report = check(join(process.cwd(), "dist"));
-  process.stdout.write(`first load ${report.firstGzip} bytes compressed of ${FIRST_LOAD_GZIP}; build ${report.built} bytes of ${BUILD_BYTES}\n`);
+  process.stdout.write(`first load ${report.firstGzip} bytes compressed of ${FIRST_LOAD_GZIP}; build ${report.built} bytes of ${BUILD_BYTES}; conversation ${report.converse} bytes of ${CONVERSE_BYTES}\n`);
   for (const breach of report.breaches) process.stderr.write(`${breach}\n`);
   process.exit(report.breaches.length === 0 ? 0 : 1);
 }

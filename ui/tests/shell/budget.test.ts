@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 
 import { NAMES_IN_BUILD, PAGE_POLICY, POLICY } from "../../src/shell/door/policy.ts";
-import { BUILD_BYTES, check, COCKPIT, FIRST_LOAD_GZIP } from "./budget.ts";
+import { BUILD_BYTES, check, COCKPIT, CONVERSE_BYTES, FIRST_LOAD_GZIP } from "./budget.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "hive-budget-"));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -258,6 +258,30 @@ test("the build leaves out the chunks of another tab that the shell imports late
   assert.deepEqual(report.breaches, []);
   assert.equal(report.built, plain.built);
   assert.equal(report.firstGzip, plain.firstGzip);
+});
+
+test("what the conversation loads by itself has a budget of its own, and what the start loads counts there", () => {
+  const plain = check(build());
+  assert.equal(plain.converse, 0);
+  const [list, icons] = ["src/converse/Names.vue", "_icons-d4.js"];
+  /** A build whose Cockpit loads a list of the conversation later, or at once, which imports a chunk of this size. */
+  const given = (bytes: number, atOnce = false): string =>
+    build((f) => {
+      f["assets/Names-d4.js"] = "the list";
+      f["assets/icons-d4.js"] = "i".repeat(bytes - "the list".length);
+      later(f, COCKPIT, list, "assets/Names-d4.js");
+      const manifest = JSON.parse(f[".vite/manifest.json"]!) as Record<string, { imports?: string[] }>;
+      manifest[icons] = { file: "assets/icons-d4.js" } as object;
+      manifest[list]!.imports = ["index.html", icons];
+      if (atOnce) manifest[COCKPIT]!.imports!.push(list);
+      f[".vite/manifest.json"] = JSON.stringify(manifest);
+    });
+  const full = check(given(CONVERSE_BYTES));
+  assert.deepEqual([full.breaches, full.converse, full.built, full.firstGzip], [[], CONVERSE_BYTES, plain.built, plain.firstGzip]);
+  assert.deepEqual(check(given(CONVERSE_BYTES + 1)).breaches, [`what the conversation loads by itself is ${CONVERSE_BYTES + 1} bytes, over ${CONVERSE_BYTES}`]);
+  const start = check(given(100, true));
+  assert.deepEqual([start.converse, start.built], [0, plain.built + 100]);
+  assert.match(check(given(BUILD_BYTES, true)).breaches.join("; "), /the build of the shell and the Cockpit is \d+ bytes, over/);
 });
 
 test("the policy of the page is the daemon's without what only a header says, and admits nothing from elsewhere", () => {
