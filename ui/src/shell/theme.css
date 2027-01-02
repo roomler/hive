@@ -58,6 +58,12 @@ main:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
 /* The status line: what the live stream does, and what the address held that the page left out. */
 .live { margin: 0; padding: 4px 16px; min-height: 1.4em; color: var(--muted); border-top: 1px solid var(--line); }
 
+/* What stands in the place of a dialog that did not load: over the page, at its foot. */
+.lacks.over { position: fixed; inset: auto 1rem 1rem; z-index: 2; width: fit-content; margin: 0 auto; padding: 0 16px 16px; background: var(--raised); border: 1px solid var(--line); border-radius: 4px; }
+.lacks button + button { margin-left: 8px; }
+
 /* A page with a sentence alone: the door opening or closed, the daemon that does not answer. */
 .alone, .closed { padding: 16px; max-width: 40rem; }
 code { font-family: var(--mono); }
+/* One click takes the whole command. */
+.closed code { user-select: all; -webkit-user-select: all; }

@@ -9,13 +9,14 @@ eye by its weight and its bar, never by its colour alone. A change of tab moves 
 title of the tab. The page has no shortcut of a single key. The status line is read out as it
 changes. -->
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, provide, ref, watch } from "vue";
+import { computed, nextTick, provide, ref, watch } from "vue";
 
 import type { ProjectId } from "../api/generated.ts";
 import { toProjects, toTab, write } from "./address.ts";
 import { SHELL, type Shell } from "./context.ts";
 import Filter from "./filter/Filter.vue";
 import type { LiveState } from "./live/store.ts";
+import { later } from "./part.ts";
 import type { Router } from "./router.ts";
 import { collect, shown, type TabEntry } from "./tabs.ts";
 import { collectViews, type ViewEntry, VIEWS, viewsOf } from "./views.ts";
@@ -44,7 +45,7 @@ const tabs = computed(() => shown(TABS, props.shell.installation.value.serves));
 const views = computed(() => shown(BUILT, props.shell.installation.value.serves));
 provide(VIEWS, viewsOf(props.router, props.shell.chosen, views));
 const current = computed(() => [...tabs.value, ...views.value].find((one) => one.name === props.router.address.value.tab) ?? null);
-const view = computed(() => (current.value === null ? null : defineAsyncComponent(current.value.load)));
+const view = computed(() => (current.value === null ? null : later(current.value.load)));
 const said = computed(() => [props.notice, LIVE[props.shell.live.state.value]].filter((text) => text !== "").join(". "));
 
 const main = ref<HTMLElement | null>(null);
