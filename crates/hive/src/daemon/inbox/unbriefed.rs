@@ -32,7 +32,7 @@ use super::{Around, Unwritten, Words, event};
 /// How long an item stands, in milliseconds: a day.
 pub const STANDS: u64 = 86_400_000;
 
-/// The most characters of the brief that an item repeats.
+/// The most characters of a brief, or of what else the person said, that an item repeats.
 const SHOWN: usize = 1_000;
 
 /// A launch whose session never had its brief, and which Hive ended.
@@ -65,18 +65,23 @@ fn item_of(session: SessionId, launch: EventId) -> Option<NeedsYouId> {
     Some(NeedsYouId::derived(session, &named))
 }
 
+/// As much of `words` as an item repeats, and how many there are where that is not all.
+pub(super) fn shown(words: &str) -> String {
+    let (shown, all) = (words.chars().take(SHOWN), words.chars().count());
+    let rest = if all > SHOWN {
+        format!(" ... ({all} characters in all)")
+    } else {
+        String::new()
+    };
+    format!("{}{rest}", shown.collect::<String>())
+}
+
 /// The question of the item about the launch of `session`, whose brief was `brief` where the store still holds it. The
 /// command stands on the last line alone, so that no surface breaks it between two rows.
 fn question(session: SessionId, brief: Option<&str>) -> String {
     let brief = brief.map(str::trim).filter(|brief| !brief.is_empty());
     let read = brief.map_or_else(String::new, |brief| {
-        let (shown, all) = (brief.chars().take(SHOWN), brief.chars().count());
-        let rest = if all > SHOWN {
-            format!(" ... ({all} characters in all)")
-        } else {
-            String::new()
-        };
-        format!(" The brief was:\n{}{rest}", shown.collect::<String>())
+        format!(" The brief was:\n{}", shown(brief))
     });
     format!(
         "Hive launched the session {session}, and the daemon ended before the session had its brief. \

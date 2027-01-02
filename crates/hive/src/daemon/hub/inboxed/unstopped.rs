@@ -643,3 +643,4 @@ fn a_session_whose_stop_failed_is_held_by_its_rules_and_asks_the_person_all_the_
 
 mod unbriefed;
 mod uninterrupted;
+mod unresumed;

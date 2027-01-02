@@ -305,6 +305,7 @@ use super::inbox::sender::{
 use super::inbox::serve::{CONFIRMS, Shown};
 use super::inbox::unbriefed::{self, NotBriefed};
 use super::inbox::uninterrupted::{self, NotInterrupted};
+use super::inbox::unresumed::{self, NotResumed};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -9267,6 +9268,21 @@ where
             (told.session, told.agent),
             move |_| raises,
             move |by, blobs, around| unbriefed::told(told, by, blobs, around),
+        )
+    }
+
+    /// Writes that Hive did not go on with a session, though the log holds the record that it does
+    /// (`inbox/unresumed.rs`). It gives the wait for the job, which [`Hub::written`] takes back.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job.
+    pub fn not_resumed(&mut self, told: NotResumed) -> Result<Waiting, NotWritten> {
+        let raises = self.door.steer;
+        self.on_a_stop(
+            (told.session, told.agent),
+            move |_| raises,
+            move |(_, inbox), blobs, around| unresumed::told(told, inbox, blobs, around),
         )
     }
 

@@ -1468,6 +1468,7 @@ pub mod sender;
 pub mod serve;
 pub mod unbriefed;
 pub mod uninterrupted;
+pub mod unresumed;
 pub mod unstopped;
 
 #[cfg(test)]
