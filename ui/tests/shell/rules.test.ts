@@ -123,7 +123,10 @@ test("the list of a conversation takes the keys that go to the start and the end
   assert.match(keys, /if \(taken \|\| press\.defaultPrevented \|\| press\.altKey \|\| press\.ctrlKey \|\| press\.shiftKey\) return null;/);
 });
 
-test("the field of a prompt takes Enter to send, and no other key", () => {
+// When a key of the table is not the field's is held with the field: the cases of a word that is composed, of another key
+// that is held and of a turn that does not run in `../steer/talk.test.ts`, and where an arrow moves the caret in
+// `../converse/earlier.test.ts`. The field opens no list yet: the one that does gives Escape to its list.
+test("the field of a prompt takes the keys of its table, and no other", () => {
   const field = files.find((file) => file.path === PROMPT)?.text;
   const keys = files.find((file) => file.path === PROMPT_KEYS)?.text;
   assert.equal(field === undefined, keys === undefined, "the field and its table come together");
@@ -132,8 +135,10 @@ test("the field of a prompt takes Enter to send, and no other key", () => {
   assert.deepEqual(field.match(/@key\w+|v-on:key\w+|["']key(down|up|press)["']|\bonkey(down|up|press)\b/g), ["@keydown"]);
   assert.doesNotMatch(field, /\bevent\.(key|code|which|keyCode)\b/);
   // The whole table, and the one place that reads a key looks it up there.
-  assert.deepEqual(keys.match(/\["[^"]*", "[^"]*"\]/g), ['["Enter", "send"]']);
-  assert.deepEqual(keys.match(/.*\.(key|code|which)\b.*/g)?.map((line) => line.trim()), ["return DOES.get(press.key) ?? null;"]);
+  const [enter, ...others] = keys.match(/\["[^"]*", "[^"]*"\]/g) ?? [];
+  assert.equal(enter, '["Enter", "send"]');
+  if (others.length > 0) assert.deepEqual(others, ['["Escape", "interrupt"]', '["ArrowUp", "before"]', '["ArrowDown", "after"]']);
+  assert.deepEqual(keys.match(/.*\.(key|code|which)\b.*/g)?.map((line) => line.trim().replace(/^(return|const does =) /, "")), ["DOES.get(press.key) ?? null;"]);
   // A key of a word that is still being composed, as in Japanese, is the word's, and one with another key held the browser's.
   assert.match(keys, /if \(press\.isComposing \|\| press\.keyCode === COMPOSING \|\| press\.shiftKey \|\| press\.altKey \|\| press\.ctrlKey \|\| press\.metaKey\) return null;/);
 });
