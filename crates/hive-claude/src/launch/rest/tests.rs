@@ -41,10 +41,11 @@ fn hook(subtype: &str, id: &str, point: &str) -> Value {
     )
 }
 
-/// A watch, which the harness calls no work of the session.
-fn with_a_watch(mut set: Value) -> Value {
+/// A task that the harness calls none of the work of the session. Its shape is that of the page of the harness: nobody
+/// has seen one.
+fn with_an_ambient(mut set: Value) -> Value {
     let tasks = set["tasks"].as_array_mut().expect("tasks");
-    tasks.push(json!({"task_id": "w", "task_type": "monitor", "ambient": true}));
+    tasks.push(json!({"task_id": "w", "task_type": "invented", "ambient": true}));
     set
 }
 
@@ -260,39 +261,37 @@ fn a_session_does_not_rest_while_a_hook_runs_that_its_turn_did_not_wait_for() {
     ]);
 }
 
-/// A task that the harness calls `ambient`, as a watch, holds the session while it runs, since it ends with the process,
-/// and its end wakes nobody. What ends beside it does.
+/// A task that the harness calls `ambient` holds the session as any other, while it runs and for the while after it.
 #[test]
-fn a_watch_holds_the_session_and_its_end_does_not() {
+fn a_task_that_is_none_of_the_work_holds_the_session_as_any_other() {
     let (none, work) = (|| background(&[]), || background(&["local_bash"]));
-    let (one, two) = (Some(Busy::Background(1)), Some(Busy::Background(2)));
-    for (what, line, expected, after) in [
-        ("it runs on", with_a_watch(none()), &one, &one),
-        ("the work begins", with_a_watch(work()), &two, &two),
-        ("it is over", none(), &None, &None),
-    ] {
-        let lines = [turn(), vec![state("idle"), with_a_watch(none()), line]].concat();
-        assert_eq!(busy(&lines), *expected, "{what}");
-        let after_it = [&lines[..], &[long_after()]].concat();
-        assert_eq!(busy(&after_it), *after, "{what}");
-    }
-    let woken = Some(Busy::Woken);
+    let (one, woken) = (Some(Busy::Background(1)), Some(Busy::Woken));
     follow(vec![
-        (with_a_watch(work()), Some(Busy::Works)),
-        (state("idle"), two),
-        // The work is over, and the watch is what holds the session.
-        (with_a_watch(none()), one),
+        (with_an_ambient(work()), Some(Busy::Works)),
+        (state("idle"), Some(Busy::Background(2))),
+        (with_an_ambient(none()), one.clone()),
+        (long_after(), one),
         (none(), woken),
         (long_after(), None),
     ]);
 }
 
-/// How a hook ended that its turn did not wait for. The rows with a code are the six of a live sitting. The one that is
+/// How a hook ended that its turn did not wait for. The rows with a code are of live sittings. The one that is
 /// to wake the agent and the one that is not end with the same line, so each holds the session for the same while.
 #[test]
 fn a_session_rests_once_a_hook_is_over_that_wakes_nobody() {
     for (what, line, may_wake) in [
         ("it failed", ends_by("h1", "error", 1), false),
+        (
+            "its turn was interrupted",
+            ends_by("h1", "cancelled", 1),
+            false,
+        ),
+        (
+            "the status of an answer",
+            ends_by("h1", "success", 200),
+            false,
+        ),
         ("its time was up", ends_by("h1", "error", 143), false),
         ("it ended well", ends_by("h1", "success", 0), false),
         ("the code that wakes", ends_by("h1", "error", 2), true),
@@ -592,6 +591,7 @@ fn each_reason_reads_behind_the_name_of_a_session() {
             Busy::Version(None),
             "has not said yet which version of Claude Code it runs",
         ),
+        (Busy::Stopped, "was asked to stop"),
         (Busy::Unread, "wrote something that Hive could not read"),
         (
             Busy::Silent,

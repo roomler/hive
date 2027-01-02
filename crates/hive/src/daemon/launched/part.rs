@@ -948,12 +948,17 @@ impl Rests {
     /// rest ([`hive_claude::launch::rest`]): no turn of it runs, no hook, and nothing in its background, and where Hive
     /// keeps no prompt that it is still to be given ([`PENDING`]). The end of the stream is asked for at each look, so
     /// every line that its keeper wrote down by then counts. One whose process ended is at rest no more, but
-    /// [`Busy::Unheld`]: another process may have gone on with it.
+    /// [`Busy::Unheld`]: another process may have gone on with it. That is known once its keeper told the end, up to
+    /// [`OUTPUT_WAIT`](super::keeper::OUTPUT_WAIT) later where something outside of its tree holds its output. One with a
+    /// stop that is not done yet is [`Busy::Stopped`], whatever its keeper answers meanwhile: who stopped it wants nothing
+    /// to go on in its place.
     ///
     /// **It is the answer of one moment**, and nothing holds the session where it was. Whoever ends the process by it
     /// first holds back what Hive itself would give the session, asks again right before the end, and gives back what
-    /// waited meanwhile. It is the word of the process that the part started alone, and says nothing of another that
-    /// went on with the same session, nor of a prompt that waits for its time.
+    /// waited meanwhile. Nobody is told that a session came to rest, and [`Busy::Woken`] is over by the clock alone, so
+    /// whoever waits for the rest asks again by itself. It is the word of the process that the part started alone, and
+    /// says nothing of another that went on with the same session. A prompt that waits for its time, as a wakeup, is in
+    /// the event of the end of the turn ([`GoesOn`](hive_core::event::turn::GoesOn)).
     pub fn busy(&self, session: SessionId) -> Option<Busy> {
         let (holding, control, spawn) = {
             let running = self.shared.running.lock();
@@ -967,6 +972,10 @@ impl Rests {
             let (control, spawn) = (Arc::clone(&running.control), Arc::clone(&running.spawn));
             (holding.clone(), control, spawn)
         };
+        // A stop is kept from before its record until the keeper did it, which may not answer for long.
+        if stop_meant(&holding.folder).is_some() {
+            return Some(Busy::Stopped);
+        }
         // The disk is asked outside the lock, for which each command waits. A prompt is kept until the control was given
         // it, so that one which goes between the two looks is seen by the second.
         if keeps_a_prompt(&holding.folder) {
@@ -2323,10 +2332,12 @@ fn ended_by_a_stop(folder: &Path) -> bool {
 /// The files of the commands kept in `folder` ([`PENDING`]), each with its place, in the order of
 /// their places. A file whose name names no place is no such file.
 fn places_in(folder: &Path) -> Vec<(u64, PathBuf)> {
-    let mut places: Vec<(u64, PathBuf)> = fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
+    places_of(fs::read_dir(folder).into_iter().flatten().flatten())
+}
+
+/// The same of the files `entries` of such a folder.
+fn places_of(entries: impl IntoIterator<Item = fs::DirEntry>) -> Vec<(u64, PathBuf)> {
+    let mut places: Vec<(u64, PathBuf)> = (entries.into_iter())
         .filter_map(|entry| {
             let name = entry.file_name();
             let (place, rest) = name.to_str()?.split_once('-')?;
@@ -2341,9 +2352,9 @@ fn places_in(folder: &Path) -> Vec<(u64, PathBuf)> {
 /// Whether a prompt is kept in `folder` ([`PENDING`]) that its session is still to be given. One that does not read may
 /// be one, and so may any in a folder that does not list.
 fn keeps_a_prompt(folder: &Path) -> bool {
-    let pending = folder.join(PENDING);
-    match fs::read_dir(&pending) {
-        Ok(_) => (places_in(&pending).iter())
+    let listed = fs::read_dir(folder.join(PENDING));
+    match listed.and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+        Ok(entries) => (places_of(entries).iter())
             .any(|(_, path)| !matches!(pending_at(path), Ok(Pending::Stop { .. }))),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
