@@ -54,18 +54,18 @@ use std::collections::BTreeSet;
 use hive_core::cost::Money;
 use hive_core::event::budget::{BudgetWork, Reached};
 use hive_core::event::placement::{Decided, Level};
-use hive_core::id::{PersonId, ProjectId};
+use hive_core::id::{AccountId, PersonId, ProjectId};
 use hive_core::placement::{AccountRef, DialSetting, Placement, Tier, TierSource};
 use hive_core::time::Timestamp;
 use hive_registry::problem::Problem;
 use hive_router::budget::{
     Budget, Holding, OfAccount, OfRuns, Place, Standing, Work, binding, left,
 };
-use hive_router::contract::{Decision, Request, Router, State};
+use hive_router::contract::{AccountState, Decision, Headroom, Request, Router, Share, State};
 use hive_router::enforce::accounts::Line;
 use hive_router::enforce::files::{Limited, of_cap, of_list};
 use hive_router::enforce::{
-    self as router, Bound, LeftOut, Limits, Placed, Refused, account_of, of_worker, place,
+    self as router, Bound, Cure, LeftOut, Limits, Placed, Refused, account_of, of_worker, place,
 };
 use hive_router::rules::Rules;
 use hive_router::rules::ways::Why;
@@ -195,6 +195,24 @@ pub struct Launch {
     pub unasked: Option<String>,
     /// What the budgets leave the session to spend.
     pub left: Left,
+    /// The accounts of the list that their own budget leaves out of this work, in the place in which they stand there.
+    pub by_budget: Vec<ByBudget>,
+}
+
+/// An account of the list whose own budget alone leaves too little for the work of a launch. Each one is named,
+/// also where the launch never came to its budget: where it stands behind the account of the placement, or is used up as
+/// well. What the person wrote about a step from one subscription to another holds for a step away from it, and who knows
+/// that rule asks it with these. In shadow no budget is asked, and none is named.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ByBudget {
+    /// The account.
+    pub account: AccountId,
+    /// The end of the day of its budget, where the next day is what helps. `None` where it is not: money that is held
+    /// for other work is free again in a while, and a model without a price costs more than every budget on each day.
+    pub until: Option<Timestamp>,
+    /// Whether the budget is reached. One that is not and leaves too little takes the work all the same at `advise`,
+    /// where no other account does.
+    pub reached: bool,
 }
 
 /// What the budgets leave a launch to spend, as they stood when it was placed.
@@ -223,6 +241,8 @@ pub struct NoLaunch {
     pub record: Option<Box<Refusal>>,
     /// Since when the money is held that alone refuses the launch.
     pub since: Option<Timestamp>,
+    /// The accounts of the list that their own budget leaves out of this work, as in [`Launch::by_budget`].
+    pub by_budget: Vec<ByBudget>,
 }
 
 /// What becomes of a launch.
@@ -276,10 +296,57 @@ pub fn outcome(known: &Known<'_>) -> Result<Launch, NoLaunch> {
         }),
         Level::Enforce => ask(&held),
     };
-    match placed {
+    let became = match placed {
         Ok(placed) => asked.launch(&placed),
         Err(refused) => Err(asked.refused(router, refused)),
+    };
+    if known.level == Level::Shadow {
+        return became;
     }
+    let by_budget = by_budget(known, router, &held);
+    match became {
+        Ok(launch) => Ok(Launch {
+            by_budget,
+            ..launch
+        }),
+        Err(no) => Err(NoLaunch { by_budget, ..no }),
+    }
+}
+
+/// The accounts of the list of `known` that their own budget leaves out of its work. Each is asked alone, as one with
+/// headroom and under no budget but its own, so no answer hangs on how far a placement came along the list. One
+/// that the project may not use takes no work whatever its budget says, and is not named.
+fn by_budget(known: &Known<'_>, router: &Rules, limits: &Limits<'_>) -> Vec<ByBudget> {
+    let asked = |one: &AccountState| {
+        let of_it = |budget: &&Budget| budget.place == Place::Account(one.account);
+        let budgets: Vec<Budget> = limits.budgets.iter().filter(of_it).copied().collect();
+        if budgets.is_empty() {
+            return None;
+        }
+        let whole = Share::new(100).map_or(one.headroom, Headroom::Left);
+        let mut alone = AccountState::new(one.account, whole);
+        alone.profiles.clone_from(&one.profiles);
+        let alone = [alone];
+        let mut state = *known.state;
+        state.accounts = &alone;
+        let limits = Limits {
+            budgets: &budgets,
+            ..*limits
+        };
+        let placed = place(router, known.request, &state, known.work, &limits);
+        let Err(Refused::Budget { bound, .. } | Refused::Held { bound, .. }) = placed else {
+            return None;
+        };
+        let reached = bound.standing.reached();
+        let helps = reached || bound.cure == Cure::Cap;
+        let day = bound.standing.day.filter(|_| helps);
+        Some(ByBudget {
+            account: one.account,
+            until: day.map(|day| limits.zone.span(day).1),
+            reached,
+        })
+    };
+    known.state.accounts.iter().filter_map(asked).collect()
 }
 
 /// The rules of `router` with `tier` in the place of the one that any of them gives.
@@ -319,6 +386,7 @@ impl NoLaunch {
             words,
             record: None,
             since: None,
+            by_budget: Vec::new(),
         }
     }
 }
@@ -410,6 +478,7 @@ impl Asks<'_> {
                 .collect(),
             unasked: self.unasked(&placed.holding),
             left: self.left(placed),
+            by_budget: Vec::new(),
         })
     }
 
@@ -695,7 +764,8 @@ impl Asks<'_> {
             let named = self.named(one.account.as_ref());
             match &one.why {
                 router::Why::NotAllowed => format!("{named}, which the project may not use"),
-                router::Why::UsedUp { resets: None } => format!("{named}, which is used up"),
+                // A list tells so of an account on which the rules of the person let nothing start now, for whatever cause.
+                router::Why::UsedUp { resets: None } => format!("{named}, which takes no work now"),
                 router::Why::UsedUp {
                     resets: Some(resets),
                 } => format!("{named}, which is used up until {resets}"),
