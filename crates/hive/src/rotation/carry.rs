@@ -21,7 +21,7 @@
 //!
 //! **Nor does it start something that nobody asked for.** Where policy rotates a session that rests, its
 //! handoff is kept and the session ends, and nothing is launched. The next one starts with the next word to
-//! the agent. One with open work goes on at once.
+//! the agent ([`super::wish`]). One with open work goes on at once.
 //!
 //! A document passes the sanitizer whole before it is kept or sent. While the vault does not say which
 //! values it guards, no document is made, and the rotation says so. One that was kept passes it once more before it is sent,
@@ -31,6 +31,7 @@
 //! session (`daemon/inbox/unrotated.rs`): their command was answered as the agent was asked. What policy or the scheduler
 //! asked for is said in the log of the daemon alone.
 
+use core::num::NonZeroU32;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -60,14 +61,14 @@ use hive_orch::rotation::await_handoff::{For, Heard, over, settle, starts};
 use hive_orch::rotation::decide::Way;
 use hive_orch::rotation::kept::{Documents, Prompts};
 use hive_orch::rotation::listen::{Listening, SoFar, Still, Words};
-use hive_orch::rotation::policy::Beside;
+use hive_orch::rotation::policy::{Beside, Launcher};
 use hive_orch::rotation::read::{Held, Inside, Life, Word};
 use hive_rules::sanitizer::{Finder, Why};
 use hive_store::contract::{Appended, Reader, StoreError, Stored};
 use hive_store::projections::tree::last::{Last, Mark};
 
-use super::plan::Plan;
-use super::stays::Stays;
+use super::plan::{Asks, Plan};
+use super::stays::{LastEnd, Stays};
 use super::transcript::hear;
 use super::wait::{Waiting, Waits, kept_of};
 use super::word::{NOT_TAKEN_IN, word};
@@ -107,6 +108,16 @@ pub type Spooled = Arc<dyn Fn(&Plan) -> bool + Send + Sync>;
 ///
 /// [`Write::not_rotated`]: crate::daemon::served::Write::not_rotated
 pub type GivesBack = Arc<dyn Fn(NotRotated) -> Result<GivenBack, String> + Send + Sync>;
+
+/// How many events of the log are not known now, as the installation gives their number ([`Write::unknown_events`]).
+///
+/// [`Write::unknown_events`]: crate::daemon::served::Write::unknown_events
+pub type Unknown = Arc<dyn Fn() -> Option<NonZeroU32> + Send + Sync>;
+
+/// Why nobody but a person who looks can say that a session which Hive did not run last has ended, or `None` where it is
+/// proven that no process runs it, or where the person says with what they ask what nobody can prove. It looks at the
+/// disk.
+pub type Open = Arc<dyn Fn(SessionId, &Asks) -> Option<Refusal> + Send + Sync>;
 
 /// Runs a job on the writer of the store and waits until what it wrote is kept.
 pub type Decides<'a> = dyn Fn(Job) -> Result<Decided, NotWritten> + 'a;
@@ -237,6 +248,10 @@ pub struct Given {
     pub runs: Runs,
     /// What looks into the spool.
     pub spooled: Spooled,
+    /// What looks whether a process of somebody else may run a session.
+    pub open: Open,
+    /// What counts the events that are not known.
+    pub unknown: Unknown,
     /// The transcripts.
     pub shelf: Arc<dyn Shelf>,
     /// The harnesses whose transcripts can be read, by their names.
@@ -261,6 +276,8 @@ pub struct Carrying {
     lays: Lays,
     runs: Runs,
     spooled: Spooled,
+    open: Open,
+    unknown: Unknown,
     shelf: Arc<dyn Shelf>,
     readers: Vec<(&'static str, ReadsLines)>,
     guards: Guards,
@@ -296,6 +313,8 @@ pub struct Looked {
     /// Whose process was the last one on the session, by the rule of the run tree. A launch counts as the record of Hive
     /// that it went on with one, so a session of Hive's that the person took up in a terminal is theirs from then on.
     ran: Last,
+    /// What became of its last end for a next session.
+    pub(super) last_end: LastEnd,
     /// What the session was launched with, where that was a document.
     pub carried: Option<CarryHow>,
     /// The run and the agent of a launch with a brief, whose text was not looked up yet.
@@ -312,6 +331,7 @@ impl Looked {
             life: Life::default(),
             launched: false,
             ran: Last::default(),
+            last_end: LastEnd::default(),
             carried: None,
             briefed: None,
         }
@@ -329,6 +349,11 @@ impl Looked {
         ))
     }
 
+    /// Whether the last process on the session is one that Hive started.
+    pub(super) fn is_hives(&self) -> bool {
+        self.ran.is_hives()
+    }
+
     /// Takes an event of the session.
     fn take(&mut self, stored: &Stored) {
         self.life.take(stored);
@@ -344,6 +369,7 @@ impl Looked {
             let from_a_brief = launched.carry.is_none();
             self.briefed = event.run.zip(event.agent).filter(|_| from_a_brief);
         }
+        self.last_end.take(event);
         self.documents.take(event);
         self.prompts.take(event);
     }
@@ -461,6 +487,8 @@ impl Carrying {
             lays: given.lays,
             runs: given.runs,
             spooled: given.spooled,
+            open: given.open,
+            unknown: given.unknown,
             shelf: given.shelf,
             readers: given.readers,
             guards: given.guards,
@@ -487,6 +515,26 @@ impl Carrying {
         Ok(looked)
     }
 
+    /// Whose `session` is: Hive's where the log holds its launch and the daemon holds it now. One that the
+    /// person took up again in a terminal after Hive launched it is the person's.
+    pub(super) fn launcher(&self, session: SessionId, looked: &Looked) -> Launcher {
+        if looked.launched && self.held().contains(&session) {
+            Launcher::Hive
+        } else {
+            Launcher::Person
+        }
+    }
+
+    /// Why nobody can say that `session` has ended ([`Open`]), by what the person says with `asks`.
+    pub(super) fn open(&self, session: SessionId, asks: &Asks) -> Option<Refusal> {
+        (self.open)(session, asks)
+    }
+
+    /// The sessions that the daemon holds now.
+    pub(super) fn held(&self) -> Vec<SessionId> {
+        self.sessions.held()
+    }
+
     /// The part that holds the sessions.
     pub(super) fn sessions(&self) -> &dyn Sessions {
         self.sessions.as_ref()
@@ -495,6 +543,26 @@ impl Carrying {
     /// Says `line` in the log of the daemon.
     pub(super) fn say(&self, line: String) {
         (self.says)(line);
+    }
+
+    /// Wakes `awake` each time that a session is asked for its handoff.
+    pub(super) fn wakes(&self, awake: Sender<()>) {
+        *lock(&self.awake) = Some(awake);
+    }
+
+    /// Whether no session is waited for.
+    pub(super) fn is_quiet(&self) -> bool {
+        self.waits.all().is_empty()
+    }
+
+    /// Whether a rotation of the person was let go of which they have no item yet, as while steer is off.
+    pub(super) fn owes(&self) -> bool {
+        !self.waits.over().is_empty()
+    }
+
+    /// The clock by which it waits.
+    pub(super) fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
     }
 
     /// Whether a rotation of `session` waits for a handoff.
@@ -519,6 +587,11 @@ impl Carrying {
     /// What runs in `session` now, as the run tree and the inbox say it.
     pub(super) fn inside(&self, session: SessionId) -> Option<Inside> {
         (self.runs)(session)
+    }
+
+    /// How many events of the log are not known now.
+    pub(super) fn unknown(&self) -> Option<NonZeroU32> {
+        (self.unknown)()
     }
 
     /// The job of the rotation `plan`, which goes the way `way`, over what the log said of the session.

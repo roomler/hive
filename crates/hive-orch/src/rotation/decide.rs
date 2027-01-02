@@ -156,6 +156,12 @@ pub fn come_back(standing: &Standing, large: u64) -> Decision {
             cause: None,
         };
     }
+    in_the_next(standing)
+}
+
+/// How the work of a session that ended goes on in the next generation of its agent, whatever the next request in the
+/// session itself would cost.
+pub fn in_the_next(standing: &Standing) -> Decision {
     Decision {
         way: with_what_is_kept(Way::Pack, standing.handoff),
         cause: Some(named(RotationCause::Cache, standing.end)),

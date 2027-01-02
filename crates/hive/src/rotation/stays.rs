@@ -6,7 +6,9 @@
 
 use core::fmt;
 
+use hive_core::event::{Data, Event, Source};
 use hive_core::id::SessionId;
+use hive_core::spine::EndCause;
 use hive_orch::rotation::read::Held;
 
 use super::carry::Carrying;
@@ -20,6 +22,8 @@ pub enum Stays {
     LeftBehind(usize),
     /// The keeper does not say whether one does, for this reason.
     NotSaid(String),
+    /// Hive could not end it for its last rotation, which was given up, and its agent did nothing since.
+    GivenUp,
 }
 
 impl fmt::Display for Stays {
@@ -37,6 +41,41 @@ impl fmt::Display for Stays {
                 f,
                 "may have a program that a command left running, since its keeper does not say it: {why}"
             ),
+            Self::GivenUp => f.write_str(
+                "could not be ended for its last rotation, which Hive gave up, and its agent did nothing since",
+            ),
+        }
+    }
+}
+
+/// What became of the last end of a session for the next one of its agent, by the events of the session in the order of
+/// the log. Hive writes those of a rotation as they happen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum LastEnd {
+    /// It was for no next session, or the agent worked since.
+    #[default]
+    Other,
+    /// The session ended for the next one.
+    Rotated,
+    /// Hive took that back: the session was not ended, and the rotation is given up.
+    GivenUp,
+}
+
+impl LastEnd {
+    /// Takes an event of the session.
+    pub(super) fn take(&mut self, event: &Event) {
+        match &event.data {
+            Data::SessionEnded(end) if end.cause == (EndCause::Rotated {}) => *self = Self::Rotated,
+            Data::SessionEnded(_) | Data::TurnStarted(_) => *self = Self::Other,
+            // One that names nobody takes an end back.
+            Data::SessionResumed(_)
+                if *self == Self::Rotated
+                    && event.source == Source::Hive
+                    && event.actor.is_none() =>
+            {
+                *self = Self::GivenUp;
+            }
+            _ => {}
         }
     }
 }

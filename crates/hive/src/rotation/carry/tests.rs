@@ -20,6 +20,7 @@ use hive_core::placement::{Placement, PlacementFields, Tier};
 use hive_core::spine::{Generation, Hosting, RotationCause, TurnEndCause};
 use hive_orch::handoff::ask::WORDS;
 use hive_orch::handoff::format::{NOTHING, Section};
+use hive_orch::rotation::decide::LARGE;
 use hive_orch::rotation::kept::{questions, reference};
 use hive_orch::rotation::policy::Doing;
 use hive_rules::sanitizer::Hit;
@@ -32,6 +33,7 @@ use crate::daemon::launched::commands::WithoutHub;
 use crate::daemon::served::OverStore;
 use crate::rotation::plan::Asks;
 use crate::rotation::plan::{by_policy, by_the_job};
+use crate::rotation::shown::Shown;
 use crate::transcript::file::{Bytes, Glance, Key, Look};
 
 /// The id that Hive gives its question.
@@ -165,9 +167,24 @@ pub struct Fake {
     pub unreached: AtomicBool,
     /// Whether the store records no question.
     records_none: AtomicBool,
+    /// What happens as its harness is asked.
+    at_its_word: Happens,
+    /// Why nobody can say that the session has ended, where that is not proven, and the field of the body by which the
+    /// person says it.
+    pub open: Mutex<Option<(&'static str, Option<&'static str>)>>,
+    /// How often that was asked.
+    pub looked: AtomicUsize,
 }
 
 impl Fake {
+    /// Why nobody can say that `session` has ended, by what the person says with `asks`.
+    fn may_be_open(&self, session: SessionId, asks: &Asks) -> Option<Refusal> {
+        assert_eq!(session, plan().session);
+        self.looked.fetch_add(1, Ordering::SeqCst);
+        let (why, says_it) = (*lock(&self.open))?;
+        (says_it.is_none() || !asks.closed_elsewhere).then(|| because(why, says_it))
+    }
+
     /// The text of a body that was kept.
     fn text(&self, body: &BodyRef) -> String {
         let texts = lock(&self.texts);
@@ -208,6 +225,7 @@ impl Sessions for Fake {
 
     fn busy(&self, session: SessionId) -> Option<Busy> {
         assert_eq!(session, plan().session);
+        happens(&self.at_its_word);
         lock(&self.busy).clone()
     }
 
@@ -375,6 +393,22 @@ pub fn unsaid() -> Plan {
     }
 }
 
+/// What the daemon shows of the session of [`plan`]: it lives, stands idle and has a warm cache.
+pub fn idle() -> Shown {
+    Shown {
+        plan: plan(),
+        inside: Inside::NOTHING,
+        latest: true,
+        goes_on_in: None,
+        turn_left: true,
+        warm: true,
+        cold_at: Some(at(300)),
+        context: Some(LARGE),
+        share: None,
+        large: LARGE,
+    }
+}
+
 fn event(plan: &Plan, of: u8, at: Timestamp, turn: Option<&str>, data: Data) -> Event {
     let mut fields = EventFields {
         id: EventId::new(at, random(of)),
@@ -412,8 +446,18 @@ fn adds(store: &Mutex<MemoryStore>, event: &Event) {
     lock(store).append(vec![text]).expect("the store takes it");
 }
 
+/// What happens at the moment at which somebody asks.
+type Happens = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 /// What a case does to a session.
 pub type Does<'a> = &'a dyn Fn(&Rig);
+
+fn happens(at: &Happens) {
+    let happens = lock(at).take();
+    if let Some(happens) = happens {
+        happens();
+    }
+}
 
 /// The carrying over a store in memory, a transcript, a vault and sessions that do what they are asked.
 pub struct Rig {
@@ -428,6 +472,8 @@ pub struct Rig {
     background: AtomicUsize,
     /// What the run tree has of the session.
     pub inside: Arc<Mutex<Option<Inside>>>,
+    /// What happens as the run tree is asked.
+    at_the_tree: Arc<Happens>,
     /// Whether the spool holds a hook of the session.
     pub spooled: Arc<AtomicBool>,
     /// How many events of the log are not known.
@@ -457,6 +503,7 @@ impl Rig {
             said: Arc::default(),
             background: AtomicUsize::new(0),
             inside: Arc::new(Mutex::new(Some(Inside::NOTHING))),
+            at_the_tree: Arc::default(),
             spooled: Arc::default(),
         };
         rig.transcript.says("person", "Pick the apples.");
@@ -468,7 +515,10 @@ impl Rig {
     pub fn starts(&self) -> Carrying {
         let (opens, said) = (Arc::clone(&self.opens), Arc::clone(&self.said));
         let (back, takes) = (Arc::clone(&self.back), Arc::clone(&self.takes));
+        let unknown = Arc::clone(&self.unknown);
         let (inside, spooled) = (Arc::clone(&self.inside), Arc::clone(&self.spooled));
+        let sessions = Arc::clone(&self.sessions);
+        let at_the_tree = Arc::clone(&self.at_the_tree);
         let reader: MemoryReader = lock(&self.store).reader();
         Carrying::new(Given {
             folder: self.home.folder().join("rotations"),
@@ -476,12 +526,14 @@ impl Rig {
             lays: Arc::new(|_| Some(Arc::new(Laid::Late))),
             runs: Arc::new(move |session| {
                 assert_eq!(session, plan().session);
+                happens(&at_the_tree);
                 lock(&inside).clone()
             }),
             spooled: Arc::new(move |asked| {
                 assert_eq!(asked.session, plan().session);
                 spooled.load(Ordering::SeqCst)
             }),
+            open: Arc::new(move |session, asks| sessions.may_be_open(session, asks)),
             shelf: Arc::new(self.transcript.clone()),
             readers: vec![("claude-code", |line, whose: Whose| {
                 Some(hive_claude::conversation::read(line, whose))
@@ -494,6 +546,7 @@ impl Rig {
                 }
             }),
             log: Box::new(reader),
+            unknown: Arc::new(move || *lock(&unknown)),
             gives_back: Arc::new(move |told| {
                 if !takes.load(Ordering::SeqCst) {
                     return Err("steer is off".to_owned());
@@ -631,6 +684,12 @@ impl Rig {
         self.comes(&event(&plan(), 89, at(second), Some(TURN), failed.into()));
     }
 
+    /// Another turn finishes at `second`, and the clock says that this is a minute ago.
+    pub fn comes_to_rest(&self, second: u64) {
+        self.comes(&self.end(85, at(second), OTHER));
+        self.clock.set(at(second + 60));
+    }
+
     /// The end of a turn that finishes at `at`, with what the harness counts then.
     fn end(&self, of: u8, at: Timestamp, turn: &str) -> Event {
         let commands = self.background.load(Ordering::SeqCst);
@@ -638,6 +697,11 @@ impl Rig {
         let ended = turn::Ended::of(TurnEndCause::Finished {});
         let ended = ended.with(GoesOn::counted(work, Count::ZERO));
         event(&plan(), of, at, Some(turn), ended.into())
+    }
+
+    /// The harness of the session counts nothing at the end of its last turn, at `second`.
+    pub fn finishes_uncounted(&self, second: u64) {
+        self.rests(second, TurnEndCause::Finished {});
     }
 
     /// The agent begins a command in the background of the session, which goes on.
@@ -659,6 +723,18 @@ impl Rig {
             class: None,
         };
         event(&plan(), 86, at(second), Some(TURN), called.into())
+    }
+
+    /// The agent goes on so at the moment at which its harness is asked whether the session rests, or at which the run
+    /// tree is, where `at_the_tree`.
+    pub fn is_sent_on_at_a_look(&self, second: u64, at_the_tree: bool) {
+        let (store, sent_on) = (Arc::clone(&self.store), Self::sent_on(second));
+        let happens = Box::new(move || adds(&store, &sent_on));
+        *lock(if at_the_tree {
+            &self.at_the_tree
+        } else {
+            &self.sessions.at_its_word
+        }) = Some(happens);
     }
 
     /// The harness compacts the session at `second`, which is no work of the agent.
@@ -684,10 +760,30 @@ impl Rig {
         assert!(matches!(appended[..], [Appended::New(_)]));
     }
 
+    /// Somebody stops the turn of the question at `second`.
+    pub fn is_stopped(&self, second: u64) {
+        self.rests(second, TurnEndCause::Interrupted {});
+    }
+
     /// The turn of the question ends so at `second`.
     fn rests(&self, second: u64, cause: TurnEndCause) {
         let ended = turn::Ended::of(cause);
         self.comes(&event(&plan(), 80, at(second), Some(TURN), ended.into()));
+    }
+
+    /// The session was to end at `second` for the next one of its agent, and Hive could not end it: it gave that up and
+    /// took the end back.
+    pub fn is_given_up(&self, second: u64) {
+        let ended = Ended {
+            cause: EndCause::Rotated {},
+            harness_id: None,
+        };
+        self.comes(&event(&plan(), 88, at(second), None, ended.into()));
+        let back = Resumed {
+            rotation: None,
+            placement: None,
+        };
+        self.comes(&event(&plan(), 89, at(second + 1), None, back.into()));
     }
 
     /// Somebody takes the session up at `second`, as the hook of their process says.
@@ -712,6 +808,12 @@ impl Rig {
             harness_id: None,
         };
         self.comes(&event(&plan(), 81, at(second), None, ended.into()));
+    }
+
+    /// The clock moves on by `millis`.
+    pub fn passes(&self, millis: u64) {
+        self.clock
+            .advance(Duration::from_millis(millis).expect("a duration"));
     }
 
     pub fn look(&self, carrying: &Carrying, second: u64) {
