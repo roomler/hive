@@ -467,7 +467,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<RotateBody>),
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
-        summary: "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        summary: "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in a session that Hive runs, and by every other way it is refused then, 422 command_refused. A session that runs in a process which Hive did not start is rotated by no way. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
     },
     Route {
         id: "sessions.list",
@@ -558,7 +558,7 @@ pub const ROUTES: &[Route] = &[
         request: Some(schema::<ContinueBody>),
         answer: Answer::Accepted,
         errors: COMMAND_ON_ONE,
-        summary: "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        summary: "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to a session of the agent while the agent goes on in another one, and one to a session that may be open on another system, until the person says that it is closed there. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
     },
     Route {
         id: "events.list",
