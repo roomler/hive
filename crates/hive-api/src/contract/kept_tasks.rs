@@ -24,6 +24,12 @@
 //! - The person, and the head of the run, make, give, change and close a task. Any other agent makes
 //!   tasks for itself, moves its own until it is closed, and only adds lines. It gives no task another
 //!   title, and over a title that the person gave only the person gives another.
+//! - An agent of the run also takes a free task of it: with `kept-tasks.change` it gives itself, and nobody
+//!   else, a task that is `todo` and has no owner, or that is `todo` or `doing` and whose owner ended. The
+//!   task is `doing` from then on, and such a change says nothing else. Where two agents take one task, the
+//!   first command that the server writes stands, and the other is `409 command_conflict`, as its `seen` is
+//!   no longer the latest event. An agent whose role a line of the checklist names as its verifier does not
+//!   take the task, since a verifier never owned it: `422 command_refused`.
 //! - A line is ticked by the one that it names, and by nobody else: one of an agent by the owner of the
 //!   task, one of a verifier by an agent in the role that the line names, which never owned the task. No
 //!   agent ticks a line of the person, closes a task over one that is open, or takes one away. A line
