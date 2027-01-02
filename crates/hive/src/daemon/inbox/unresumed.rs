@@ -34,7 +34,8 @@ pub enum Why {
     Stood(String),
     /// No process of Hive began on it. The log of the daemon says why.
     NotStarted,
-    /// The daemon ended before the process had the words. Hive ended the process.
+    /// The daemon ended before a process of Hive worked on the session. Nobody knows here whether one had started, or whether
+    /// the person opened the session in a terminal since.
     Cut,
 }
 
@@ -49,7 +50,7 @@ impl Why {
                 "Hive could not start a process on the session {session}, and the log of the daemon says why. To try again, go on with the session once more."
             ),
             Self::Cut => format!(
-                "Hive went on with the session {session}, and the daemon ended before the process had your words, so Hive closed it. Go on with the session once more."
+                "The daemon ended while Hive went on with the session {session}, before a process of Hive worked on it. If you opened it in a terminal since, it goes on there. Otherwise go on with the session once more."
             ),
         }
     }
@@ -148,7 +149,7 @@ mod tests {
         for (why, says) in [
             (Why::Stood(open.to_owned()), open),
             (Why::NotStarted, "go on with the session once more."),
-            (Why::Cut, "Go on with the session once more."),
+            (Why::Cut, "Otherwise go on with the session once more."),
         ] {
             let with = question(session, &why, Some(" Count the jars.\n"));
             let end = format!("{says}\nYour words did not reach it:\nCount the jars.");
