@@ -56,7 +56,7 @@ const WITHOUT_A_ROW: &str = "SELECT c.change FROM changes c WHERE NOT EXISTS (SE
 const ROW_AT: &str = "SELECT e.change FROM events e WHERE e.change = ?1";
 
 /// Whether a roll-up removed what stood at a change, as far as the spans of the roll-ups say it.
-const REMOVED: &str = "SELECT coalesce((SELECT at FROM latest WHERE least <= ?1 ORDER BY least DESC LIMIT 1) > ?1, 0)";
+pub(in crate::sqlite) const REMOVED: &str = "SELECT coalesce((SELECT at FROM latest WHERE least <= ?1 ORDER BY least DESC LIMIT 1) > ?1, 0)";
 
 /// Whether `changes` names a change.
 const IS_A_CHANGE: &str = "SELECT EXISTS (SELECT 1 FROM changes WHERE change = ?1)";

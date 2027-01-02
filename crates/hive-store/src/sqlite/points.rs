@@ -56,6 +56,22 @@ pub enum Point {
     BodyWritten,
     /// The file of a body is moved onto its name.
     BodyMoved,
+    /// An opening: a look at the file ends, and its connection is still open.
+    AnewLooked,
+    /// The first look called the file damaged, and the second is not made yet.
+    AnewSeen,
+    /// The second look called it damaged too, and nothing was written yet.
+    AnewAgain,
+    /// Nothing speaks against a new file, and it has no row yet.
+    AnewBegun,
+    /// The new file of a damaged store is written, checked and synced under a name of its own.
+    AnewWritten,
+    /// The damaged file has its second name, and its journal still the first one.
+    AnewNamed,
+    /// The damaged file and its journal have their second names, and the new one is not moved onto the first.
+    AnewKept,
+    /// The new file has the name of the damaged one.
+    AnewMoved,
     /// The copy before a migration is written and synced under a name of its own, and not moved
     /// onto its name.
     CopyWritten,
@@ -104,6 +120,14 @@ impl Point {
         Self::ClaimWritten,
         Self::BodyWritten,
         Self::BodyMoved,
+        Self::AnewLooked,
+        Self::AnewSeen,
+        Self::AnewAgain,
+        Self::AnewBegun,
+        Self::AnewWritten,
+        Self::AnewNamed,
+        Self::AnewKept,
+        Self::AnewMoved,
         Self::CopyWritten,
         Self::Copied,
         Self::Migrated,

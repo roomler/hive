@@ -1140,6 +1140,17 @@ fn rows_after(
     }
 }
 
+/// The texts of the first `take` rows after a change, as a page of the whole log gives them, and none for a row that does not read.
+pub(super) fn texts_after(
+    connection: &Connection,
+    of: Of<'_>,
+    from: i64,
+    take: i64,
+) -> Result<Vec<(i64, Option<String>)>, StoreError> {
+    let rows = rows_after(connection, of, from, take)?;
+    Ok((rows.into_iter().map(|row| (row.change, row.text.ok()))).collect())
+}
+
 /// Whether what a walk over the rows gave is a page of the log: they stood in order, and SQLite refused
 /// none of them.
 fn stands(in_order: rusqlite::Result<bool>) -> Result<bool, StoreError> {

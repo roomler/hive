@@ -728,8 +728,8 @@ fn a_start_makes_the_index_anew_that_the_word_let_go() {
     served.stops();
 }
 
-/// Whatever counts keeps an index from being made anew: the text of a row that is lost, one that is another event by now, an
-/// index that differs since a stop that was not clean, and one of which SQLite refuses a page. Each start says the same of
+/// Whatever counts keeps an index from being made anew: the text of a row that is lost, one that is another event by now, and
+/// an index that differs since a stop that was not clean. Each start says the same of
 /// it, with the same number and the same answers, until the person gives their word. After that nothing is asked again,
 /// at no start, and every event is given.
 #[test]
@@ -737,7 +737,7 @@ fn each_start_says_the_same_until_the_word_and_none_asks_after_it() {
     /// What is damaged, over how many events, how, and how many events and indexes wait then.
     type Case<'a> = (&'a str, usize, &'a dyn Fn(&Lost), (u64, usize));
     let rows = |lost: &Lost| lost.changes("task.created")[0];
-    let cases: [Case<'_>; 5] = [
+    let cases: [Case<'_>; 4] = [
         (
             "a lost row",
             64,
@@ -774,12 +774,6 @@ fn each_start_says_the_same_until_the_word_and_none_asks_after_it() {
                 lost.hides_one_of("session.started");
             },
             (2, 1),
-        ),
-        (
-            "a page of zeros",
-            1_500,
-            &|lost| lost.loses_a_page_of("kinds"),
-            (1, 1),
         ),
     ];
     for (what, events, damages, (held, indexes)) in cases {
@@ -834,34 +828,36 @@ fn each_start_says_the_same_until_the_word_and_none_asks_after_it() {
     }
 }
 
-/// SQLite refuses a page of an index, so no word can make that index anew. The word lets it go all the same: from then on
-/// nothing is asked, at no start, although each says that the index is damaged and what helps. Every event is given, by
-/// each way to read it, and a new one is taken that has no place on that page. So it is with each of the indexes.
+/// The old files that the starts of a home kept, each with the number of the events that its new file lacks.
+fn kept(lost: &Lost) -> Vec<u64> {
+    let kept = hive_store::sqlite::anew::kept(lost.home.folder()).expect("the home reads");
+    kept.iter().map(|old| old.lost).collect()
+}
+
+/// SQLite refuses a page of an index, so nothing can make that index anew in its file. The next start makes a new file of the
+/// store: nobody is asked for a word, every event is given by each way to read it, and a new one is taken. The
+/// start after it makes no other. So it is with each of the indexes.
 #[test]
-fn an_index_that_nobody_can_make_anew_holds_nothing_up_after_the_word() {
+fn a_store_in_which_sqlite_refuses_a_page_of_an_index_is_made_anew_without_a_word() {
     for index in ["kinds", "ids", "runs", "sessions"] {
         let lost = Lost::of("db-accept-refused", 1_500, true);
-        lost.loses_a_page_of(index);
         let served = lost.serves();
-        assert_eq!(served.stands(), (1, 0, vec![]), "{index}: {}", served.said);
         let before = served.reads();
-        assert_eq!(before[0]["indexes"][0]["index"], index);
-        let said = flat(&served.accepts(lost.home.folder()));
-        assert!(said.contains(&format!("index of the {index}")), "{said}");
         served.stops();
+        lost.loses_a_page_of(index);
         let run = read(&lost.texts[0])["run"]
             .as_str()
             .expect("a run")
             .to_owned();
-        let mut taken = lost.texts.len() + 1;
+        let mut taken = lost.texts.len();
         for start in 0..2 {
             let served = lost.serves();
             let what = format!("{index}, start {start}: {}", served.said);
             assert_eq!(served.stands(), (0, 0, vec![]), "{what}");
-            let stays = format!("not made anew: the index of the {index}");
-            assert!(served.said.contains(&stays), "{what}");
+            assert_eq!(kept(&lost), [0], "{what}");
+            assert!(!served.said.contains("made anew"), "{what}");
             assert_eq!(served.events(), taken, "{what}");
-            // By its id, its kind, its run and its session, whichever index is damaged.
+            // By its id, its kind, its run and its session, whichever index was damaged.
             for text in lost.texts.iter().step_by(97).map(|text| read(text)) {
                 let id = text["id"].as_str().expect("an id");
                 let event = served.asked(&format!("/v1/events/{id}"));
@@ -873,16 +869,8 @@ fn an_index_that_nobody_can_make_anew_holds_nothing_up_after_the_word() {
                 let held = lost.texts.iter().filter(|text| read(text)[field] == value);
                 assert_eq!(given, held.count().min(1_000), "{what}: {field}");
             }
-            let sessions = served.reads()[2].clone();
             if start == 0 {
-                assert_eq!(sessions, before[2], "{what}");
-            }
-            for session in sessions.as_array().expect("sessions") {
-                let of = session["session"]["id"].as_str().expect("an id");
-                let events = served.asked(&format!("/v1/events?session={of}&limit=1000"));
-                let given = events["items"].as_array().expect("events").len();
-                let held = lost.texts.iter().filter(|text| read(text)["session"] == of);
-                assert!(given >= held.count(), "{what}: {of}");
+                assert_eq!(served.reads(), before, "{what}");
             }
             let hook = json!({
                 "hook_event_name": "SessionStart", "session_id": format!("s{start}"), "cwd": "/work/shop", "source": "startup",
@@ -902,63 +890,99 @@ fn an_index_that_nobody_can_make_anew_holds_nothing_up_after_the_word() {
     }
 }
 
-/// No index can be made anew, for each reason that lies in the file: the head of a row is lost, the log holds an event twice,
-/// or another table holds a key twice. Beside it a row is lost, and an index lacks the entry of a whole event. One word ends
-/// every question all the same, over two starts and a new event between them. Every event is served, and
-/// each start says what stays and why.
+/// The row of an event lost its head and its key, so SQLite calls the file damaged, and the start makes a new one. The event
+/// keeps its place as a lost one, with what the indexes say of it. It waits for the word as any other, and no start
+/// after that asks for it or makes one more file.
+#[test]
+fn an_event_that_a_new_file_lost_waits_for_the_word_and_for_no_second_one() {
+    let lost = Lost::new("db-accept-headless", true);
+    let change = lost.changes("task.created")[0];
+    lost.loses_its_head(change);
+    lost.hides_one_of("session.started");
+    for start in 0..2 {
+        let served = lost.serves();
+        let what = format!("start {start}: {}", served.said);
+        assert_eq!(kept(&lost), [1], "{what}");
+        assert_eq!(served.stands(), (1, 0, vec![change as u64]), "{what}");
+        served.stops();
+    }
+    let served = lost.serves();
+    served.accepts(lost.home.folder());
+    served.stops();
+    for start in 0..2 {
+        let served = lost.serves();
+        let what = format!("start {start} after the word: {}", served.said);
+        assert_eq!(served.stands(), (0, 1, vec![]), "{what}");
+        assert_eq!(kept(&lost), [1], "{what}");
+        assert!(served.events() >= lost.texts.len(), "{what}");
+        served.stops();
+    }
+}
+
+/// Another table holds a key twice, which SQLite calls damage: the new file of the start holds each key once. The lost row and
+/// the entry that an index lacks wait for the word as in any other store, and it ends both.
+#[test]
+fn a_new_file_holds_a_key_once_that_another_table_held_twice() {
+    let lost = Lost::new("db-accept-keys", true);
+    let change = lost.changes("task.created")[0];
+    lost.damages(&lost.texts[change - 1]);
+    lost.holds_a_difference_twice();
+    lost.hides_one_of("session.started");
+    let served = lost.serves();
+    let what = served.said.clone();
+    assert_eq!(kept(&lost).len(), 1, "{what}");
+    assert_eq!(served.stands(), (1, 0, vec![change as u64]), "{what}");
+    served.accepts(lost.home.folder());
+    served.stops();
+    let served = lost.serves();
+    let what = served.said.clone();
+    assert_eq!(served.stands(), (0, 1, vec![]), "{what}");
+    assert_eq!(kept(&lost).len(), 1, "{what}");
+    for says in ["holds a key twice", "not made anew"] {
+        assert!(!what.contains(says), "{says}: {what}");
+    }
+    assert!(served.events() >= lost.texts.len(), "{what}");
+    served.stops();
+}
+
+/// No index can be made anew, for the one reason that lies in the file and is no damage to SQLite: the log holds an event
+/// twice. Beside it a row is lost, and an index lacks the entry of a whole event. One word ends every question all the
+/// same, over two starts and a new event between them. Every event is served, and each start says what stays and why.
 #[test]
 fn one_word_ends_every_question_where_no_index_can_be_made_anew() {
-    type Harm = fn(&Lost, usize);
-    let harms: [(&str, Harm); 3] = [
-        ("at another change", |lost, change| {
-            lost.loses_its_head(change)
-        }),
-        ("holds a key twice", |lost, change| {
-            lost.holds_twice(change - 1);
-            lost.damages(&lost.texts[change - 1]);
-        }),
-        ("holds a key twice", |lost, change| {
-            lost.damages(&lost.texts[change - 1]);
-            lost.holds_a_difference_twice();
-        }),
-    ];
-    for (at, (reason, harm)) in harms.into_iter().enumerate() {
-        let lost = Lost::new("db-accept-stays", true);
-        let change = lost.changes("task.created")[0];
-        harm(&lost, change);
-        lost.hides_one_of("session.started");
+    let lost = Lost::new("db-accept-stays", true);
+    let change = lost.changes("task.created")[0];
+    lost.holds_twice(change - 1);
+    lost.damages(&lost.texts[change - 1]);
+    let reason = "holds a key twice";
+    lost.hides_one_of("session.started");
+    let served = lost.serves();
+    let (held, _, rows) = served.stands();
+    assert!(held > 1 && !rows.is_empty(), "{rows:?}: {}", served.said);
+    served.accepts(lost.home.folder());
+    // The next command stands behind the making in the queue of the writer.
+    let body = json!({ "shown": mark(1) }).to_string();
+    let answered = served.client.command(ACCEPT, body.as_bytes(), WAIT);
+    let answered = answered.expect("the daemon answers");
+    assert!(matches!(answered, Commanded::Conflict(_)), "{answered:?}");
+    let said = served.queue.taken();
+    assert!(said.contains(reason), "{said}");
+    assert_eq!(served.stands().0, 0, "{said}");
+    served.stops();
+    for start in 0..3 {
         let served = lost.serves();
+        let what = format!("start {start}: {}", served.said);
         let (held, _, rows) = served.stands();
-        assert!(
-            held > 1 && !rows.is_empty(),
-            "{at}: {rows:?}: {}",
-            served.said
-        );
-        served.accepts(lost.home.folder());
-        // The next command stands behind the making in the queue of the writer.
-        let body = json!({ "shown": mark(1) }).to_string();
-        let answered = served.client.command(ACCEPT, body.as_bytes(), WAIT);
-        let answered = answered.expect("the daemon answers");
-        assert!(matches!(answered, Commanded::Conflict(_)), "{answered:?}");
-        let said = served.queue.taken();
-        assert!(said.contains(reason), "{at}: {said}");
-        assert_eq!(served.stands().0, 0, "{at}: {said}");
+        assert_eq!((held, rows), (0, vec![]), "{what}");
+        assert!(served.events() >= lost.texts.len(), "{what}");
+        assert!(served.said.contains(reason), "{what}");
+        let hook = json!({
+            "hook_event_name": "SessionStart", "session_id": format!("s{start}"), "cwd": "/work/shop", "source": "startup",
+        });
+        let hook = hook.to_string();
+        let answered = (served.client).ask("POST", "/hooks/claude-code", hook.as_bytes(), WAIT);
+        assert_eq!(answered.expect("the daemon answers").status, 200, "{what}");
         served.stops();
-        for start in 0..3 {
-            let served = lost.serves();
-            let what = format!("{at}, start {start}: {}", served.said);
-            let (held, _, rows) = served.stands();
-            assert_eq!((held, rows), (0, vec![]), "{what}");
-            assert!(served.events() >= lost.texts.len(), "{what}");
-            assert!(served.said.contains(reason), "{what}");
-            let hook = json!({
-                "hook_event_name": "SessionStart", "session_id": format!("s{start}"), "cwd": "/work/shop", "source": "startup",
-            });
-            let hook = hook.to_string();
-            let answered = (served.client).ask("POST", "/hooks/claude-code", hook.as_bytes(), WAIT);
-            assert_eq!(answered.expect("the daemon answers").status, 200, "{what}");
-            served.stops();
-        }
     }
 }
 

@@ -49,7 +49,7 @@ use crate::sqlite::{FILE, OpenError, SqliteReader, SqliteStore};
 
 /// A damage of one row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Harm {
+pub(in crate::sqlite) enum Harm {
     /// The text ends in its middle.
     Cut,
     /// The text is no JSON.
@@ -127,7 +127,7 @@ impl Harm {
     }
 
     /// Damages the row of a change.
-    pub(super) fn done(self, connection: &Connection, change: u64) {
+    pub(in crate::sqlite) fn done(self, connection: &Connection, change: u64) {
         let text = match self {
             Self::Cut => "substr(text, 1, length(text) / 2)",
             Self::NoJson => "'nothing of an event'",
@@ -269,11 +269,11 @@ impl Store for Hurt {
     }
 }
 
-pub(super) fn texts() -> Vec<String> {
+pub(in crate::sqlite) fn texts() -> Vec<String> {
     Sample::Ep7.read().expect("the sample reads").texts
 }
 
-pub(super) fn limit(of: usize) -> NonZeroUsize {
+pub(in crate::sqlite) fn limit(of: usize) -> NonZeroUsize {
     NonZeroUsize::new(of).expect("a page holds an event")
 }
 
@@ -283,7 +283,7 @@ pub(super) fn read(mut page: impl FnMut(Option<&Position>) -> Page) -> Vec<Store
 }
 
 /// The events of a read, page after page to its end, or what the page said that did not read.
-pub(super) fn read_on(
+pub(in crate::sqlite) fn read_on(
     mut page: impl FnMut(Option<&Position>) -> Result<Page, ReadError>,
 ) -> Result<Vec<Stored>, String> {
     let (mut events, mut at) = (Vec::new(), None);
@@ -800,7 +800,7 @@ fn each_reader_alone_notes_the_row_in_the_count_of_the_store() {
 }
 
 /// The same event with a data of a greater text and with one of a lesser text, of which one takes its place.
-pub(super) fn again(text: &str) -> [String; 2] {
+pub(in crate::sqlite) fn again(text: &str) -> [String; 2] {
     ["", "zz"].map(|with| text.replacen(r#""data":{"#, &format!(r#""data":{{"{with}a":1,"#), 1))
 }
 
@@ -916,7 +916,7 @@ fn an_event_comes_before_the_text_that_stands_for_its_damaged_row() {
 
 /// A log, the roll-up of its longest turn, whose last event is the summary, and the change of the
 /// second step of it.
-pub(super) fn rolled() -> (Vec<String>, impl Fn() -> RollUp, u64) {
+pub(in crate::sqlite) fn rolled() -> (Vec<String>, impl Fn() -> RollUp, u64) {
     let mut texts = texts();
     texts.truncate(2_000);
     let mut turns = BTreeMap::<String, Vec<u64>>::new();

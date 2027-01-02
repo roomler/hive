@@ -438,7 +438,7 @@ fn cells(page: &[u8], header: usize) -> Vec<usize> {
 
 /// The leaves of the tree of a table under a page: 13 is the mark of a leaf, and 5 that of a page over
 /// others, of which it holds the numbers.
-fn leaves(bytes: &[u8], root: usize) -> BTreeSet<usize> {
+pub(in crate::sqlite) fn leaves(bytes: &[u8], root: usize) -> BTreeSet<usize> {
     let page = page_of(bytes, root);
     if page[0] == 13 {
         return BTreeSet::from([root]);
@@ -832,7 +832,11 @@ fn end_of_number(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Where the change of the row of a change stands in a file, after the length of the row.
-fn change_of_row(bytes: &[u8], leaves: &BTreeSet<usize>, change: u64) -> usize {
+pub(in crate::sqlite) fn change_of_row(
+    bytes: &[u8],
+    leaves: &BTreeSet<usize>,
+    change: u64,
+) -> usize {
     let size = page_size(bytes);
     let cells = leaves.iter().flat_map(|page| {
         let cells = cells(page_of(bytes, *page), 8).into_iter();

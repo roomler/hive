@@ -493,6 +493,7 @@ fn a_file_of_an_older_schema_offers_no_index_that_it_never_had() {
     let care = Care {
         judged: false,
         synced: false,
+        renews: false,
     };
     let opened = |home: &Home, migrations: &'static [Migration]| {
         let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(7));

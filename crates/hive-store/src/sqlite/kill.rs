@@ -50,8 +50,8 @@
 //! round then holds that, after the end of the child, the name holds one of the two copies whole.
 //!
 //! On every change, one parked round for each point of an append, and one for each point of the
-//! opening, a put, a claim, a roll-up and a write of rows, and of the copy over a copy of another state, on the
-//! three systems. Every night, a thousand rounds,
+//! opening, a put, a claim, a roll-up, a write of rows and a new file of a damaged store, and of the copy over a
+//! copy of another state, on the three systems. Every night, a thousand rounds,
 //! parked and loose.
 
 use core::fmt::Debug;
@@ -147,6 +147,8 @@ enum Work {
     RollUp,
     /// Appends the batches, and writes a page of rows after each.
     Fold,
+    /// Opens a store that SQLite calls damaged, of which the opening makes a new one.
+    Anew,
 }
 
 impl Work {
@@ -160,6 +162,16 @@ impl Work {
             Some(Point::ClaimWritten) => Self::Claim,
             Some(Point::SummaryWritten | Point::StepsRemoved) => Self::RollUp,
             Some(Point::RowsWritten) => Self::Fold,
+            Some(
+                Point::AnewLooked
+                | Point::AnewSeen
+                | Point::AnewAgain
+                | Point::AnewBegun
+                | Point::AnewWritten
+                | Point::AnewNamed
+                | Point::AnewKept
+                | Point::AnewMoved,
+            ) => Self::Anew,
             _ => Self::Append,
         }
     }
@@ -253,7 +265,14 @@ pub fn round_with(seed: u64, stop: Stop, before: Before) -> Result<(), String> {
                 .map_err(|error| format!("the copy of another state takes the name: {error}"))?;
         }
     }
+    if work == Work::Anew {
+        names_a_page_free(home.folder())?;
+    }
     let answered = ended(&home, seed, stop)?;
+    if work == Work::Anew {
+        // One of the two files has the name, and the damaged one is not checked.
+        return held_after_a_new_file(home.folder(), &batches);
+    }
     if point == Some(Point::CopyWritten) {
         // The child stood still with the copy before the migration whole beside its name. A stop
         // inside `VACUUM INTO` leaves it cut, and the next opening makes it again.
@@ -279,6 +298,49 @@ pub fn round_with(seed: u64, stop: Stop, before: Before) -> Result<(), String> {
         Work::Claim => held_after_a_claim(home.folder(), seed, &batches),
         Work::RollUp => held_after_a_roll_up(home.folder()),
         Work::Fold => held_after_a_fold(home.folder(), &batches, stop),
+        Work::Anew => held_after_a_new_file(home.folder(), &batches),
+    }
+}
+
+/// The list of the free pages of the store of a home, which was not closed, names a page that a table holds. SQLite calls the file
+/// damaged, and nothing of it is lost.
+fn names_a_page_free(home: &Path) -> Result<(), String> {
+    let file = home.join(FILE);
+    let store = opened(home, schema::MIGRATIONS)?;
+    let page = super::damaged::bytes::root_of(&store, "differences");
+    drop(store);
+    let mut bytes = std::fs::read(&file).map_err(|error| format!("its file: {error}"))?;
+    let page = u32::try_from(page).map_err(|error| format!("the page: {error}"))?;
+    bytes[32..36].copy_from_slice(&page.to_be_bytes());
+    bytes[36..40].copy_from_slice(&1_u32.to_be_bytes());
+    std::fs::write(&file, &bytes).map_err(|error| format!("its file: {error}"))
+}
+
+/// Of an opening that makes a new file of a damaged one: the next opening gives a store with everything that it held, the
+/// damaged file is kept under one name and no part of a new one is left.
+fn held_after_a_new_file(home: &Path, batches: &[Vec<String>]) -> Result<(), String> {
+    let (mut store, _) = opened_again(home, schema::MIGRATIONS)?;
+    let mut memory = MemoryStore::new(Writer::store(&store));
+    held_written_before(&store, &mut memory, batches)?;
+    let kept = super::anew::kept(home).map_err(|error| format!("the home: {error}"))?;
+    if kept.len() != 1 || kept[0].lost != 0 {
+        return Err(format!("the damaged file is kept as {kept:?}"));
+    }
+    if home.join(super::anew::PART).exists() {
+        return Err("a part of a new file is left".to_owned());
+    }
+    again(&mut store, &mut memory, batches, "the new file")?;
+    store
+        .close()
+        .map_err(|error| format!("the store does not close: {error}"))?;
+    let found = backup::check(&home.join(FILE), Depth::Full)
+        .map_err(|error| format!("the new file is not checked: {error}"))?;
+    match found.problems.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "the check of the new file found {:?}",
+            found.problems
+        )),
     }
 }
 
@@ -1151,6 +1213,11 @@ fn work(seed: u64, home: &Path) -> Result<Option<SqliteStore>, String> {
             say("ready");
             Ok(None)
         }
+        Work::Anew => {
+            let _ = opened(home, schema::MIGRATIONS)?;
+            say("ready");
+            Ok(None)
+        }
         Work::Put => {
             let mut store = opened(home, schema::MIGRATIONS)?;
             say("ready");
@@ -1403,7 +1470,7 @@ fn a_process_ended_at_any_point_of_an_append_loses_nothing_that_was_answered() {
 }
 
 /// One parked round for each point of the opening of a store that lacks a migration, of a put, of
-/// a claim and of a roll-up.
+/// a claim, of a roll-up and of the new file of a damaged store.
 #[test]
 fn a_process_ended_at_any_point_of_an_opening_a_put_or_a_roll_up_leaves_a_store_that_opens() {
     let points = [
@@ -1416,6 +1483,14 @@ fn a_process_ended_at_any_point_of_an_opening_a_put_or_a_roll_up_leaves_a_store_
         Point::ClaimWritten,
         Point::SummaryWritten,
         Point::StepsRemoved,
+        Point::AnewLooked,
+        Point::AnewSeen,
+        Point::AnewAgain,
+        Point::AnewBegun,
+        Point::AnewWritten,
+        Point::AnewNamed,
+        Point::AnewKept,
+        Point::AnewMoved,
     ];
     for (at, point) in points.iter().enumerate() {
         let stop = Stop::Parked {

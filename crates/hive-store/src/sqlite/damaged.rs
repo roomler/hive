@@ -1671,4 +1671,4 @@ mod older;
 #[cfg(test)]
 mod signs;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
