@@ -126,7 +126,7 @@ fn env(installed: &Path) -> EnvPlan {
             // The name of the dialect, which a value of a path carries as its text.
             (DIALECT, EnvValue::Path(PathBuf::from("native"))),
         ],
-        left_out: Vec::new(),
+        ..EnvPlan::default()
     }
 }
 
@@ -908,6 +908,25 @@ fn no_session_starts_while_the_vault_cannot_be_read() {
             && refused.to_string().contains("does not answer"),
         "{refused}"
     );
+    assert!(!plan.folder.exists(), "something of the session was begun");
+}
+
+/// A launch that asked for a value, as for the key of its account, and was given none starts nothing. The error names
+/// the variable, and no value of another one.
+#[test]
+fn no_session_starts_without_a_value_that_its_launch_asked_for() {
+    let home = Home::new("launched-spawn-lacks").expect("a folder");
+    let mut plan = plan(home.folder(), &home);
+    let other = "planted-orchard-3e07";
+    plan.env
+        .set
+        .push(("ORCHARD_KEY", EnvValue::Key(other.into())));
+    plan.env.asked = vec!["ORCHARD_KEY", "ORCHARD_SECOND"];
+    let (lines, _heard) = heard();
+    let refused = spawn().start(&plan, lines).expect_err("it starts");
+    let refused = refused.to_string();
+    assert!(refused.contains("a value of ORCHARD_SECOND"), "{refused}");
+    assert!(!refused.contains(other), "the error holds a value");
     assert!(!plan.folder.exists(), "something of the session was begun");
 }
 

@@ -256,8 +256,8 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, HoldsASecret, Judged, Logins, Observing,
-    Raised, Seams, ShownAnother, Unheard, account, id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, HoldsASecret, Judged, Observing, Raised,
+    Seams, ShownAnother, Unheard, account, id_of,
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
@@ -277,6 +277,7 @@ use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, start_of, the_prompt};
+use super::keys::Signs;
 use super::seeking::{HandedOver, Seeker};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Ends, Given as Gave, KeeperSpawn, Keeps, was_prompted};
 use super::unstarted::{Ended as EndedUnstarted, Unstarted, at_work_in, waits_in, works};
@@ -1292,15 +1293,6 @@ impl Drop for Launched {
 /// commands refuse a launch while a seam is missing ([`super::commands`]).
 struct NotGiven;
 
-impl Logins for NotGiven {
-    fn login(
-        &self,
-        _: Option<&hive_core::placement::AccountRef>,
-    ) -> io::Result<hive_claude::launch::env::Login> {
-        Err(io::Error::other("the daemon is given no logins"))
-    }
-}
-
 impl Definitions for NotGiven {
     fn definition(&self, _: &Launch) -> io::Result<hive_claude::launch::args::Definition> {
         Err(io::Error::other("the daemon is given no definitions"))
@@ -1625,6 +1617,18 @@ impl Observing for Answering {
         ));
     }
 
+    fn another_login(&self, session: &ExternalId, source: Option<&str>) {
+        let Some((holding, diagnostics, _)) = named(&self.shared, &session.reported()) else {
+            return;
+        };
+        let source = source.map(|source| shown(&self.masked(source)));
+        diagnostics.say(format!(
+            "launched: the session {} was launched on an account that pays by an API key, and its harness says that it has its key from {}, so the session is ended: it would pay by another login",
+            holding.kept.session,
+            source.as_deref().unwrap_or("nowhere")
+        ));
+    }
+
     fn unasked(&self, request: &Unheard, names: bool) {
         let mut node = None;
         self.shared
@@ -1831,11 +1835,12 @@ impl Part for Launched {
             given.declaration.clone(),
             Seams {
                 spawn: Arc::clone(&spawn) as Arc<dyn Spawn>,
-                logins: given
-                    .seams
-                    .logins
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(NotGiven)),
+                logins: Arc::new(Signs::over(&given.seams, Arc::clone(with.writer), {
+                    let shared = Arc::clone(&self.shared);
+                    move |session| {
+                        holding(&shared, session).map(|one| (one.kept.run, one.kept.agent))
+                    }
+                })),
                 definitions: given
                     .seams
                     .definitions

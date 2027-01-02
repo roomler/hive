@@ -12425,6 +12425,7 @@ fn a_session_whose_keeper_says_nothing_holds_up_no_other() {
 }
 
 mod acts;
+mod keys;
 mod unbriefed;
 mod unstarted;
 mod unstopped;

@@ -18,7 +18,7 @@ use hive::daemon::launched::tree::Bounds;
 use hive::daemon::sources::SystemClock;
 use hive::sanitizer::allowed::AllowKey;
 use hive::sanitizer::{Closed, Guarded, HomeSanitizer, Mark};
-use hive_claude::launch::env::{KeyValue, Login, plan as env_plan};
+use hive_claude::launch::env::{KeyValue, plan as env_plan};
 use hive_claude::launch::spawn::{Lines, Plan, Spawn as _};
 use hive_core::handle::Handle;
 use hive_core::id::ExternalId;
@@ -361,17 +361,16 @@ fn no_block_of_the_daemon_is_given_back_with_a_key() {
         // Made before the watch begins, since a text that is put together grows as it is.
         let key = KeyValue::new(value());
         let (started, found) = watch::over(&text, || {
-            let login = Login::Key(key);
             let profile = home.folder().join("profile");
-            let plan = Plan {
+            let mut plan = Plan {
                 program: program.clone(),
                 args: args.to_vec(),
-                env: env_plan(Some(&profile), &home.folder().join("anthropic"), &login),
+                env: env_plan(Some(&profile), &home.folder().join("anthropic")),
                 dir: home.folder().to_owned(),
                 folder: folder.clone(),
                 session: ExternalId::from_reported("orchard-1").expect("an id"),
             };
-            drop(login);
+            plan.env.signs_in(key);
             spawn.start(&plan, Arc::new(Unheard))
         });
         let process = started.unwrap_or_else(|error| panic!("no session started: {error}"));

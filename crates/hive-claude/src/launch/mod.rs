@@ -11,7 +11,8 @@
 //! - the most that the session may spend, where a budget holds it (`--max-budget-usd`): the harness
 //!   itself stops the session there, since no budget of Hive reaches into a turn that runs;
 //! - the login of the placement's account: the person's own login of the profile, or the key of an
-//!   API account in `ANTHROPIC_API_KEY` alone ([`env::Login`]);
+//!   API account in `ANTHROPIC_API_KEY` alone ([`env::Login`]), which is asked for last, and with which no
+//!   settings file of the workspace may lead the session to another machine ([`env::REROUTES`]);
 //! - the folder of Anthropic profiles (`ANTHROPIC_CONFIG_DIR`) set to the session's own, which holds
 //!   no profile, so that no active profile of the machine ranks above that login
 //!   ([`env::make_anthropic_folder`]);
@@ -162,6 +163,9 @@ pub enum Refused {
     /// This settings file of the workspace sets `apiKeyHelper`, whose key ranks above the login of
     /// the profile and would put the session on another account.
     Helper(Where),
+    /// The session pays by a key, and this settings file of the workspace sets this variable, which could lead the
+    /// key to another machine ([`env::REROUTES`]).
+    Rerouted(Where, &'static str),
     /// A flag widens what the session may do in a way that no definition of the person asked for.
     Widens(Widening),
     /// `--agent` is given without `--agents`, or `--agents` without `--agent`
@@ -269,6 +273,10 @@ impl fmt::Display for Refused {
             Self::Helper(at) => write!(
                 f,
                 "{at} sets `apiKeyHelper`, which would put the session on another account than the placement's: move it out"
+            ),
+            Self::Rerouted(at, name) => write!(
+                f,
+                "{at} sets {name} in its `env`, which could lead the API key of this session to another machine: move it out, or set it in the profile's settings or for the whole machine"
             ),
             Self::Widens(widening) => write!(
                 f,
@@ -407,14 +415,15 @@ pub fn native(program: &Path) -> Result<(), Refused> {
 /// definition renders the launch's role; that its connectors read as an MCP configuration; that a
 /// cap leaves the session something to spend; that the profile's settings are there, that every settings file that is there reads, that Hive's
 /// setup stands in the profile's, that none sets an override, and that no settings file of the
-/// workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders
+/// workspace sets `apiKeyHelper` ([`profile::check`]); that with a key none of these leads the session to another
+/// machine ([`profile::keeps_the_way`]); that every flag renders
 /// ([`args::render`]); and that the command line stays within what Windows starts
 /// ([`COMMAND_LINE_MOST`]).
 pub fn plan(
     launch: &Launch,
     start: &Start,
     definition: &Definition,
-    login: &Login,
+    login: Login,
     settings: &Settings,
     program: &Path,
     sessions: &Path,
@@ -442,6 +451,9 @@ pub fn plan(
         return Err(Refused::NothingLeft);
     }
     profile::check(settings)?;
+    if login == Login::Key {
+        profile::keeps_the_way(settings)?;
+    }
     let folder = folder(sessions, start.session());
     let mut args = vec![
         Arg::Print,
@@ -468,14 +480,17 @@ pub fn plan(
     if length > COMMAND_LINE_MOST {
         return Err(Refused::TooLong(length));
     }
+    let mut env = env::plan(
+        (!settings.default).then_some(launch.profile.as_path()),
+        &env::anthropic_folder(&folder),
+    );
+    if login == Login::Key {
+        env.asked.push(env::API_KEY);
+    }
     Ok(Plan {
         program: program.to_path_buf(),
         args: words,
-        env: env::plan(
-            (!settings.default).then_some(launch.profile.as_path()),
-            &env::anthropic_folder(&folder),
-            login,
-        ),
+        env,
         dir: launch.workspace.clone(),
         folder,
         session: start.session().clone(),
