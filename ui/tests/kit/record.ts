@@ -32,6 +32,11 @@
 // example of the mock for that route (`installed`),
 // `crates/hive-testkit/src/mock_api/examples/installation.get.json`, which the check of the mock
 // holds to what the mock answers, and which holds the build as `$build` itself.
+//
+// A field that the contract gained since the recording makes no fixture wrong: one that the mock
+// answers, that the fixture lacks, and that the document of the API names at that place and does
+// not require (`./gained.ts`). The check names each such field once, and the next recording takes it
+// in. Every other difference is a fault.
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -42,10 +47,12 @@ import { fileURLToPath } from "node:url";
 
 import { Api, type Send } from "../../src/api/client.ts";
 import { EMPTY_FROM } from "../../src/api/empty.ts";
+import type { Document } from "../../src/api/generate/document.ts";
 import { DOCUMENT } from "../../src/api/generate/paths.ts";
 import type { Installation, ProjectId } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { load } from "../../src/tabs/cockpit/load.ts";
+import { same } from "./gained.ts";
 
 /** The folder `ui/`. */
 const UI = fileURLToPath(new URL("../..", import.meta.url));
@@ -417,15 +424,18 @@ export function text(file: File): string {
   return `${JSON.stringify({ ...file, answers }, null, 1)}\n`;
 }
 
-/** Whether the fixture at `file` is what the mock answered, `answered`: the check of `--check`. */
-export function holds(file: string, answered: File): boolean {
-  return existsSync(file) && readFileSync(file, "utf8") === text(answered);
+/** Whether the fixture at `file` is what the mock answered, `answered`, but for the fields that the
+ * contract gained since, by `document`: the check of `--check`. Of a fixture that is, the names of
+ * those fields go into `gained`. */
+export function holds(file: string, answered: File, gained: Set<string> = new Set(), document?: Document): boolean {
+  return existsSync(file) && same(readFileSync(file, "utf8"), answered, text, gained, document);
 }
 
 async function main(check: boolean): Promise<number> {
   const program = mockProgram();
   if (!existsSync(program)) throw new Error(`no mock at ${program}: build it with cargo build -p hive-testkit --bin hive-mock-api`);
   const differ: string[] = [];
+  const gained = new Set<string>();
   for (const { log } of SAMPLES) {
     const mock = await Mock.start(program, log);
     try {
@@ -435,7 +445,7 @@ async function main(check: boolean): Promise<number> {
           const answered = await record(mock, log, after, narrowed);
           const file = path(log, after, narrowed);
           if (check) {
-            if (!holds(file, answered)) differ.push(file);
+            if (!holds(file, answered, gained)) differ.push(file);
           } else {
             mkdirSync(join(file, ".."), { recursive: true });
             writeFileSync(file, text(answered));
@@ -446,6 +456,7 @@ async function main(check: boolean): Promise<number> {
       await mock.stop();
     }
   }
+  for (const name of gained) console.log(`${name} is new since the recording, and may be left out: the next recording takes it in`);
   for (const file of differ) console.error(`${file} is not what the mock answers now`);
   return differ.length === 0 ? 0 : 1;
 }
