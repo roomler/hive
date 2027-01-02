@@ -279,4 +279,74 @@ mod tests {
         ticks(&mut hubbed, 2);
         assert_ne!(hubbed.hub.watched().ran(session), Ran::May(41));
     }
+
+    /// The session whose start stands last in the log.
+    fn last_started(hubbed: &Hubbed) -> SessionId {
+        let texts = hubbed.texts();
+        let started = texts
+            .iter()
+            .rev()
+            .find(|text| text.contains("session.started"));
+        let event: serde_json::Value =
+            serde_json::from_str(started.expect("a start")).expect("an event");
+        serde_json::from_value(event["session"].clone()).expect("a session")
+    }
+
+    /// The hub says what it holds of a session: the process that a hook named, and the end, once it is there.
+    #[test]
+    fn the_hub_holds_what_the_judgement_needs() {
+        let told = Arc::new(Told::default());
+        told.runs(41, 7);
+        let mut hubbed = hub(&told);
+        assert_eq!(
+            hubbed.hub.facts_of(draw_session(1)),
+            None,
+            "no such session"
+        );
+        let posts = |hubbed: &mut _, point: &str| {
+            assert_eq!(post(hubbed, &hook(point, "one"), Some("41")), 200);
+        };
+        posts(&mut hubbed, "SessionStart");
+        let session = hubbed.hub.watched().harnesses()[0].0;
+        let disk = OnDisk {
+            length: 9_000,
+            written: minute(0),
+            elsewhere: Elsewhere::No,
+        };
+        let says = |hubbed: &Hubbed| {
+            let facts = hubbed.hub.facts_of(session).expect("the session");
+            let written = facts.last;
+            judged(&facts, &OnDisk { written, ..disk }, false)
+        };
+        assert_eq!(says(&hubbed), Err(Open::Runs(41)));
+        posts(&mut hubbed, "SessionEnd");
+        assert_eq!(says(&hubbed), Err(Open::Runs(41)), "it still goes down");
+        told.ended(41);
+        assert_eq!(says(&hubbed), Ok(Proof::ItsEnd));
+
+        // One that was killed: its process is the proof, before the log holds an end and after it, once its file was
+        // silent for a minute.
+        told.runs(52, 9);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "two"), Some("52")),
+            200
+        );
+        let killed = |hubbed: &Hubbed| {
+            let facts = hubbed
+                .hub
+                .facts_of(last_started(hubbed))
+                .expect("the session");
+            let written = minute(-1);
+            let silent = judged(&facts, &OnDisk { written, ..disk }, false);
+            if silent == Ok(Proof::Gone) {
+                assert_eq!(judged(&facts, &disk, false), Err(Open::JustWritten));
+            }
+            (facts.end.is_some(), silent)
+        };
+        assert_eq!(killed(&hubbed), (false, Err(Open::Runs(52))));
+        told.ended(52);
+        assert_eq!(killed(&hubbed), (false, Ok(Proof::Gone)));
+        ticks(&mut hubbed, 3);
+        assert_eq!(killed(&hubbed), (true, Ok(Proof::Gone)));
+    }
 }

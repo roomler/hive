@@ -454,6 +454,60 @@ fn nothing_is_written_of_a_stop_or_a_launch_that_the_log_does_not_hold() {
     assert_eq!(case.written(), [0; 3], "a session that Hive did not launch");
 }
 
+/// A session of the person with which Hive goes on at their word is stopped as one that Hive launched: where the stop
+/// was not carried out its end is taken back, and the person has the item about it.
+#[test]
+fn a_stop_that_failed_is_said_of_a_session_with_which_hive_goes_on() {
+    use hive_core::event::session::Resumed;
+
+    for goes_on in [false, true] {
+        let adapter = Arc::new(ClaudeCode::observing());
+        let (mut hubbed, clock) = hubbed_of(adapter, true, Some(Arc::new(Clean)));
+        post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+        let launch = of_kind(&hubbed, "session.started").remove(0);
+        let (brief, ends) = (None, 0);
+        let mut case = Case {
+            brief,
+            hubbed,
+            clock,
+            launch,
+            ends,
+        };
+        case.clock.advance(ms(1_000));
+        let at = case.clock.now();
+        let person = PersonId::new(at, [90; RANDOM_BYTES]);
+        let returned = Event::new(EventFields {
+            id: EventId::new(at, [91; RANDOM_BYTES]),
+            at,
+            node: case.hubbed.hub.installation.node,
+            source: Source::Hive,
+            run: case.place("run"),
+            agent: case.place("agent"),
+            session: case.place("session"),
+            turn: None,
+            actor: goes_on.then_some(Actor::Person { person }),
+            data: Data::SessionResumed(Resumed {
+                rotation: None,
+                placement: None,
+            }),
+        });
+        let returned = serde_json::to_string(&returned.expect("an event")).expect("a text");
+        (case.hubbed.hub.grow(vec![returned])).expect("the log grows");
+        case.clock.advance(ms(1_000));
+        case.ends(true, 0);
+        case.told(Found::Runs(4321));
+        let said = (
+            case.count("session.resumed"),
+            case.count("needs_you.raised"),
+        );
+        let expected = if goes_on { (2, 1) } else { (1, 0) };
+        assert_eq!(
+            said, expected,
+            "look at Ends in crates/hive/src/daemon/inbox/unstopped.rs"
+        );
+    }
+}
+
 /// No item names a command that would end more than the session: a process that can be no harness is none that Hive
 /// knows, and the end stands.
 #[test]

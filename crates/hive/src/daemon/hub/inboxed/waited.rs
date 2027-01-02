@@ -1082,3 +1082,24 @@ fn a_refusal_says_which_folder_or_which_file_holds_the_session() {
     assert_eq!(held(&waits).reads_again(), [""; 0]);
     assert_eq!(day.refuses(), None, "its end is known again: {RULES}");
 }
+
+/// What is kept of a session that ended does not read: somebody may have taken it up, and the log does not say so yet.
+/// So the judgement whether Hive may go on with it is told.
+#[test]
+fn a_session_of_which_something_is_kept_that_does_not_read_is_said_to_wait() {
+    let mut day = Day::new(None, false);
+    day.posts(1, "SessionStart", r#","source":"startup""#, None);
+    day.posts(2, "SessionEnd", r#","reason":"prompt_input_exit""#, None);
+    let waits = |day: &Day| {
+        let facts = day.hubbed.hub.facts_of(Day::session()).expect("it started");
+        (facts.waits, facts.end.is_some())
+    };
+    assert_eq!(waits(&day), (false, true), "the premise");
+    let folder = day.home.folder().join("spool").join("claude-code");
+    let file = folder.join("waits").join(format!("{}.log", Day::session()));
+    std::fs::create_dir_all(&file).expect("a folder in the place of its file");
+    let (kept, lines) = Waits::open(day.home.folder(), BOUNDS);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    day.hubbed.hub.go_by(&day.case.picture, kept);
+    assert_eq!(waits(&day), (true, true), "Hub::facts_of: {RULES}");
+}

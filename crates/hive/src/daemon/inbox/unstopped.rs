@@ -47,6 +47,7 @@ use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{Blobs, Entry, Projection as _, ReadError, Reader, Scope};
 use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::last::Mark;
 
 use super::{Around, Unwritten, Words, event, uninterrupted};
 
@@ -195,7 +196,7 @@ fn question(session: SessionId, asked: Asked, harness: Harness, on_windows: bool
 /// What the log says of a session that was stopped or interrupted.
 #[derive(Default)]
 pub struct Ends {
-    /// Whether Hive launched it.
+    /// Whether Hive launched it, or went on with it at somebody's word.
     launched: bool,
     /// The events of its stops, each with who asked for it.
     stops: Vec<(EventId, Asked)>,
@@ -243,6 +244,9 @@ impl Ends {
                     (ends.interrupts.iter_mut()).for_each(|(_, over)| {
                         over.get_or_insert(event.id);
                     });
+                }
+                if Mark::of(event) == Some(Mark::Hive) {
+                    ends.launched = true;
                 }
                 match &event.data {
                     Data::SessionInterrupted(_) => ends.interrupts.push((event.id, None)),

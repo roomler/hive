@@ -19,10 +19,13 @@ use hive_core::cost::Count;
 use hive_core::event::log::{LossAccepted, LossMark, LostRow};
 use hive_core::event::needs::Answered;
 use hive_core::event::permission::Requested;
+use hive_core::event::placement::{Chosen, Decided, Level};
+use hive_core::event::session::Started;
 use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, Event, EventFields, EventId, EventKey, KindName, Source};
 use hive_core::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
+use hive_core::placement::{DialSetting, Reason, Tier, TierSource};
 use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::blobs::clean::{Clean, Says};
@@ -1307,6 +1310,44 @@ fn launch_of(event: &Value, at: Timestamp) -> String {
     })
     .expect("an event");
     serde_json::to_string(&launched).expect("a text")
+}
+
+/// What the router decided at `level` for the launch of the session in which `event` stands.
+fn placed_of(event: &Value, at: Timestamp, level: Level) -> String {
+    let read = |what: &str| event[what].clone();
+    let start: Started = serde_json::from_value(read("data")).expect("the start of a session");
+    let node = serde_json::from_value(read("node")).expect("a node");
+    let chosen = Chosen {
+        harness: start.harness,
+        node,
+        workspace: start.workspace,
+        tier: Tier::Deep,
+        model: DialSetting::from_reported("sample-model").expect("a model"),
+        effort: None,
+        account: None,
+        reason: Reason {
+            harness: None,
+            tier: TierSource::Default {},
+            downgraded_from: None,
+            account: None,
+            node: None,
+            workspace: None,
+        },
+    };
+    let placed = Event::new(EventFields {
+        id: EventId::new(at, [10; RANDOM_BYTES]),
+        at,
+        node,
+        source: Source::Hive,
+        run: serde_json::from_value(read("run")).expect("a run"),
+        agent: serde_json::from_value(read("agent")).expect("an agent"),
+        session: serde_json::from_value(read("session")).expect("a session"),
+        turn: None,
+        actor: None,
+        data: Decided::by_the_router(chosen, level).into(),
+    })
+    .expect("an event");
+    serde_json::to_string(&placed).expect("a text")
 }
 
 /// The text `raised` of an item, behind the launch by Hive of the session in which it stands.
@@ -4283,6 +4324,7 @@ pub(crate) mod folders;
 mod launched;
 mod let_go;
 mod over;
+mod own;
 mod sent;
 mod served;
 mod streamed;

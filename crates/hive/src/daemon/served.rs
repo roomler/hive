@@ -239,6 +239,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::defined::moves::Moves;
+use super::hub::own::{Facts, Known};
 use super::hub::{Hub, NotWritten, Ready, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
@@ -1119,6 +1120,14 @@ pub trait Write: Send + Sync {
         None
     }
 
+    /// What the hub holds of `session`, and what the log holds of it, for whoever goes on with it
+    /// ([`super::hub::own`]). It waits for the writer. `None` where the log holds no start of it, and of a writer
+    /// that serves no hub.
+    fn stands(&self, session: SessionId) -> Option<(Facts, Known)> {
+        let _ = session;
+        None
+    }
+
     /// Says that a stop of the person was not carried out, and what the part found of the harness
     /// (`inbox/unstopped.rs`): the end of the session is taken back where the harness runs, and the person has an
     /// item about it. `still` is asked once more in the job, on the thread of the writer, whether that holds, and
@@ -1553,6 +1562,14 @@ where
         let is_kept = waiting.kept_now().is_kept();
         let says = says.lock().unwrap_or_else(PoisonError::into_inner);
         says.filter(|_| is_kept)
+    }
+
+    fn stands(&self, session: SessionId) -> Option<(Facts, Known)> {
+        with_the_turn(
+            &self.0,
+            |_| true,
+            |hub| hub.facts_of(session).zip(hub.known_of(session)),
+        )
     }
 
     fn not_stopped(&self, told: NotStopped, still: Still) -> Result<(), NotWritten> {
