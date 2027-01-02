@@ -15,7 +15,8 @@
 //! launched. A row that only told of the work of an agent holds nothing up.
 //!
 //! The person also talks with such a session: prompts and replies, a permission allowed and refused, a question
-//! answered in words, an interrupt and the stop. They do it with the command line, with the credential of a page
+//! answered in words, an interrupt and the stop. And the work of an agent goes on by their word in its next session,
+//! from a handoff and from a pack (`rotated`). They do it with the command line, with the credential of a page
 //! of the web UI over the API, and with the keys of `hive tui` in a pseudo-terminal ([`Terminal`]), whose form
 //! launches one as well. No browser runs here.
 //!
@@ -33,6 +34,8 @@
 
 #[path = "../src/daemon/launched/closed.rs"]
 mod closed;
+#[path = "launched_whole/rotated.rs"]
+mod rotated;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -55,6 +58,7 @@ use hive::daemon::launched::part::{KEPT, LAUNCHING, SESSIONS};
 use hive::daemon::launched::spawn::KeeperSpawn;
 use hive::daemon::paths::STEER_ON;
 use hive::daemon::sources::{SystemClock, SystemEntropy};
+use hive_claude::launch::rest::SAYS;
 use hive_claude::launch::rules;
 use hive_claude::launch::spawn::Spawn as _;
 use hive_claude::setup::LAUNCHED_VERSION;
@@ -224,6 +228,17 @@ impl Whole {
         std::fs::create_dir_all(&projects).expect("the folder of the transcripts");
         let projects = projects.to_str().expect("a path");
         whole.done(&["import", "transcripts", projects, "--no-wait"]);
+        whole
+    }
+
+    /// The same over the release of the harness whose stream says that a session rests. What an agent wrote is read by
+    /// that word.
+    fn that_rests(word: &str) -> Self {
+        let mut whole = Self::chats(word);
+        whole.stops();
+        SAYS[0].clone_into(&mut whole.version);
+        whole.kit.install(Some(SAYS[0])).expect("its version");
+        whole.starts();
         whole
     }
 
@@ -544,6 +559,7 @@ impl Whole {
             SUBMITTED => json!({ "prompt": prompt }),
             // As a session of 2.1.354 sent it.
             INTERRUPTED => json!({ "source": "user", "reason": "stop" }),
+            STOPPED => ended(),
             _ => json!({ "stop_hook_active": false }),
         };
         self.hooks(session, point, turn, more);
@@ -684,6 +700,14 @@ impl Whole {
         let id = line["uuid"].as_str();
         id.unwrap_or_else(|| panic!("the prompt has an id: {line}"))
             .to_owned()
+    }
+
+    /// The first prompt that `session` was given, whole.
+    fn brief(&self, session: &str) -> String {
+        let lines = self.stream(session);
+        let first = lines.iter().find(|line| line["type"] == "user");
+        let text = first.and_then(|line| line["message"]["content"].as_str());
+        text.expect("the brief of the session").to_owned()
     }
 
     /// Writes one whole message into the transcript of `session`, as Claude Code does: of the person where `by`
@@ -949,6 +973,14 @@ impl Whole {
         self.writes(session, "assistant", reply);
         self.fires(session, STOPPED, turn, "");
         self.within("the session waits", || self.state(session) == "idle");
+    }
+
+    /// Hive read how large the context of `session` is, from its conversation.
+    fn knows_its_size(&self, session: &str) {
+        self.within("the context of the session is known", || {
+            let view = self.asked(&format!("/v1/sessions/{session}"));
+            view.is_some_and(|view| view["item"]["context"]["tokens"].is_u64())
+        });
     }
 
     /// The session took `text`, the prompt of its turn `turn`, and says so.
@@ -2627,9 +2659,27 @@ fn request() -> Step {
     })
 }
 
+/// What the hook of the end of a turn says where nothing goes on in the session, as one of 2.1.354 sent it.
+fn ended() -> Value {
+    json!({ "stop_hook_active": false, "background_tasks": [], "session_crons": [] })
+}
+
 /// A turn of a chat: an answer, its end, and the wait for the next prompt.
 fn says() -> Vec<Step> {
     vec![request(), Step::Stop, Step::Await(Awaited::FollowUp)]
+}
+
+/// The same, with a hook that ran before the end of the turn: a stream that shows one tells of each, and the harness
+/// says by it that its session rests.
+fn rests(turn: usize) -> Vec<Step> {
+    let hook = |exit| Step::Hook {
+        id: format!("hook-{turn}"),
+        point: STOPPED.into(),
+        exit,
+    };
+    let mut steps = says();
+    steps.splice(1..1, [hook(None), hook(Some(0))]);
+    steps
 }
 
 /// A call that waits for the word of the person and then runs.

@@ -477,6 +477,7 @@ B32 = [
   "crates/hive/tests/launched.rs",
   "crates/hive/tests/launched/**",
   "crates/hive/tests/launched_whole.rs",
+  "crates/hive/tests/launched_whole/**",
   "crates/hive/tests/launched_wipe.rs",
   "crates/hive/tests/launch_hook.rs",
   "crates/hive-claude/tests/launch.rs",
