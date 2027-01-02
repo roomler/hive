@@ -19,8 +19,8 @@ use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{LEAST, MORE, question};
 use crate::cli::steer::switch::{
-    Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, SHOWN, Said, Switch, off,
-    on, turn,
+    Here, NO_DAEMON, NO_TERMINAL, NOT_ASKED, OLDER_BUILD, RUNS_UNKNOWN, RUNS_UNSAID, SHOWN, Said,
+    Switch, off, on, turn,
 };
 use crate::cli::words::{Asked, Call, engine};
 use crate::daemon::steered::OFF_NOT_WRITTEN;
@@ -448,7 +448,7 @@ fn what_is_in_the_way_of_steer_is_said_before_the_question() {
 fn a_turn_that_the_daemon_refuses_is_said_and_starts_nothing() {
     for (words, daemon, asked) in [
         ("on", Stub::never(), vec![READS, LOOKS, TURNS_ON, READS]),
-        ("off", Stub::on(), vec![READS, TURNS_OFF, READS]),
+        ("off", Stub::on(), vec![TURNS_OFF, READS]),
     ] {
         let daemon = Stub {
             refuses: true,
@@ -546,33 +546,31 @@ fn off_says_whether_steer_is_on_still_where_the_daemon_does_not_take_it() {
         said.1["message"] = json!(OFF_NOT_WRITTEN);
         Some(said)
     };
+    let unwritten_and_out = || {
+        let mut said = unwritten().expect("a problem");
+        said.1["message"] = json!(format!("{OFF_NOT_WRITTEN} {STILL_OUT}"));
+        Some(said)
+    };
     for (answers, says) in [
-        (vec![starts(), starts(), starts()], Some("take it as on")),
+        (vec![starts(), starts()], Some("take it as on")),
         (
-            vec![starts(), starts(), stands(true, true)],
+            vec![starts(), stands(true, true)],
             Some("Steer is still on."),
         ),
         (
-            vec![stands(true, true), starts(), starts()],
-            Some("take it as on"),
-        ),
-        (
-            vec![stands(true, true), failed(), stands(false, true)],
+            vec![failed(), stands(false, true)],
             Some("on again from its next start"),
         ),
+        (vec![failed(), stands(false, false)], None),
+        (vec![unwritten(), failed()], None),
+        (vec![unwritten_and_out(), failed()], None),
         (
-            vec![stands(true, true), failed(), stands(false, false)],
-            None,
-        ),
-        (vec![stands(true, true), unwritten(), failed()], None),
-        (vec![failed(), unwritten(), failed()], None),
-        (
-            vec![stands(true, true), unwritten(), stands(false, true)],
+            vec![unwritten(), stands(false, true)],
             Some("on again from its next start"),
         ),
         // A daemon of a later build, and one of an older build, which holds no such setting.
-        (vec![later(), later(), later()], Some("take it as on")),
-        (vec![not(404, "not_found"), not(404, "not_found")], None),
+        (vec![later(), later()], Some("take it as on")),
+        (vec![not(404, "not_found")], None),
     ] {
         let daemon = Answers(RefCell::new(answers.clone().into()));
         let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
@@ -596,46 +594,103 @@ fn off_says_whether_steer_is_on_still_where_the_daemon_does_not_take_it() {
     }
 }
 
-/// Off goes out also where the daemon does not say how steer stands, and names what it leaves behind then.
+/// Off is the brake: it is the first thing that the daemon is asked for, whatever runs and whatever the daemon knows, and
+/// what it leaves behind is named after it. The word `--yes` changes nothing.
 #[test]
-fn off_goes_out_where_the_daemon_does_not_say_how_steer_stands() {
-    struct Silent {
-        asked: RefCell<Vec<String>>,
-        launched: Vec<&'static str>,
-        known: bool,
-    }
-    impl Switch for Silent {
-        fn ask(&self, method: &str, path: &str) -> io::Result<Answered> {
-            let line = format!("{method} {path}");
-            self.asked.borrow_mut().push(line.clone());
-            if line == READS {
-                return Err(nothing());
-            }
-            let said = json!({
-                "holds": false, "next": false, "why": "off", "launched": self.launched,
-                "launched_known": self.known,
-            });
-            let body = said.to_string().into_bytes();
-            Ok(Answered { status: 200, body })
-        }
-
-        fn again(&self, _: &mut Call<'_, '_>) -> bool {
-            panic!("it is not started again")
-        }
-    }
+fn off_goes_out_before_anything_is_asked_and_names_what_it_leaves_behind() {
     for (launched, known) in [(vec![], true), (vec![SESSION], true), (vec![], false)] {
-        let daemon = Silent {
-            asked: RefCell::default(),
-            launched: launched.clone(),
-            known,
-        };
-        let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
-        assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
-        assert_eq!(*daemon.asked.borrow(), [READS, TURNS_OFF]);
-        assert_eq!(errors.contains(SESSION), !launched.is_empty(), "{errors}");
-        assert_eq!(errors.contains(RUNS_UNKNOWN), !known, "{errors}");
-        assert_eq!(errors.is_empty(), launched.is_empty() && known, "{errors}");
+        for words in [&["off"][..], &["off", "--yes"]] {
+            let daemon = Stub {
+                launched: launched.clone(),
+                known,
+                ..Stub::on()
+            };
+            let (code, output, errors) = at(&Desk::new(&[]), &daemon, words, true);
+            assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
+            assert_eq!(daemon.asked(), [TURNS_OFF]);
+            let is_named = errors.contains(SESSION) && errors.contains("hive steer stop --all");
+            assert_eq!(is_named, !launched.is_empty(), "{errors}");
+            assert_eq!(errors.contains(RUNS_UNKNOWN), !known, "{errors}");
+            assert_eq!(errors.is_empty(), launched.is_empty() && known, "{errors}");
+        }
     }
+}
+
+/// Where the turn is not answered in time, as with a log that hangs, the daemon is asked once after it, and what that
+/// says is left behind is named.
+#[test]
+fn off_that_the_log_does_not_hold_yet_names_what_it_leaves_behind() {
+    let mut unwritten = not(503, "busy").expect("a problem");
+    unwritten.1["message"] = json!(OFF_NOT_WRITTEN);
+    for holds in [false, true] {
+        let mut after = stands(holds, true).expect("how it stands");
+        after.1["launched"] = json!([SESSION]);
+        let daemon = Answers(RefCell::new(
+            vec![Some(unwritten.clone()), Some(after)].into(),
+        ));
+        let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
+        assert_eq!((code == Code::Done, output.as_str()), (false, ""));
+        assert!(errors.contains(OFF_NOT_WRITTEN), "{errors}");
+        assert_eq!(errors.contains(SESSION), !holds, "{errors}");
+    }
+}
+
+/// The daemon does not know which sessions it holds, does not come to say it in time, or says nothing at all: the person
+/// reads each as it is, after a turn that the log holds and after one that it does not hold yet. Where steer is on still,
+/// nothing is left behind.
+#[test]
+fn off_says_where_the_sessions_that_it_leaves_behind_are_not_known() {
+    let how = |holds, known, late| {
+        let mut said = stands(holds, holds).expect("how it stands");
+        said.1["launched_known"] = json!(known);
+        said.1["launched_late"] = json!(late);
+        Some(said)
+    };
+    let unwritten = || {
+        let mut said = not(503, "busy").expect("a problem");
+        said.1["message"] = json!(OFF_NOT_WRITTEN);
+        Some(said)
+    };
+    for (answers, says) in [
+        (vec![how(false, true, false)], None),
+        (vec![how(false, false, false)], Some(RUNS_UNKNOWN)),
+        (vec![how(false, false, true)], Some(RUNS_UNSAID)),
+        (vec![unwritten(), how(false, true, false)], None),
+        (
+            vec![unwritten(), how(false, false, false)],
+            Some(RUNS_UNKNOWN),
+        ),
+        (
+            vec![unwritten(), how(false, false, true)],
+            Some(RUNS_UNSAID),
+        ),
+        (vec![unwritten(), unwritten()], Some(RUNS_UNSAID)),
+        (vec![unwritten(), how(true, false, false)], None),
+    ] {
+        let daemon = Answers(RefCell::new(answers.clone().into()));
+        let (_, _, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
+        for words in [RUNS_UNKNOWN, RUNS_UNSAID] {
+            let is_said = errors.contains(words);
+            assert_eq!(is_said, says == Some(words), "{answers:?}: {errors}");
+        }
+    }
+    // Each says how those that run are ended, with steer off as well.
+    assert!(RUNS_UNKNOWN.contains("--session-id"));
+    assert!(RUNS_UNSAID.contains("hive steer stop --all"));
+}
+
+/// What the daemon says where an act hangs as steer is turned off (`daemon/steered.rs`, `still_out`).
+const STILL_OUT: &str = "One act was already on its way and may still arrive: 019af463.";
+
+/// The person who turns steer off reads what may still arrive in a session.
+#[test]
+fn off_says_what_may_still_arrive() {
+    let mut off = stands(false, false).expect("how it stands");
+    off.1["still_out"] = json!(STILL_OUT);
+    let daemon = Answers(RefCell::new(vec![Some(off)].into()));
+    let (code, output, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
+    let said = format!("Steer is off. {STILL_OUT}\n");
+    assert_eq!((code, output), (Code::Done, said), "{errors}");
 }
 
 /// Off asks nothing, on a terminal and in a script.
@@ -649,46 +704,14 @@ fn off_asks_nothing() {
             (Code::Done, "Steer is off.\n"),
             "{errors}"
         );
-        assert_eq!(daemon.asked(), [READS, TURNS_OFF]);
+        assert_eq!(daemon.asked(), [TURNS_OFF]);
         assert_eq!(errors, "");
     }
 }
 
-/// A session that Hive launched has no terminal, so steer off leaves it alone with its questions.
+/// Only the turn off says that the daemon does not know what it holds: one may run that no list names.
 #[test]
-fn off_names_the_sessions_that_it_would_leave_behind() {
-    let daemon = || Stub {
-        launched: vec![SESSION],
-        ..Stub::on()
-    };
-    let named = daemon();
-    let (code, _, errors) = at(&Desk::new(&[]), &named, &["off"], true);
-    assert_eq!(code, Code::Failed);
-    assert!(
-        errors.contains(SESSION) && errors.contains("hive steer stop"),
-        "{errors}"
-    );
-    assert_eq!(named.asked(), [READS]);
-    let all_the_same = daemon();
-    let (code, _, errors) = at(&Desk::new(&[]), &all_the_same, &["off", "--yes"], true);
-    assert_eq!(code, Code::Done, "{errors}");
-    assert_eq!(all_the_same.asked(), [READS, TURNS_OFF]);
-}
-
-/// Where the daemon does not know what it holds, off goes through and says so: one may run that no list names.
-#[test]
-fn off_says_where_the_daemon_does_not_know_what_runs() {
-    for (launched, words) in [(vec![], &["off"][..]), (vec![SESSION], &["off", "--yes"])] {
-        let daemon = Stub {
-            launched,
-            known: false,
-            ..Stub::on()
-        };
-        let (code, output, errors) = at(&Desk::new(&[]), &daemon, words, true);
-        assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
-        assert!(errors.contains(RUNS_UNKNOWN), "{errors}");
-        assert_eq!(daemon.asked(), [READS, TURNS_OFF]);
-    }
+fn on_says_nothing_of_what_the_daemon_does_not_know() {
     // With steer on each of them is reached, so on does not say it.
     let turned_on = Stub {
         known: false,
@@ -702,21 +725,6 @@ fn off_says_where_the_daemon_does_not_know_what_runs() {
     let older: Said = serde_json::from_value(older).expect("an older answer reads");
     assert_eq!(older.unknown(), Some(OLDER_BUILD));
     assert!(OLDER_BUILD.contains("hive daemon restart"));
-    // Off is off already, and off that waits for --yes, whose list is not whole.
-    for (launched, holds, stands) in [
-        (vec![], Stub::never(), Code::Done),
-        (vec![SESSION], Stub::on(), Code::Failed),
-    ] {
-        let daemon = Stub {
-            launched,
-            known: false,
-            ..holds
-        };
-        let (code, _, errors) = at(&Desk::new(&[]), &daemon, &["off"], true);
-        assert_eq!(code, stands, "{errors}");
-        assert!(errors.contains(RUNS_UNKNOWN), "{errors}");
-        assert_eq!(daemon.asked(), [READS]);
-    }
 }
 
 /// Off is recorded where steer reads as off for another reason, since the home may go back to where it
@@ -726,16 +734,20 @@ fn off_is_recorded_where_steer_was_on_at_another_place() {
     let daemon = Stub::new(false, false, Some("elsewhere"));
     let (code, output, _) = at(&Desk::new(&[]), &daemon, &["off"], true);
     assert_eq!((code, output.as_str()), (Code::Done, "Steer is off.\n"));
-    assert_eq!(daemon.asked(), [READS, TURNS_OFF]);
+    assert_eq!(daemon.asked(), [TURNS_OFF]);
 }
 
+/// On is not asked for again. Off goes out all the same, and the daemon writes nothing where the log says so already
+/// (`daemon/steered.rs`, `turn`).
 #[test]
 fn a_setting_that_stands_so_already_is_left_as_it_is() {
-    for (words, daemon) in [("on", Stub::on()), ("off", Stub::never())] {
+    for (words, daemon, says, asked) in [
+        ("on", Stub::on(), "Steer is on already.\n", READS),
+        ("off", Stub::never(), "Steer is off.\n", TURNS_OFF),
+    ] {
         let (code, output, errors) = at(&Desk::new(&[]), &daemon, &[words], true);
-        assert_eq!(code, Code::Done, "{errors}");
-        assert_eq!(output, format!("Steer is {words} already.\n"));
-        assert_eq!(daemon.asked(), [READS]);
+        assert_eq!((code, output.as_str()), (Code::Done, says), "{errors}");
+        assert_eq!(daemon.asked(), [asked]);
     }
     // It was turned on, and the start that would hold it never came: the yes was given then.
     let waits = Stub::new(false, true, None);
@@ -790,10 +802,27 @@ fn a_daemon_that_does_not_know_the_setting_is_said() {
     assert_eq!((code == Code::Done, output.as_str()), (false, ""));
 }
 
+/// A script reads what the person reads: how steer stands, and after a turn off the sessions that may run on, whether the
+/// daemon knows them all, and what may still arrive.
 #[test]
-fn json_says_what_the_daemon_holds() {
-    let daemon = Stub::on();
-    let (_, output, _) = at(&Desk::new(&[]), &daemon, &["off", "--json"], true);
-    let printed: Value = serde_json::from_str(&output).expect("JSON");
-    assert_eq!(printed, json!({"on": false}));
+fn json_says_what_the_daemon_holds_and_what_off_leaves_behind() {
+    let prints = |daemon: &dyn Switch, word: &str| -> Value {
+        let (code, output, errors) = at(&Desk::new(&[]), daemon, &[word, "--json"], true);
+        assert_eq!(code, Code::Done, "{errors}");
+        serde_json::from_str(&output).expect("JSON")
+    };
+    assert_eq!(prints(&Stub::on(), "on"), json!({"on": true}));
+    for known in [true, false] {
+        for out in [json!(null), json!(STILL_OUT)] {
+            let mut off = stands(false, false).expect("how it stands");
+            off.1["launched"] = json!([SESSION]);
+            off.1["launched_known"] = json!(known);
+            off.1["still_out"] = out.clone();
+            let daemon = Answers(RefCell::new(vec![Some(off)].into()));
+            assert_eq!(
+                prints(&daemon, "off"),
+                json!({"on": false, "launched": [SESSION], "launched_known": known, "still_out": out})
+            );
+        }
+    }
 }

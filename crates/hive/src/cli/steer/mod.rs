@@ -104,13 +104,14 @@ pub const YES: Word = Word {
     about: "Stops without asking once more.",
 };
 
-/// The word that turns steer off beside sessions that Hive launched and that have no end.
+/// A word that the turn off takes and does not need: it let the turn go beside sessions that Hive launched and that have
+/// no end, before the turn went out first. A script that gives it is not to fail at the brake.
 pub const LEAVES: Word = Word {
     name: "--yes",
     value: Value::Flag,
     many: false,
     required: false,
-    about: "Also while a session that Hive launched has no end.",
+    about: "Changes nothing: off asks no question. Taken for scripts that give it.",
 };
 
 /// `hive steer on`.
