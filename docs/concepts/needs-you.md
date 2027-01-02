@@ -208,7 +208,7 @@ An answer to a permission is recorded first and given to the session after that.
 - **That nobody was given an answer is said only where the daemon knows it.** After a start it knows how far an answer came only where it gives the answer again. Of one that a daemon before it may have given it says nothing once the request waits no longer: the call may have run on that answer. While the request waits it says of a yes whose standing rule stands no more, or whose item it reads no call from, that the session may have it. Where the person changed an answer, the newer one says what became of the older one.
 - **An answer that may not have arrived keeps its item in the list** while its request waits, since the session waits on. The person may give another answer in its place for as long, and only the newest is given. Where the call that waits is not the one that the item showed, only a refusal goes in. Where the session had the first one, or has it by then, that one stands, and the newer one says so. The person may also put such an item aside, as one that nobody answered. The last answer of the person counts, also where the clock of the machine was set back in between.
 
-Only a session that Hive launched can be given an answer. For any other the person attaches to its terminal.
+Only a session whose last process is one of Hive can be given an answer: one that Hive launched, or with which it goes on at the person's word, until the person takes it back into a terminal. For any other the person attaches to its terminal. Where Hive goes on with a session, nothing ran it before, so whatever it asked until then has ended: the item goes, and the session asks again where it needs to.
 
 ### Whose an answer is
 

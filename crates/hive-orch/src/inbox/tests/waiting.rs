@@ -1,9 +1,10 @@
-//! The index of what waits gives the answers of the walk over every item: generated logs that mix
-//! requests with and without the harness's id, calls, decisions, turns, ends of sessions, raises,
-//! answers, expiries, withdrawals and deferrals are read through the index and through the walk
-//! that the inbox made before it, and both give the same items that wait, the same requests that
-//! wait for an item, the same raises, the same things due, the same next deadline, the same answered
-//! permissions whose request waits still, and the same items about a limit.
+//! The index of what waits gives the answers of the walk over every item: generated logs that mix requests with and
+//! without the harness's id, calls, decisions, turns, ends of sessions, raises, answers, expiries, withdrawals and
+//! deferrals are read through the index and through the walk that the inbox made before it, and both give the same
+//! items that wait, the same requests that wait for an item or for another one, the same raises, the same things due,
+//! the same next deadline, the same answered permissions whose request waits still, and the same items about a limit.
+
+use std::collections::BTreeSet;
 
 use hive_core::event::EventId;
 use hive_core::needs::NeedsYouKind;
@@ -14,6 +15,7 @@ use super::super::due::{Due, cause, due, next};
 use super::super::item::{Entry, Outcome, State};
 use super::super::record::Inbox;
 use super::super::source::{done, permissions};
+use super::gone_on::{goes_on_in, taken_up};
 use super::*;
 
 /// A generator of numbers that is the same on every run: no randomness of the system.
@@ -45,12 +47,24 @@ fn session_of(turn: u8) -> u8 {
     (turn - 1) % SESSIONS + 1
 }
 
+/// An item that is due to be withdrawn in the minute `minute`, by its number, with the event that took its cause away.
+fn gone(log: &[String], minute: i64) -> Option<(u8, EventId)> {
+    let due = due(&inbox_of(log), at(minute)).into_iter();
+    let mut gone = due.filter_map(|due| match due {
+        Due::Withdraw { item: id, cause } => Some(((1..=ITEMS).find(|n| item(*n) == id)?, cause)),
+        Due::Expire { .. } => None,
+    });
+    gone.next()
+}
+
 /// A log of `events` events of every kind that the inbox reads, one a minute, with the ids of
 /// its requests and of its events.
 fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
     let mut draw = Draws(seed);
     let (mut log, mut requests, mut causes) = (Vec::new(), Vec::new(), Vec::new());
-    let mut seen = std::collections::BTreeSet::new();
+    // The session that ended last.
+    let mut ended = 1;
+    let mut seen = BTreeSet::new();
     let calls = ["c1", "c2", "c3", "c4", "c5", "c6"];
     let tools = ["Bash", "Read"];
     for minute in 1..=events {
@@ -62,7 +76,7 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
         } else {
             Some(draw.of(&calls))
         };
-        let text = match draw.below(16) {
+        let text = match draw.below(18) {
             0 => turn_started(minute, (s, t)),
             1 | 2 => called(minute, 1, (s, t), call, draw.of(&tools)),
             3 | 4 => {
@@ -101,18 +115,19 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
             ),
             11 => expired(minute, n),
             12 => {
-                let cause = causes.last().copied().unwrap_or_else(|| event_id(0, 1));
+                let any = causes.last().copied().unwrap_or_else(|| event_id(0, 1));
+                let (n, cause) = gone(&log, minute).unwrap_or((n, any));
                 withdrawn(minute, n, cause)
             }
             13 => deferred(minute, n, minute + 10, 1),
             14 => turn_ended(minute, (s, t)),
-            _ => {
-                if draw.below(3) == 0 {
-                    session_ended(minute, s)
-                } else {
-                    launched(minute, s)
-                }
-            }
+            _ => match draw.below(6) {
+                0 => session_ended(minute, s),
+                1 => launched(minute, s),
+                2 => taken_up(minute, 240, s),
+                3 => goes_on_in(s, minute, 240, &person()),
+                _ => goes_on_in(ended, minute, 240, &Value::Null),
+            },
         };
         // An id derived from the harness's id of a call comes once: a second is a turn that starts.
         let id: EventId =
@@ -125,6 +140,9 @@ fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
         };
         if text.contains(r#""kind":"permission.requested""#) {
             requests.push(id);
+        }
+        if text.contains(r#""kind":"session.ended""#) {
+            ended = s;
         }
         let id: Value = serde_json::from_str::<Value>(&text).unwrap()["id"].clone();
         causes.push(serde_json::from_value(id).unwrap());
@@ -140,12 +158,32 @@ fn waiting_walked(inbox: &Inbox) -> Vec<Entry> {
     entries
 }
 
-/// The requests that no item is about and that wait, as the walk over every request gave them.
-fn unasked_walked(inbox: &Inbox, requests: &[EventId]) -> Vec<EventId> {
+/// The requests that no item is about, but one that went with an end of the session in `log`, and that wait, as the
+/// walk over every request gave them.
+fn unasked_walked(inbox: &Inbox, requests: &[EventId], log: &[String]) -> Vec<EventId> {
+    let ends: BTreeSet<(EventId, SessionId)> = (log.iter())
+        .map(|text| serde_json::from_str::<Value>(text).expect("JSON"))
+        .filter(|event| event["kind"] == "session.ended")
+        .map(|event| {
+            let id = serde_json::from_value(event["id"].clone()).expect("an id");
+            (
+                id,
+                serde_json::from_value(event["session"].clone()).expect("a session"),
+            )
+        })
+        .collect();
+    let went = |item: &NeedsYouId, session: SessionId| match inbox.entry(*item).map(|of| of.state())
+    {
+        Some(State::Withdrawn { cause, .. }) => ends.contains(&(cause, session)),
+        _ => false,
+    };
     let mut unasked: Vec<(Timestamp, EventId)> = requests
         .iter()
         .filter_map(|id| inbox.request(*id))
-        .filter(|request| inbox.items_about(request.event).is_empty())
+        .filter(|request| {
+            let items = inbox.items_about(request.event);
+            items.iter().all(|item| went(item, request.session))
+        })
         .filter(|request| inbox.outcome(request.event) == Outcome::Pending)
         .filter(|request| inbox.on_stream(request.event) || !inbox.launched(request.session))
         .map(|request| (request.at, request.event))
@@ -230,7 +268,7 @@ fn done_walked(inbox: &Inbox, idles: &Idles) -> Vec<Option<hive_core::id::Sessio
 /// log: equal, over logs of many seeds and of each length up to the whole.
 #[test]
 fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
-    let mut waited = (0, 0, 0, 0, 0, 0);
+    let (mut waited, mut again) = ((0, 0, 0, 0, 0, 0), 0);
     for seed in 0..80 {
         let (log, requests) = generated(seed, 160);
         for length in [20, 60, 100, 160] {
@@ -256,7 +294,7 @@ fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
             let unasked: Vec<EventId> = inbox.unasked().iter().map(|asked| asked.event).collect();
             assert_eq!(
                 unasked,
-                unasked_walked(&inbox, &requests),
+                unasked_walked(&inbox, &requests, &log[..length]),
                 "seed {seed}, {length} events"
             );
             assert_eq!(
@@ -298,6 +336,8 @@ fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
             waited.3 += due(&inbox, at(170)).len();
             waited.4 += answered.len();
             waited.5 += limits.len();
+            let went = |request: &&EventId| !inbox.items_about(**request).is_empty();
+            again += unasked.iter().filter(went).count();
         }
     }
     // The logs hold every case: items that wait and that closed, requests that wait, things due,
@@ -307,6 +347,10 @@ fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
         "{waited:?}"
     );
     assert!(waited.4 > 20 && waited.5 > 100, "{waited:?}");
+    assert!(
+        again > 0,
+        "a request whose item went with an end that was taken back"
+    );
 }
 
 /// An item about a limit stands once among those, by its earliest raise, also where that comes after a later

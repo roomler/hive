@@ -16,14 +16,13 @@
 //! call never answers it: not the `allow` that an adapter writes for a call that ran without
 //! asking, and not the decision of a call made beside it. A doubt leaves the person asked.
 //!
-//! In a session that Hive launched the harness asks twice for one permission: on the stream of the
-//! session, by the id of the call, and through its hook, which names none and which the adapter may
-//! key by another call of the same tool. The answer goes to the request of the stream alone. So there
-//! only a request of the stream asks for an item, and only what the stream says of it is what it asks:
-//! an item never shows one call and answers another. Where the hook keyed its request by the call that
-//! the stream asks for, the two are one event, and the store holds the stream's. The launch is in the
-//! log before the harness of the session starts, so no request of it is read as one of a session that
-//! the person started.
+//! In a session whose process Hive holds ([`Inbox::launched`]) the harness asks twice for one permission: on the
+//! stream of the session, by the id of the call, and through its hook, which names none and which the adapter may key
+//! by another call of the same tool. The answer goes to the request of the stream alone. So there only a request of
+//! the stream asks for an item, and only what the stream says of it is what it asks: an item never shows one call and
+//! answers another. Where the hook keyed its request by the call that the stream asks for, the two are one event, and
+//! the store holds the stream's. The launch is in the log before the harness of the session starts, so no request of
+//! it is read as one of a session that the person started.
 //!
 //! What the sanitizer found is kept for as long as the session that it was found in, and an item about it
 //! is raised once ([`super::exposed`]).
@@ -31,13 +30,17 @@
 //! The confirmations of the standing rules sit at the installation and in no group, so the fold leaves
 //! them ([`Confirmations`]).
 //!
-//! A request that nobody decided ends with the first of these at its time or after it
-//! ([`Inbox::ended`]): an end of its turn, where the agent that asks is the one whose turn it is; the
-//! end of that agent, where it is a worker inside the session; and an end of its session. A worker names
-//! the turn that launched it and goes on after that turn, so the end of the turn says nothing of what the
-//! worker asks. A turn can end more than once, where a hook of the person keeps the agent going, and so
-//! can a session, which goes on under its id. So an end before the request ends nothing of it. Where the
-//! harness reports no end of a worker, its request waits until the session ends.
+//! A request that nobody decided ends with the first of these at its time or after it ([`Inbox::ended`]): an end of
+//! its turn, where the agent that asks is the one whose turn it is; the end of that agent, where it is a worker
+//! inside the session; and an end of its session. The record of Hive that it goes on with a session is such an end
+//! too: nothing ran the session then, so whoever asked before it is gone, also where the log holds no end, as of a
+//! terminal that was closed while the question stood. An end of the session ends nothing of what the stream of Hive's
+//! process asked, once Hive recorded that this process runs on: the end was that of another process, or of a stop
+//! that was not carried out, and the harness waits for its answer. Where the item went with that end, another one is
+//! raised about the same request. A worker names the turn that launched it and goes on after that turn, so the end of
+//! the turn says nothing of what the worker asks. A turn can end more than once, where a hook of the person keeps the
+//! agent going, and so can a session, which goes on under its id. So an end before the request ends nothing of it.
+//! Where the harness reports no end of a worker, its request waits until the session ends.
 //!
 //! What waits is indexed, so that the hook pairs a request and the tick looks for what falls due
 //! over what stands, never over every item ever raised: the items that wait, by their numbers, the
@@ -95,6 +98,7 @@ use hive_core::needs::{Answer, NeedsYouId, NeedsYouKind, RaisedItem};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
 use hive_store::log::fold::{Before, Group, Key as GroupKey, Parted};
+use hive_store::projections::tree::last::{Last, Mark};
 use uuid::Uuid;
 
 use super::confirm::given::{Confirmation, Confirmations, Counts};
@@ -310,7 +314,8 @@ pub struct Inbox {
     answered: BTreeSet<(Timestamp, NeedsYouId)>,
     /// The items about a limit, in the order of their numbers.
     limits: BTreeSet<(Timestamp, NeedsYouId)>,
-    /// The requests that no item is about and that have not ended, by time and then by id.
+    /// The requests that no item is about, but one that went with an end of the session, and that have not ended, by
+    /// time and then by id.
     open: BTreeSet<(Timestamp, EventId)>,
     /// What it holds of each session.
     of_session: BTreeMap<SessionId, OfSession>,
@@ -333,7 +338,8 @@ pub struct Inbox {
     /// The ends of each worker inside a session, each with the run at which it stands: with that run it comes
     /// again from the log.
     workers_ended: BTreeMap<AgentId, BTreeMap<Key, Option<RunId>>>,
-    sessions_resumed: BTreeMap<SessionId, BTreeSet<Key>>,
+    /// The resumes of each session, each with what it says of whose process took the session up.
+    sessions_resumed: BTreeMap<SessionId, BTreeMap<Key, Option<Mark>>>,
     sessions_ended: BTreeMap<SessionId, BTreeSet<Key>>,
     launched: BTreeSet<SessionId>,
     confirmations: Confirmations,
@@ -531,29 +537,62 @@ impl Inbox {
             };
             ends.find(of_it).map(|(&key, _)| key)
         });
-        let first = |ends: &BTreeSet<Key>| ends.iter().find(|(at, _)| *at >= asked.at).copied();
         let worker = asked.agent.and_then(|agent| {
             let mut ends = self.workers_ended.get(&agent)?.keys();
             ends.find(|(at, _)| *at >= asked.at).copied()
         });
-        let session = self.sessions_ended.get(&asked.session);
-        turn.into_iter()
-            .chain(worker)
-            .chain(session.and_then(first))
-            .min()
+        let gone = self.gone(asked.session).filter(|(at, _)| *at >= asked.at);
+        let session = if self.on_stream(asked.event) {
+            self.stands(asked.session, gone)
+        } else {
+            { gone }.next()
+        };
+        turn.into_iter().chain(worker).chain(session).min()
     }
 
-    /// The end of a session for what was raised at it at `raised`: its earliest end that the session did
-    /// not go on after until then. It went on where it was resumed or started a turn: a harness may report
-    /// no resume of a session that it goes on in, as after an end that another harness of it reported.
+    /// The first of `gone`, what says that whoever asked in the session is gone, in the order of time, that Hive did
+    /// not take back: it recorded after none of them that the process which it holds runs on. Once it started another
+    /// process, the one before that stays gone.
+    fn stands(&self, session: SessionId, gone: impl Iterator<Item = Key>) -> Option<Key> {
+        let resumed = self.sessions_resumed.get(&session);
+        let marks = || resumed.into_iter().flatten();
+        let mut first = None;
+        for key in gone {
+            first.get_or_insert(key);
+            if marks().any(|(at, mark)| *at == key && *mark == Some(Mark::Hive)) {
+                break;
+            }
+            let until_hives = marks()
+                .filter(|(at, _)| **at > key)
+                .take_while(|(_, mark)| **mark != Some(Mark::Hive));
+            if { until_hives }.any(|(_, mark)| *mark == Some(Mark::RanOn)) {
+                first = None;
+            }
+        }
+        first
+    }
+
+    /// What says that whoever asked in the session before it is gone, in the order of time: each end of the session, and
+    /// each record of Hive that it goes on with it.
+    fn gone(&self, session: SessionId) -> impl Iterator<Item = Key> {
+        let ends = self.sessions_ended.get(&session).into_iter().flatten();
+        let resumed = self.sessions_resumed.get(&session).into_iter().flatten();
+        let goes_on = resumed.filter(|(_, mark)| **mark == Some(Mark::Hive));
+        let gone: BTreeSet<Key> = ends.chain(goes_on.map(|(key, _)| key)).copied().collect();
+        gone.into_iter()
+    }
+
+    /// The end of a session for what was raised at it at `raised`: the earliest of its ends and of the records of
+    /// Hive that it goes on with it, that the session did not go on after until then. It went on where it was resumed
+    /// or started a turn: a harness may report no resume of a session that it goes on in, as after an end that
+    /// another harness of it reported.
     pub fn session_ended(&self, session: SessionId, raised: Timestamp) -> Option<Key> {
-        let went_on = [&self.sessions_resumed, &self.turns_started];
-        let last = (went_on.iter())
-            .filter_map(|of| of.get(&session)?.iter().rfind(|(at, _)| *at <= raised))
-            .max();
-        let mut ends = self.sessions_ended.get(&session)?.iter();
-        ends.find(|end| last.is_none_or(|last| *end > last))
-            .copied()
+        let until = |key: &&Key| key.0 <= raised;
+        let resumed = self.sessions_resumed.get(&session);
+        let resumed = resumed.and_then(|of| of.keys().rfind(until));
+        let turned = self.turns_started.get(&session);
+        let last = resumed.max(turned.and_then(|of| of.iter().rfind(until)));
+        (self.gone(session)).find(|end| last.is_none_or(|last| end > last))
     }
 
     /// The earliest start of a turn of a session after a time.
@@ -573,9 +612,9 @@ impl Inbox {
             .unwrap_or_default()
     }
 
-    /// The requests that no item is about yet, that the harness has not decided and that have not
-    /// ended, in the order of time and then of id: what [`super::source::permissions`] raises items
-    /// for. In a session that Hive launched, those of its stream alone, as the module says.
+    /// The requests that no item is about yet, or one that went with an end that Hive took back, that the harness has
+    /// not decided and that have not ended, in the order of time and then of id: what [`super::source::permissions`]
+    /// raises items for. In a session that Hive launched, those of its stream alone, as the module says.
     pub fn unasked(&self) -> Vec<&Request> {
         self.open
             .iter()
@@ -590,9 +629,26 @@ impl Inbox {
         self.streamed.contains(&request)
     }
 
-    /// Whether Hive launched the session, so that the adapter's steer commands reach it.
+    /// Whether the adapter's steer commands reach the session: Hive launched it, or goes on with it at somebody's word
+    /// and its process is the last one on it, by the one rule that the run tree asks as well
+    /// ([`Last::is_hives`]).
     pub fn launched(&self, session: SessionId) -> bool {
-        self.launched.contains(&session)
+        self.launched.contains(&session) || self.is_gone_on_with(session)
+    }
+
+    /// Whether the last process on a session that the person started is one of Hive.
+    fn is_gone_on_with(&self, session: SessionId) -> bool {
+        let Some(resumed) = self.sessions_resumed.get(&session) else {
+            return false;
+        };
+        let mut last = Last::default();
+        for ((at, id), mark) in resumed {
+            (mark.iter()).for_each(|mark| last.take(*mark, *at, *id));
+        }
+        for (at, id) in self.sessions_ended.get(&session).into_iter().flatten() {
+            last.take(Mark::End, *at, *id);
+        }
+        last.is_hives()
     }
 
     /// Takes in one event that it reads.
@@ -674,7 +730,7 @@ impl Inbox {
                     if let Some(before) = self.requests.insert(event.id, asked) {
                         self.open.remove(&(before.at, before.event));
                     }
-                    if !ended && !self.asked_by.contains_key(&event.id) {
+                    if !ended && !self.is_asked_about(event.id, session) {
                         self.open.insert(key);
                     }
                     for item in self.items_about(event.id) {
@@ -756,8 +812,14 @@ impl Inbox {
             Data::SessionResumed(_) => {
                 if let Some(session) = event.session {
                     self.of_session.entry(session).or_default();
+                    let mark = Mark::of(event);
                     let resumed = self.sessions_resumed.entry(session).or_default();
-                    resumed.insert(key);
+                    resumed.insert(key, mark);
+                    match mark {
+                        Some(Mark::Hive) => self.close(|asked| asked.session == session),
+                        Some(Mark::RanOn) => self.reopen(|asked| asked.session == session),
+                        _ => {}
+                    }
                 }
             }
             Data::SessionEnded(_) => {
@@ -788,7 +850,9 @@ impl Inbox {
     /// about them, and the items about them among those that were answered, where an answer stands.
     fn reopen(&mut self, of: impl Fn(&Request) -> bool) {
         let stands = |asked: &&Request| {
-            of(asked) && !self.asked_by.contains_key(&asked.event) && self.ended(asked).is_none()
+            of(asked)
+                && !self.is_asked_about(asked.event, asked.session)
+                && self.ended(asked).is_none()
         };
         let stand: Vec<_> = (self.requests.values().filter(stands))
             .map(|asked| (asked.at, asked.event))
@@ -802,13 +866,51 @@ impl Inbox {
         }
     }
 
+    /// Whether an item is about the request `request` of the session `session`, other than one that went with an end
+    /// of that session. One that is forgotten counts, since nothing says any more what became of it.
+    fn is_asked_about(&self, request: EventId, session: SessionId) -> bool {
+        let Some(items) = self.asked_by.get(&request) else {
+            return false;
+        };
+        let went = |item: &NeedsYouId| {
+            let entry = self.items.get(item).and_then(Parts::entry);
+            let ends = || self.sessions_ended.get(&session).into_iter().flatten();
+            entry.is_some_and(|entry| match entry.state() {
+                State::Withdrawn { cause, .. } => ends().any(|(_, end)| *end == cause),
+                _ => false,
+            })
+        };
+        items.is_empty() || !items.iter().all(went)
+    }
+
+    /// Puts each request that the item `item` is about among those that stand open, or takes it out, as the items
+    /// about it and its end say.
+    fn reask(&mut self, item: NeedsYouId) {
+        let raises = self.items.get(&item).into_iter();
+        let raises = raises.flat_map(|parts| parts.raises.values());
+        let about: BTreeSet<EventId> = raises
+            .filter_map(|raise| match raise.item.kind {
+                NeedsYouKind::Permission { request } => Some(request),
+                _ => None,
+            })
+            .collect();
+        for asked in about
+            .iter()
+            .filter_map(|request| self.requests.get(request))
+        {
+            let key = (asked.at, asked.event);
+            if self.is_asked_about(asked.event, asked.session) || self.ended(asked).is_some() {
+                self.open.remove(&key);
+            } else {
+                self.open.insert(key);
+            }
+        }
+    }
+
     /// Takes in a raise: the earliest raise of an item decides its number.
     fn raise(&mut self, key: Key, event: &Event, item: &RaisedItem) {
         if let NeedsYouKind::Permission { request } = &item.kind {
             self.asked_by.entry(*request).or_default().insert(item.id);
-            if let Some(asked) = self.requests.get(request) {
-                self.open.remove(&(asked.at, asked.event));
-            }
             if let Some(session) = event.session {
                 self.of_session
                     .entry(session)
@@ -886,7 +988,11 @@ impl Inbox {
                 }
             }
             Data::SessionResumed(_) => {
-                keys = (event.session).and_then(|session| self.sessions_resumed.get_mut(&session));
+                let of =
+                    (event.session).and_then(|session| self.sessions_resumed.get_mut(&session));
+                if let Some(resumed) = of {
+                    resumed.retain(|(_, held), _| *held != event.id);
+                }
             }
             Data::SessionEnded(_) => {
                 keys = (event.session).and_then(|session| self.sessions_ended.get_mut(&session));
@@ -913,7 +1019,12 @@ impl Inbox {
         match &event.data {
             Data::TurnEnded(_) => self.reopen(|asked| event.turn == Some(asked.turn)),
             Data::AgentFinished(_) => self.reopen(|asked| event.agent == asked.agent),
-            Data::SessionEnded(_) => self.reopen(|asked| event.session == Some(asked.session)),
+            Data::SessionEnded(_) | Data::SessionResumed(_) => {
+                let of = |asked: &Request| event.session == Some(asked.session);
+                // An end that was taken back before stands again, where the record of that says something else now.
+                self.close(of);
+                self.reopen(of);
+            }
             _ => {}
         }
         true
@@ -1060,6 +1171,7 @@ impl Inbox {
         } else {
             self.limits.remove(&(at, item));
         }
+        self.reask(item);
     }
 
     /// Says to the secrets that were found whether an event raised the item that is about one.

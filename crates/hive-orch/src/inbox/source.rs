@@ -143,15 +143,18 @@ fn worded(options: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// An item for each request that waits and has none, in the order of the requests.
+/// An item for each request that waits and has none, in the order of the requests. One that had an item, which went
+/// with an end that Hive took back, gets another one: the first stays closed.
 pub fn permissions(inbox: &Inbox) -> Vec<Raise> {
     inbox
         .unasked()
         .into_iter()
         .map(|request| Raise {
-            id: request.harness_id.as_ref().map_or(Id::Made, |call| {
-                Id::Derived(NeedsYouId::derived(request.session, call))
-            }),
+            id: (request.harness_id.as_ref())
+                .filter(|_| inbox.items_about(request.event).is_empty())
+                .map_or(Id::Made, |call| {
+                    Id::Derived(NeedsYouId::derived(request.session, call))
+                }),
             kind: NeedsYouKind::Permission {
                 request: request.event,
             },

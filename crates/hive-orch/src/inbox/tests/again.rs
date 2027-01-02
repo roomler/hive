@@ -25,6 +25,8 @@ use super::confirmed::{confirmed, elsewhere, lapsed, own, taken_out};
 use super::ends::{finished, of_worker, resumed};
 use super::exposed::{HANDLE, caught, handle, in_a_result, passed, raised_for};
 use super::fold::{answered_at, ended, started};
+use super::gone_on::goes_on;
+use super::streamed::by_stream;
 use super::*;
 use crate::inbox::confirm::given;
 use crate::inbox::record::READS;
@@ -207,12 +209,12 @@ fn followers(named: bool) -> Followers {
     followers
 }
 
-/// The log of the tests: the life of two runs, with the log of the order of arrival over their
-/// sessions, an item that both sessions raise, answered in one of them, in the other and at the
-/// installation, and an item of the installation about a request of the first session. In the second
-/// session its own agent and a worker each ask what nobody decides, before the worker ends and the session
-/// goes on and ends. At the end the person confirms the standing rules twice on this node, with a lapse from
-/// the first time, and once on another one.
+/// The log of the tests: the life of two runs, with the log of the order of arrival over their sessions, an item that
+/// both sessions raise, answered in one of them, in the other and at the installation, and an item of the
+/// installation about a request of the first session. In the second session its own agent and a worker each ask what
+/// nobody decides, before the worker ends and the session goes on and ends. Hive goes on with the first session once
+/// more, its process asks, and an end is taken back. At the end the person confirms the standing rules twice on this
+/// node, with a lapse from the first time, and once on another one.
 fn events() -> Vec<Value> {
     let mut texts = started(0, 1);
     texts.extend(started(0, 2));
@@ -240,6 +242,13 @@ fn events() -> Vec<Value> {
     texts.push(caught((10, 73), (2, 3), &ran, "replaced", &secret));
     texts.push(turn_ended(11, (2, 3)));
     texts.push(resumed(11, 2));
+    // Hive goes on with the first session, so the request in it that nobody decided has ended.
+    texts.push(goes_on(12, 90, &person()));
+    // Its process asks, and its end is taken back.
+    let asks = requested(13, 12, (1, 6), Some("call-12"), "Bash");
+    texts.push(by_stream(&asks));
+    texts.push(session_ended(14, 1));
+    texts.push(goes_on(15, 91, &Value::Null));
     texts.extend(ended(11, 2));
     texts.extend([
         confirmed(12, 60),
