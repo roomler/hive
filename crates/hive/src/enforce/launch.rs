@@ -69,6 +69,7 @@ use hive_router::enforce::{
 };
 use hive_router::rules::Rules;
 use hive_router::rules::ways::Why;
+use hive_tui::actions::budget::SWITCH_ON;
 
 use super::lost::Unknown;
 use super::record::{self, Refusal, limits_of};
@@ -426,8 +427,9 @@ impl Asks<'_> {
 
     /// The refusal of a launch that a budget holds while the router asks none.
     ///
-    /// It names the two lines for the file of rules without a line break: each surface writes one in a refusal as
-    /// its escape, and who copied that would have a file that does not read.
+    /// It names the two lines for the file of rules in the words of every other surface ([`SWITCH_ON`]) and without a
+    /// line break: each surface writes one in a refusal as its escape, and who copied that would have a file that does
+    /// not read.
     fn in_shadow(&self, holding: &Holding) -> NoLaunch {
         let budgets = self.budgets(holding);
         let (hold, them) = if budgets.len() == 1 {
@@ -441,7 +443,7 @@ impl Asks<'_> {
         files.sort_unstable();
         files.dedup();
         NoLaunch::saying(format!(
-            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can write a line [router] and right below it a line level = \"advise\" into the file {FILE} in the home of Hive, or change the level that it names there, and launch this again. At that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it.{}",
+            "Hive launches nothing here: {} {hold} this session, and nothing would keep it to {them}. The router of this home works in shadow, where no budget is asked, neither before a launch nor before a worker. You can {SWITCH_ON}, and launch this again. At that level a budget lowers the tier of a launch where a lower one fits, one that is reached refuses the start, and the session gets what is left as its cap. Or you take away what holds it.{}",
             budgets.join(" and "),
             stands("That stands in", &files),
         ))

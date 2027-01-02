@@ -2520,3 +2520,29 @@ fn a_script_in_a_session_on_an_account_that_the_project_does_not_allow_is_held_a
         );
     }
 }
+
+/// What the surfaces say of a budget is what becomes of a worker once it is used up, for each place and at each level. The
+/// session names no account, as none that Hive launches does.
+#[test]
+fn what_is_said_of_a_budget_is_what_becomes_of_a_worker() {
+    use hive_tui::actions::budget::{Place as Said, Router, row};
+    for (place, said) in [
+        (Place::Run(runs()[0]), Said::Run),
+        (Place::Project(project()), Said::Project),
+        (Place::Account(own().id), Said::Account),
+    ] {
+        for (level, router) in [
+            (Level::Shadow, Router::Shadow),
+            (Level::Advise, Router::Advise),
+            (Level::Enforce, Router::Enforce),
+        ] {
+            let refused = |spent| {
+                let outcome = Desk::new(level).budget(place, spent).outcome();
+                outcome.is_some_and(|outcome| matches!(outcome.becomes, Becomes::Refused(_)))
+            };
+            assert!(!refused(0), "{said:?} at {level:?}");
+            let stops = row(said, router).stops_workers;
+            assert_eq!(stops, Some(refused(100)), "{said:?} at {level:?}");
+        }
+    }
+}
