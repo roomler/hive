@@ -12,9 +12,11 @@
 //! # The environment
 //!
 //! The launcher of a session asks for handles by the names of the variables that they go into
-//! ([`Ask`]). The values go into the environment of the process of the session alone
-//! ([`Environment::apply`]), never into an argument and never into the environment of Hive. A
-//! value for the environment is UTF-8 with no NUL, which every system's environment takes.
+//! ([`Ask`]). The values go into the environment of the process of the session alone, never into
+//! an argument and never into the environment of Hive: [`Environment::apply`] puts them into a
+//! command, and [`Environment::hand`] gives them to a launcher that builds the environment of the
+//! process itself, as Hive's does. A value for the environment is UTF-8 with no NUL, which every
+//! system's environment takes.
 //!
 //! # The helper
 //!
@@ -40,7 +42,8 @@
 //!
 //! A value lives in a [`Secret`], which wipes its bytes when it drops. A delivery makes no copy of
 //! a value of its own: [`Environment::apply`] lends the bytes of each value to the command and
-//! drops it, and a token is written into its [`Secret`] where it is made. The test `wipe` of the
+//! drops it, [`Environment::hand`] gives the memory that held it, which its taker wipes, and a
+//! token is written into its [`Secret`] where it is made. The test `wipe` of the
 //! crate holds that no block of memory that the vault gives back to the allocator during a
 //! delivery still holds the value, and that none that it still holds after it drops does.
 //!
@@ -244,6 +247,29 @@ impl Environment {
                 }
             });
         }
+    }
+
+    /// Gives each value to `take`, with the variable that it goes into, in the order they were
+    /// asked for: the way to a launcher that builds the environment of the process itself. The text
+    /// is the memory that held the value, so the vault keeps no copy, and `take` has to put it into
+    /// what wipes it. A command keeps copies that nothing wipes ([`Environment::apply`]).
+    ///
+    /// A value that is no text is wiped and left out, and `take` is not called for it. The vault
+    /// refuses such a value before it comes here. All the same, a launcher that is given fewer
+    /// values than it asked for has to refuse the start.
+    pub fn hand<T>(self, mut take: impl FnMut(VariableName, String) -> T) -> Vec<T> {
+        let texts = self.values.into_iter().filter_map(|(name, value)| {
+            // The vault took each value as UTF-8, so this always holds; one that was none would be
+            // wiped and left out rather than changed.
+            match String::from_utf8(value.into_bytes()) {
+                Ok(text) => Some((name, text)),
+                Err(error) => {
+                    drop(Secret::new(error.into_bytes()));
+                    None
+                }
+            }
+        });
+        texts.map(|(name, text)| take(name, text)).collect()
     }
 }
 
