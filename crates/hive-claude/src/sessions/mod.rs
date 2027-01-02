@@ -48,6 +48,17 @@
 //! nothing of the processes of this node, and its fields are in the forms of its own system. With
 //! no names it gives no record.
 //!
+//! Which sessions the records of other nodes name is said apart ([`elsewhere`]), for whoever must not start a second
+//! process on one. Such a session is open there, or its process was killed there and left its record behind: nobody
+//! here can tell the two apart. A record that names no session may be of any, so the answer names it by its file, which
+//! the person can look at and take away.
+//!
+//! Two systems can have one name, as two distributions of Linux under one Windows or two containers. A record of the
+//! other one is then taken for one of this node. And on Linux and macOS no record of this node is judged (The
+//! process, below). So the answer names these too, each with the id of its process ([`Elsewhere::unjudged`]): whoever
+//! asks whether a session is free has to look at that process, and may not take the session for free by `sessions`
+//! alone.
+//!
 //! # The shape
 //!
 //! A record reads where it is an object in which `pidDomain` is text of a system and a machine that
@@ -73,7 +84,7 @@
 //! of this node is skipped and counted as a shape not known for its system ([`PROC_START_KNOWN`]),
 //! and the daemon leaves its session to the other ends that it has.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -221,19 +232,7 @@ pub fn record_name(name: &str) -> Option<u32> {
 /// not there, or that does not list, holds none.
 pub fn read(config: &Path, names: &[String]) -> Read {
     let mut read = Read::default();
-    let Ok(entries) = fs::read_dir(config.join(FOLDER)) else {
-        return read;
-    };
-    let mut found: Vec<(u32, std::path::PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let pid = record_name(name.to_str()?)?;
-            Some((pid, entry.path()))
-        })
-        .collect();
-    found.sort();
-    for (pid, path) in found {
+    for (pid, path) in listed(config).unwrap_or_default().0 {
         match file(&path) {
             Some(bytes) => match record(&bytes, pid, names) {
                 Ok(record) => read.records.push(record),
@@ -243,6 +242,117 @@ pub fn read(config: &Path, names: &[String]) -> Read {
         }
     }
     read
+}
+
+/// What the records of a config dir say of the sessions that may be open beside what the reader judges ([`elsewhere`]).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Elsewhere {
+    /// The sessions of the records that are not known to be of this node: of those that name another one, and of those
+    /// that name none.
+    pub sessions: BTreeSet<ExternalId>,
+    /// The process ids by which the records are named that name no session, or do not read, of whichever node they are.
+    /// Each may be of any session.
+    pub unnamed: BTreeSet<u32>,
+    /// Whether the system did not list the folder of the records, or an entry of it: a record may stand there that
+    /// nobody sees, of any session.
+    pub is_unlisted: bool,
+    /// The sessions of the records that name this node and that the reader does not judge, each with the process ids
+    /// by which these records are named.
+    pub unjudged: BTreeMap<ExternalId, BTreeSet<u32>>,
+}
+
+/// What the records of the config dir `config` say of sessions that are open on another node than the one that `names`
+/// name, and of those on this one that the reader does not judge. A record of this node that reads says nothing here. A
+/// profile that holds no folder of records holds none.
+pub fn elsewhere(config: &Path, names: &[String]) -> Elsewhere {
+    listed(config).map_or_else(
+        |_| {
+            // A link whose place is away is there, and so is what a share holds that is not.
+            let holds_none = is_gone(&fs::symlink_metadata(config.join(FOLDER)));
+            Elsewhere {
+                is_unlisted: !(holds_none && config.is_dir()),
+                ..Elsewhere::default()
+            }
+        },
+        |listed| told_by(listed, names),
+    )
+}
+
+/// The same of the records that the system listed, which are all of them where it came to the end of the folder.
+fn told_by((found, is_whole): (Listed, bool), names: &[String]) -> Elsewhere {
+    let mut elsewhere = Elsewhere {
+        is_unlisted: !is_whole,
+        ..Elsewhere::default()
+    };
+    for (pid, path) in found {
+        let read = file(&path);
+        if read.is_none() && is_gone(&fs::symlink_metadata(&path)) {
+            // The process ended since the folder was listed, and took its record with it.
+            continue;
+        }
+        let bytes = read.unwrap_or_default();
+        let fields: Map<String, Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let text = |name: &str| fields.get(name).and_then(Value::as_str);
+        let session = text("sessionId").and_then(|id| ExternalId::from_reported(id).ok());
+        if text("pidDomain").is_some_and(|domain| of_this_node(domain, names)) {
+            if record(&bytes, pid, names).is_err() {
+                match session {
+                    Some(session) => {
+                        elsewhere.unjudged.entry(session).or_default().insert(pid);
+                    }
+                    None => {
+                        elsewhere.unnamed.insert(pid);
+                    }
+                }
+            }
+            continue;
+        }
+        match session {
+            Some(session) => elsewhere.sessions.insert(session),
+            None => elsewhere.unnamed.insert(pid),
+        };
+    }
+    elsewhere
+}
+
+/// Whether the system says that no such file is there, by its answer `looked`. Every other error, as of a folder that
+/// may be listed and not entered or of a share that broke off, says nothing of it.
+///
+/// The number of the system is asked and not the kind of the standard library, which gives one kind to a file that is
+/// not there and, on Windows, to a share whose server or whose name is not found.
+fn is_gone(looked: &io::Result<fs::Metadata>) -> bool {
+    /// `ERROR_FILE_NOT_FOUND` of Windows, and `ENOENT` of the others.
+    const NO_SUCH_FILE: i32 = 2;
+    (looked.as_ref()).is_err_and(|error| error.raw_os_error() == Some(NO_SUCH_FILE))
+}
+
+/// The files of the records in a config dir, each with the process id that it names.
+type Listed = Vec<(u32, std::path::PathBuf)>;
+
+/// The files of the records in the config dir `config`, in the order of the process ids that they name, and whether the
+/// system listed the folder to its end.
+fn listed(config: &Path) -> io::Result<(Listed, bool)> {
+    Ok(listed_of(fs::read_dir(config.join(FOLDER))?.map(|entry| {
+        entry.map(|entry| (entry.file_name(), entry.path()))
+    })))
+}
+
+/// The same of the entries that the system gave, each by its name and its path.
+fn listed_of(
+    entries: impl Iterator<Item = io::Result<(std::ffi::OsString, std::path::PathBuf)>>,
+) -> (Listed, bool) {
+    let (mut found, mut is_whole) = (Listed::new(), true);
+    for entry in entries {
+        match entry {
+            Ok((name, path)) => {
+                let pid = name.to_str().and_then(record_name);
+                found.extend(pid.map(|pid| (pid, path)));
+            }
+            Err(_) => is_whole = false,
+        }
+    }
+    found.sort();
+    (found, is_whole)
 }
 
 /// The bytes of the file of a record, where the handle that [`opened`] gives is a file of its own

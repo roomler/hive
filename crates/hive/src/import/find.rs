@@ -527,6 +527,13 @@ impl Place {
         self.from
     }
 
+    /// The listed folder under which the file lies, and its path from there. It is for code of the daemon that starts
+    /// the harness where the conversation lies, and it is never said to anybody: no answer, no event and no log names
+    /// it.
+    pub fn lies(&self) -> (&Path, &Path) {
+        (&self.listed, &self.under)
+    }
+
     /// Opens the file (the module doc, The read), with the looks over the accounts that `looks`
     /// keeps.
     pub fn open<'a>(&self, looks: &'a Looks) -> Result<Reading<'a>, Unopened> {
@@ -1339,6 +1346,8 @@ mod tests {
     fn a_glance_tells_that_the_file_changed() {
         let (world, session) = World::read_once("import-find-glance");
         let place = world.place(&session, 0);
+        let (listed, under) = place.lies();
+        assert_eq!(listed.join(under), session);
         let glance = place.glance().unwrap();
         assert_eq!(glance.length, line(KEY, 1).len() as u64);
         assert!(glance.modified.is_some());
