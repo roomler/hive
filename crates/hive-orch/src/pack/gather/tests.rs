@@ -752,6 +752,18 @@ fn the_answer_is_what_the_agent_said_last_after_the_question() {
     };
     let question = || words(By::Unstated, &ask::prompt());
     let hook = || words(By::Harness, "Stop hook feedback: run the tests");
+    let unknown = || {
+        let what = What::Unknown {
+            shape: Some("server_tool_use".to_owned()),
+            bytes: 7,
+        };
+        Line::Items(vec![Said {
+            at: None,
+            by: By::Agent,
+            request: None,
+            what,
+        }])
+    };
     for (line, answer) in [
         (words(By::Person, "Finish the film."), None),
         (words(By::Agent, "It is finished."), None),
@@ -785,6 +797,17 @@ fn the_answer_is_what_the_agent_said_last_after_the_question() {
         (call("c-3", "Edit", &json!({"file_path": "light.rs"})), None),
         (result("c-3", OK, "Done."), None),
         (words(By::Agent, " "), None),
+        (
+            words(By::Agent, "## Goal\nThe light"),
+            Some("## Goal\nThe light"),
+        ),
+        // What does not read may be a call as well.
+        (unknown(), None),
+        (
+            words(By::Agent, "## Goal\nThe light"),
+            Some("## Goal\nThe light"),
+        ),
+        (Line::NoJson, None),
         (
             words(By::Agent, "## Goal\nThe light, which is done"),
             Some("## Goal\nThe light, which is done"),

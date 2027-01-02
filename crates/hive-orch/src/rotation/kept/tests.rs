@@ -723,6 +723,45 @@ fn a_handoff_that_was_asked_for_before_the_running_turn_had_a_name_is_current() 
     assert_eq!(kept(&log(false)), (Kept::Behind, handoff(21)));
 }
 
+/// Which turn began with a prompt goes by the first name that the log has of each turn, and by the end of the one before,
+/// however that ended.
+#[test]
+fn the_turn_that_a_prompt_began_is_the_next_that_the_log_names_first() {
+    let begun = [
+        launched(0, None),
+        prompts(1, WORK),
+        reached(1, WORK),
+        begins(1, WORK),
+    ];
+    let asked_as_the_next_begins = [
+        asks(4, QUESTION),
+        begins(4, NEXT),
+        ends(6, NEXT, DONE),
+        reached(7, QUESTION),
+        begins(7, QUESTION),
+        ends(9, QUESTION, DONE),
+        handed_off(20, 21),
+    ];
+    let next = [prompts(3, NEXT), reached(3, NEXT)];
+    let kept_after = |before: &[Event]| {
+        let log = [&begun[..], before, &asked_as_the_next_begins[..]].concat();
+        kept(&log).0
+    };
+    // The turn of the first prompt has its name, so nobody prompted the one that comes behind the question.
+    assert_eq!(kept_after(&[ends(2, WORK, DONE)]), Kept::Behind);
+    for end in [DONE, CUT] {
+        let before = [&[ends(2, WORK, end)][..], &next].concat();
+        assert_eq!(kept_after(&before), Kept::Current);
+    }
+    // A hook of the turn before that comes late names none for the first time.
+    let late = [
+        &[ends(2, WORK, DONE)][..],
+        &next,
+        &[called_out(2, WORK, ToolOutcome::Ok)],
+    ];
+    assert_eq!(kept_after(&late.concat()), Kept::Current);
+}
+
 /// A question that reaches the agent while a turn runs begins none: that turn takes it in and writes the handoff.
 #[test]
 fn a_handoff_that_a_running_turn_wrote_is_current() {
