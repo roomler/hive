@@ -45,8 +45,11 @@
 //!
 //! **While the log holds events that are not known**, Hive starts a session on the yes of the person alone, as
 //! for a launch ([`LaunchBody::unknown_events`](super::launch::LaunchBody)). Both commands start one, at once
-//! or once a handoff is written, so both carry the number that the person was shown. It is judged once, as the
-//! command comes. Hive never fills it in by itself.
+//! or once a handoff is written, so both carry the number that the person was shown. It is judged as the command
+//! comes, and for a rotation that waits for a handoff once more as the last step before the session is asked to stop.
+//! Where the log holds such events then and their number is another one, the rotation is let go: the session goes on,
+//! its handoff is kept, and the person is told, with the words that they gave for the next session. Hive never fills
+//! it in by itself.
 //!
 //! **`sessions.continue` holds for a session that the person started as for one that Hive launched.** Hive starts no
 //! second process on a session. So the command is refused, `422 command_refused`, while the session's own process
@@ -117,8 +120,9 @@ pub struct RotateBody {
     /// How many events of the log that are not known the person was shown before they said yes to this rotation, as
     /// the installation gives their number. Left out or `null` where nobody was asked. While the log holds such
     /// events, a rotation that does not carry their number is refused `422 command_refused`. It is judged when the
-    /// command comes, before the agent is asked for anything, and the yes holds for the session that follows from it
-    /// and for no other rotation.
+    /// command comes, before the agent is asked for anything, and once more right before the session is ended. Where
+    /// the log holds another number of them by then, the rotation is let go and the person is told. The yes holds for
+    /// no other rotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_events: Option<NonZeroU32>,
 }
