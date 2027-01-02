@@ -10,11 +10,11 @@ function place(element: Element): HTMLElement | null {
 }
 
 /** Called before `element` leaves the page, and after the change that takes it away: where the focus is
- * in it, it goes to its place once the page is drawn, unless something took it by then. A row that
- * leaves with it is no place, and the heading of its panel is. */
-export function leaves(element: HTMLElement | null): void {
+ * in it, it goes to the first of `near` that stands once the page is drawn, or else to its place, unless
+ * something took it by then. A row that leaves with it is no place, and the heading of its panel is. */
+export function leaves(element: HTMLElement | null, ...near: (HTMLElement | null | undefined)[]): void {
   if (element === null || !element.contains(document.activeElement)) return;
-  const places = [place(element), element.closest("section")?.querySelector<HTMLElement>("h2") ?? null];
+  const places = [...near, place(element), element.closest("section")?.querySelector<HTMLElement>("h2") ?? null];
   void nextTick(() => {
     const to = places.find((one) => one?.isConnected);
     if (to == null || (document.activeElement !== null && document.activeElement !== document.body)) return;

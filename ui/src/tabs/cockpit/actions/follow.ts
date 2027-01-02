@@ -30,7 +30,7 @@ export function inTime<T>(clock: Shell["clock"], read: Promise<T>): Promise<T> {
 export class Follow {
   readonly #given: Given;
   readonly #pacer: Pacer;
-  readonly #gap: number;
+  #gap: number;
   #pause = AGAIN_MS;
   #cancel: (() => void) | null = null;
   #leave: (() => void) | null = null;
@@ -59,6 +59,20 @@ export class Follow {
   /** Something else than an event says that what is looked at may have changed. */
   asks(): void {
     if (this.#leave !== null) this.#marked();
+  }
+
+  /** The same, where the person waits for it: it is looked at at once, whenever the last look was. A look that runs
+   * began before this, so another follows it. */
+  asksNow(): void {
+    if (this.#leave === null) return;
+    this.#soon?.();
+    this.#soon = null;
+    this.#pacer.want(all());
+  }
+
+  /** From now on an event asks for the next look `gap` milliseconds after the last one began. */
+  keeps(gap: number): void {
+    this.#gap = gap;
   }
 
   /** The pause before a look with no event begins anew. */
