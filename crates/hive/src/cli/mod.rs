@@ -107,6 +107,7 @@ pub const COMMANDS: &[Command] = &[
     secrets::COMMAND,
     steer::COMMAND,
     answer::COMMAND,
+    rotate::COMMAND,
     transcript::COMMAND,
     tasks::COMMAND,
     proposals::COMMAND,
