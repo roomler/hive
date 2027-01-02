@@ -14,6 +14,7 @@
 //! | [`scheduled`] | the handoff of an idle session, as a job of the scheduler asks for it |
 //! | [`shown`] | what the daemon shows of a session, copied under the lock of the hub |
 //! | [`stays`] | why a session is not ended unasked, by its harness and by the keeper of its processes |
+//! | [`view`] | what a rotation would do now and what it would cost |
 //! | [`wish`] | what a person asks for: a rotation, or that the work of a session that ended goes on |
 //! | [`wait`] | the sessions that were asked for their handoff, kept in files |
 //! | [`transcript`] | what the transcript of a session gives: its pack, and what the agent answered when it was asked for its handoff |
@@ -29,6 +30,7 @@ pub mod scheduled;
 pub mod shown;
 pub mod stays;
 pub mod transcript;
+pub mod view;
 pub mod wait;
 pub mod wish;
 pub mod word;

@@ -68,6 +68,12 @@ impl One {
         }
     }
 
+    /// The session is one of `agent`.
+    pub fn is_of(&mut self, agent: AgentId) {
+        self.session["session"]["agent"] = json!(agent);
+        self.agent["agent"]["id"] = json!(agent);
+    }
+
     /// The agent has gone on in another session since, which lives or has `ended`. Gives its id.
     pub fn goes_on(&mut self, ended: bool) -> SessionId {
         let mut later = self.session.clone();
@@ -168,6 +174,11 @@ pub struct Log(Followers);
 impl Log {
     /// The log of the session of `one` up to `until`.
     fn of(one: &One, until: &str) -> Self {
+        Self::told(one, until, ("", ""))
+    }
+
+    /// The log of the session of `one` up to `until`, with the words `said` in place of others in its events.
+    fn told(one: &One, until: &str, said: (&str, &str)) -> Self {
         let until: Timestamp = until.parse().expect("a time");
         let ids = [
             (
@@ -190,6 +201,10 @@ impl Log {
                 text.replace(of, id.as_str().expect("an id"))
             })
         });
+        let texts = texts.map(|text| match said {
+            ("", _) => text,
+            (of, by) => text.replace(of, by),
+        });
         let draw = Draw::given(until, [5; RANDOM_BYTES]);
         let mut store = MemoryStore::new(StoreId::new(draw));
         store.append(texts.collect()).expect("the store takes them");
@@ -207,6 +222,14 @@ impl Log {
     /// The log where the last turn of the session ended.
     pub fn at_rest(one: &One) -> Self {
         Self::of(one, "2030-01-09T10:02:30.000Z")
+    }
+
+    /// The log where the last turn of the session ended, whose last request went to a dearer model.
+    pub fn of_two_models(one: &One) -> Self {
+        let last = r#""harness_id":"r3","model":"#;
+        let of = format!("{last}\"fake-model\"");
+        let by = format!("{last}\"{}\"", bench::MODELS[1].name);
+        Self::told(one, "2030-01-09T10:02:30.000Z", (&of, &by))
     }
 
     /// The log before the session began, as the daemon holds one that ended long ago.
