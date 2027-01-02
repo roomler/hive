@@ -53,11 +53,15 @@ export const PROFILE = PROFILES[PROFILES.length - 1];
 // stay in the plan. The calendar, the waves and the longest chain leave them out, and `just ready` lets no
 // block of it start. The person takes a phase up again by a decision of their own, and the mark is then
 // taken off here and nowhere else. What comes after a postponed phase is postponed as well.
+//
+// `builtFromFreeze` is the day on which the person let the blocks of a phase be built before the acceptance that
+// they would wait for. Their gate is then the contract freeze. It is about building alone: when the phase is
+// switched on, and what its acceptance waits for, are not changed by it.
 export const PHASES = [
   { n: 0, name: "Foundations", milestone: "0 · Foundations" },
   { n: 1, name: "See", milestone: "1 · See" },
   { n: 2, name: "Steer", milestone: "2 · Steer" },
-  { n: 3, name: "Launch", milestone: "3 · Launch" },
+  { n: 3, name: "Launch", milestone: "3 · Launch", builtFromFreeze: "2027-01-02" },
   { n: 4, name: "Spread", milestone: "4 · Spread", postponed: "2026-12-24" },
   { n: 5, name: "Know", milestone: "5 · Know", postponed: "2026-12-24" },
 ];

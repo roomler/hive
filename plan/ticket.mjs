@@ -221,7 +221,8 @@ export function ticketBody(plan, b, { numberOf = () => null, links = false } = {
     } else if (plan.accept[b.phase - 1]) out.push(`- **Not before** ${name(plan.accept[b.phase - 1].id)}. A phase is switched on only when the one before it is in daily use.`);
   } else {
     out.push(b.depsOwn.length ? `- **Starts after** (merged first): ${b.depsOwn.map(name).join("; ")}.` : "- **Starts after** nothing.");
-    if (gate) out.push(`- **Not before** ${name(gate)}. ${plan.byId[gate].freeze ? "No block is built on a contract before the freeze." : `A block is built once the phase two before its own is accepted.`}${b.noPhaseGate ? ` It waits for the acceptance of no phase, by a decision of the person of ${b.noPhaseGate}.` : ""}`);
+    const early = PHASES[b.phase].builtFromFreeze;
+    if (gate) out.push(`- **Not before** ${name(gate)}. ${plan.byId[gate].freeze ? "No block is built on a contract before the freeze." : `A block is built once the phase two before its own is accepted.`}${b.noPhaseGate ? ` It waits for the acceptance of no phase, by a decision of the person of ${b.noPhaseGate}.` : early ? ` By a decision of the person of ${early} this block is built before the acceptance of phase ${b.phase - 2}. Its phase is switched on no earlier for that.` : ""}`);
     if (b.after.length) out.push(`- **Joins with** (built against the contract, joined when the other is merged): ${b.after.map(name).join("; ")}.`);
   }
   for (const x of b.needs.filter((s) => !repeatsOnly(s))) out.push(`- ${x}`);
@@ -279,7 +280,8 @@ export function trackingBody(plan, { numberOf = () => null, links = false } = {}
     ...PROFILES.map((o) => calendarRow(`${o.early} while phase 1 is built, then ${o.width}`, o, o === PROFILE ? "**" : "")),
   ]));
   const ungated = plan.blocks.filter((b) => b.noPhaseGate);
-  out.push("", `A build day is ${DAY_HOURS} hours in which agents run and the person is within reach. Each phase is switched on only when the one before it is in daily use, but for phase 3, whose days of use may run inside those of phase 2. A block is built once the phase two before its own is accepted, so building runs one phase ahead of the phase being accepted (decision D25).${ungated.length ? ` The exception is ${ungated.map((b) => b.id).join(" and ")}, which wait for the acceptance of no phase.` : ""} Speed comes first: the row in bold is the calendar the plan recommends, as far as the accounts' limits and the person's hours for gates allow it.`);
+  const early = PHASES.filter((ph) => ph.builtFromFreeze);
+  out.push("", `A build day is ${DAY_HOURS} hours in which agents run and the person is within reach. Each phase is switched on only when the one before it is in daily use, but for phase 3, whose days of use may run inside those of phase 2. A block is built once the phase two before its own is accepted, so building runs one phase ahead of the phase being accepted (decision D25).${early.map((ph) => ` The blocks of phase ${ph.n} are built from the contract freeze on, by a decision of the person of ${ph.builtFromFreeze}, and the phase is switched on no earlier for that.`).join("")}${ungated.length ? ` ${ungated.map((b) => b.id).join(" and ")} wait for the acceptance of no phase, neither to be built nor to be used.` : ""} Speed comes first: the row in bold is the calendar the plan recommends, as far as the accounts' limits and the person's hours for gates allow it.`);
 
   out.push("", "## Blocks, by wave", "");
   out.push("Blocks of one wave can run side by side. A wave starts when what it starts after is merged.");

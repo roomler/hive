@@ -11,7 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const check = process.argv.includes("--check");
 const p = plan("ahead");
 const strict = plan("strict");
-const free = plan("free");
+const gated = plan("gated");
 const now = current(p); // the blocks of the phases that are not postponed
 const phasesNow = PHASES.filter((ph) => !ph.postponed);
 const phasesOff = PHASES.filter((ph) => ph.postponed);
@@ -93,13 +93,13 @@ function calendar() {
   const row = (name, opts) => {
     const a = schedule(p, { ...opts, rule: "ahead" });
     const s = schedule(strict, { ...opts, rule: "strict" });
-    const f = schedule(free, { ...opts, rule: "free" });
-    return [name, d1(a.hours), d1(s.hours), d1(f.hours), opts.width === 999 ? `at most ${a.peak} at once` : percent(a.busy)];
+    const g = schedule(gated, { ...opts, rule: "gated" });
+    return [name, d1(a.hours), d1(g.hours), d1(s.hours), opts.width === 999 ? `at most ${a.peak} at once` : percent(a.busy)];
   };
   const rows = WIDTHS.map((width) => row(`${width} throughout`, { width }));
   for (const o of PROFILES) rows.push(o === PROFILE ? row(`**${nameOf(o)}**`, o).map((x, i) => (i === 1 ? `**${x}**` : x)) : row(nameOf(o), o));
   rows.push(row("no limit", { width: 999 }));
-  return table(["Agents at work at once", "Build days, one phase ahead (D25)", "One phase at a time", "No gate between phases", "Agent slots in use"], rows);
+  return table(["Agents at work at once", "Build days, as decided (D25)", "Every phase one ahead", "One phase at a time", "Agent slots in use"], rows);
 }
 
 // The work that falls into a stretch of the calendar: each block's agent-hours by the share of its wall clock
@@ -132,7 +132,7 @@ function reading() {
   // Days are rounded to one decimal first, so that a difference in a sentence is the difference of two cells of the table.
   const r1 = (h) => Math.round((h / DAY_HOURS) * 10) / 10;
   const f1 = (x) => x.toFixed(1);
-  const of = { ahead: p, strict, free };
+  const of = { ahead: p, gated, strict };
   const run = (opts, rule = "ahead") => schedule(of[rule], { ...opts, rule });
   const at = (opts, rule = "ahead") => r1(run(opts, rule).hours);
   const mid = WIDTHS[1], top = WIDTHS[WIDTHS.length - 1];
@@ -141,7 +141,9 @@ function reading() {
   const prof = run(PROFILE), flat = run({ width: mid });
   const profDays = r1(prof.hours), flatDays = r1(flat.hours), noLimit = at({ width: 999 });
   const strictFlat = at({ width: mid }, "strict");
-  const bestOfFree = Math.max(...rows.map((o) => at(o) - at(o, "free")));
+  const gains = rows.map((o) => at(o, "gated") - at(o));
+  const most = Math.max(0, ...gains), least = Math.max(0, ...gains.map((x) => -x));
+  const builtOn = (rule) => f1(r1(run(PROFILE, rule).phaseBuilt[3]));
   const freeze = prof.phaseEnd[0], built = prof.firstBuiltAt;
   const wide = workIn(prof, freeze, built);
   const wideDays = r1(built) - r1(freeze);
@@ -151,8 +153,8 @@ function reading() {
   return [
     `- **The calendar is mostly days of use.** On ${f1(r1(prof.use))} of the ${f1(profDays)} days a phase is in use and waits for its acceptance. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes ${f1(noLimit)} days.`,
     `- **Width pays while phase 1 is built, and hardly after it.** Wave ${widest}, the first after the freeze, has ${sizes[widest]} blocks. With ${PROFILE.early} agents until phase 1 is built and ${PROFILE.width} after it, the calendar is ${f1(profDays)} days: ${f1(flatDays - profDays)} days less than with ${mid} agents throughout, and ${f1(profDays - at({ width: top }))} more than with ${top} throughout. More agents than that buy ${f1(Math.max(0, profDays - noLimit))} days at most.`,
-    `- **Building one phase ahead saves ${f1(strictFlat - flatDays)} days** at ${mid} agents against one phase at a time, ${percent((strictFlat - flatDays) / strictFlat)} of that calendar.`,
-    `- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes ${f1(at(PROFILE, "free"))} days, against ${f1(profDays)} with the gate. In no row of the table is it more than ${f1(Math.max(0, bestOfFree))} days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.`,
+    `- **Building ahead of the acceptances saves ${f1(strictFlat - flatDays)} days** at ${mid} agents against one phase at a time, ${percent((strictFlat - flatDays) / strictFlat)} of that calendar.`,
+    `- **Building phase 3 from the freeze on has it built earlier, and hardly in use earlier.** In the recommended calendar phase 3 is built on day ${builtOn("ahead")}, against day ${builtOn("gated")} if it waited for the acceptance of phase 1, and the calendar takes ${f1(profDays)} days against ${f1(at(PROFILE, "gated"))}. Over the rows of the table the calendar is at most ${f1(most)} days shorter for it, and at most ${f1(least)} days longer: a block of phase 3 holds agents that an acceptance is waiting for, and its phase is switched on no earlier.`,
     `- **The wide stretch is short and dense.** It runs from the freeze on day ${f1(r1(freeze))} to day ${f1(r1(built))}. In those ${f1(wideDays)} days about ${whole(wide.agentHours)} agent-hours are worked, ${whole(wide.agentHours / wideDays)} a day against ${whole(t.hours / profDays)} a day over the whole calendar, and ${wide.ended} blocks with ${personTime(wide.personMinutes)} of the person's time come to their gates. With ${mid} agents throughout, the same building takes ${f1(r1(flat.firstBuiltAt) - r1(flat.phaseEnd[0]))} days.`,
   ].join("\n");
 }
