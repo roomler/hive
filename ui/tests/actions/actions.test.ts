@@ -553,6 +553,7 @@ test("the actions stand beside each session of Needs you and each agent with a l
     ["actions/runs", "runs", "agent"],
     ["actions/runs-became", "runs", "foot"],
     ["actions/launch", "runs", "foot"],
+    ["actions/budget", "spend", "foot"],
   ]);
 });
 

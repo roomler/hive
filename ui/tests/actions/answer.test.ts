@@ -1205,7 +1205,7 @@ test("neither markup nor a control character in the words of an option is acted 
 
 test("a row draws the answer where it has an item and stop and pause where it has a session, under one element", async () => {
   const { part } = await renderer.module<typeof import("../../src/tabs/cockpit/actions/part.ts")>("/src/tabs/cockpit/actions/part.ts");
-  assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/rules", "actions/runs", "actions/runs-became", "actions/launch"]);
+  assert.deepEqual((part as { name: string }[]).map((one) => one.name), ["actions/needs", "actions/needs-became", "actions/rules", "actions/runs", "actions/runs-became", "actions/launch", "actions/budget"]);
   const row = async (id: string | null, of: string | null, state: string | null = of === null ? null : "open", went: string | null = null): Promise<string[]> => {
     const html = await under(renderer, "/src/tabs/cockpit/actions/Needs.vue", { id, item: of, state, went, name: "reviewer", run: "shop/export-214", node: null });
     assert.match(html, /^<div class="actions"/);
