@@ -194,6 +194,7 @@ pub fn parts() -> Vec<Box<dyn Part>> {
         Box::new(crate::vault::serve::VaultPart::default()),
         Box::new(crate::transcript::serve::TranscriptPart::default()),
         Box::new(super::proposals::serve::ProposalsPart::default()),
+        Box::new(crate::accounts::serve::OrderPart::default()),
     ]
 }
 
@@ -207,6 +208,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
         Box::new(super::defined::moves::MovesServe),
         Box::new(super::placing::accepted::UnknownEventsServe),
         Box::new(super::proposals::serve::ProposalsServe),
+        Box::new(crate::accounts::serve::OrderServe),
     ]
 }
 

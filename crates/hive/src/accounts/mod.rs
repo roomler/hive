@@ -2,12 +2,13 @@
 //! at one time ([`known`]), and the question of their order as an item of the inbox ([`raise`]), the
 //! person's skips and the newest decision on each account as the log holds them ([`skips`], [`last`]),
 //! a new order in the accounts file ([`file`](mod@file)), and the two commands of the person on the order
-//! ([`command`]). Which account the work runs on is decided in `hive_router::accounts`, and nothing here
-//! decides it.
+//! ([`command`]) with their routes ([`serve`]). Which account the work runs on is decided in
+//! `hive_router::accounts`, and nothing here decides it.
 
 pub mod command;
 pub mod file;
 pub mod known;
 pub mod last;
 pub mod raise;
+pub mod serve;
 pub mod skips;
