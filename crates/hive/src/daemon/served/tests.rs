@@ -28,6 +28,7 @@ use hive_store::contract::{
     Appended, Blobs as _, Entry, Passed, Position, Projection, Reads, Scope, Store, StoreError,
     StoreId, Stored,
 };
+use hive_store::sqlite::Durability;
 use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
 
@@ -37,6 +38,7 @@ use super::{
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
 use crate::daemon::hub::{Hub, NotWritten, Request, Served};
+use crate::daemon::keep::testing::Holding;
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::parts::Serve;
 use crate::daemon::sources::Deadline;
@@ -555,6 +557,29 @@ fn a_part_decides_through_the_hub_and_is_given_what_it_decided() {
     assert!(matches!(refused, Ok(Decided::Refused(answer)) if answer.status == 422));
     let failed = writer.decide(Box::new(|_| Err(StoreError::new("the part fails"))));
     assert!(matches!(failed, Err(NotWritten::Store(_))));
+}
+
+/// A part acts outside on the answer to its job, as it ends a session, so that answer comes once the job is synced.
+#[test]
+fn a_part_is_answered_once_its_job_is_synced() {
+    let text = golden()[0].clone();
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let mut noted = None;
+    let running = hubbed.hub.hand_over(|store| {
+        let (keeper, running) = Holding::start(store)?;
+        noted = Some(keeper.clone());
+        Ok((keeper, running))
+    });
+    let running = running.expect("the writer starts");
+    let keeper = noted.expect("the hub has the keeper");
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    lock(&hub).steers();
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let handed = keeper.asked().len();
+    let decided = writer.decide(Box::new(move |deciding| record(deciding, text)));
+    assert!(matches!(decided, Ok(Decided::Recorded { .. })));
+    assert_eq!(keeper.asked().get(handed), Some(&Durability::Synced));
+    running.stop().expect("the keeper ends");
 }
 
 /// A part sees what the API shows, once the hub reflects what the part wrote. The hub may have handed its store over,

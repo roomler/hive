@@ -131,7 +131,13 @@
 //! folder and the profiles are read before it, on the thread of the part and with no lock held
 //! ([`Write::reads_for_launch`]), as the socket has them read before a launch. The job says by which reading it
 //! goes ([`Deciding::goes_by`]), and so does that of a command that starts a session after work of its own. What
-//! the daemon shows a part is given under the lock of the hub ([`Write::shows`]).
+//! the daemon shows a part is given under the lock of the hub ([`Write::shows`]). A job starts one session: the
+//! price of one is held in it, so a second is refused ([`Deciding::places`]).
+//!
+//! **Such a job can run and come to nothing.** Where steer goes off while it runs it is undone at its first write, as
+//! that of a command, and a write of the store can fail. So a part does nothing outside the store that has to go with
+//! what the job records before it has the answer, and what the job itself put outside by then, as a file for a start
+//! that is to come, it takes back where its append fails.
 //!
 //! **Nothing here looks at whose an event of such a job is**, as with [`Write::write`], so the part answers for the
 //! actor that it names: a rule or the schedule where it decides by itself, and the person only for what the person
@@ -439,9 +445,10 @@ pub trait Deciding: Writing {
     /// The bodies of the store.
     fn blobs(&mut self) -> &mut dyn Blobs;
 
-    /// Places the launch `asked` by the router and holds its price until it spends (`placing/launch.rs`). It
-    /// is asked once in a job. The job writes the events of the answer. Where it then refuses the launch, the
-    /// hub gives back what is held. Where it is not kept, that stays until the log says that it has no such launch.
+    /// Places the launch `asked` by the router and holds its price until it spends (`placing/launch.rs`). A
+    /// job starts one session, so once it has a place every other launch is refused in words. The job writes the
+    /// events of the answer. Where it then refuses the launch, the hub gives back what is held. Where it is not
+    /// kept, that stays until the log says that it has no such launch.
     ///
     /// A job of no hub places nothing.
     ///
@@ -954,8 +961,9 @@ pub trait Write: Send + Sync {
 
     /// Runs `job` on the writer of the store as the job of a command runs (the module doc, A part that
     /// decides), and returns what it decided, once what it wrote is kept and the projections of the hub reflect
-    /// it. Where steer is off by then it does not run, and the answer says so. A writer that serves no hub runs
-    /// nothing and says so.
+    /// it. Where steer is off by then it does not run, and where steer goes off while it runs it is undone at its
+    /// first write. The answer says so, and a part does nothing outside the store before that answer. A writer that
+    /// serves no hub runs nothing and says so.
     ///
     /// # Errors
     ///
