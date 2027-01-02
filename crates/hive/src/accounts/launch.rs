@@ -343,7 +343,7 @@ impl OfOrder {
         };
         let each: Vec<String> = passed.iter().map(|one| self.passed(one)).collect();
         let mut words = format!(
-            "Hive launches nothing here: no account of your list takes this session now. {}. {helps}",
+            "Hive launches nothing here: no account of your list takes this session now: {}. {helps}",
             each.join("; ")
         );
         if self.file.unlisted {

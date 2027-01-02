@@ -1117,6 +1117,13 @@ fn a_step_that_nobody_answered_for_is_asked_about_until_the_reset_that_holds() {
         for _ in 0..2 {
             assert_eq!((world.starts(), world.items()), (None, 2), "{moved:?}");
         }
+        // The list names the one that the person can answer, and not the one that expired.
+        let [again] = &world.inbox().waiting()[..] else {
+            panic!("one item waits");
+        };
+        let item = Some(again.raised.id);
+        let asking = AccountState::Asking { item };
+        assert_eq!(world.states(&[])[1], asking, "{moved:?}");
         let reset = moved.unwrap_or(240);
         assert_eq!(world.expires_at(1), reset, "{moved:?}");
         world.now(reset);
@@ -2603,6 +2610,39 @@ fn an_item_goes_with_a_skip_and_with_the_end_of_one() {
     }
 }
 
+/// A subscription that was skipped and used up as the item about the whole order was raised is back once both are over,
+/// and the withdrawal names what came later: the reading, or the word that took the skip back.
+#[test]
+fn an_item_of_the_whole_order_names_what_gave_the_account_back_at_last() {
+    for skip_ends_last in [true, false] {
+        let mut world = World::new("orders-skip-and-used", "when_all_used = \"ask\"");
+        world.now(-10).skips(SECOND, true, None);
+        world.reads(SECOND, FIVE, 97, 240);
+        world.now(0).reads(FIRST, FIVE, 97, 240);
+        let Choice::Ask { question, .. } = world.asked_by(&|id| id != account(PAID), choose) else {
+            panic!("the work has no account");
+        };
+        assert_eq!(question.move_to, None);
+        world.raises(&question);
+        for (minute, is_skip) in [(10, !skip_ends_last), (20, skip_ends_last)] {
+            assert_eq!(
+                world.withdraws(),
+                0,
+                "{skip_ends_last}: one of the two still holds"
+            );
+            world.now(minute);
+            if is_skip {
+                world.skips(SECOND, false, None);
+            } else {
+                world.reads(SECOND, FIVE, 10, 300);
+            }
+        }
+        let later = world.last();
+        assert_eq!(world.withdraws(), 1, "{skip_ends_last}");
+        assert_eq!(world.cause(0), later, "{skip_ends_last}");
+    }
+}
+
 /// A word on a skip that was given before the clock was set back has a later time than an item that came after it.
 /// The item about the whole order goes all the same with the end of that skip. An account that was skipped only
 /// after the item brings nothing back.
@@ -3450,7 +3490,7 @@ fn a_launch_takes_the_order_as_the_person_set_it() {
     let refused = (world.of_launch().refuses(at(20), &|_| true))
         .unwrap_or_else(|| panic!("no account takes it"));
     for says in [
-        format!("the account first-max is used up until {}", at(200)),
+        format!("takes this session now: the account first-max is used up until {}", at(200)),
         "the account second-max takes no work of the account first-max, which is used up, without your yes".to_owned(),
         "which hive inbox shows".to_owned(),
     ] {

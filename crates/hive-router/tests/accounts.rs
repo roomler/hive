@@ -1414,6 +1414,21 @@ fn a_question_about_the_whole_order_that_nobody_answered_is_asked_anew() {
     assert!(matches!(world.choose(), Choice::Hold { .. }));
 }
 
+/// A question about a step that nobody answered keeps no work from the answer to stop, which the person gave about the
+/// whole order after it.
+#[test]
+fn a_step_that_nobody_answered_for_holds_up_no_answer_to_stop() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world.using.when_all_used = WhenAllUsed::Ask;
+    world.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+    assert_eq!(world.raise().move_to, Some(id(SECOND)));
+    world.answer(Answer::Expired);
+    world.reads(SECOND, &[week(99, Some(hour(40)))]);
+    assert_eq!(world.raise().move_to, None);
+    world.answer(Answer::Stop);
+    assert!(matches!(world.choose(), Choice::Stop { .. }));
+}
+
 /// The answer about an order that is used up is about that order, and not about a step in it.
 #[test]
 fn an_answer_about_the_whole_order_is_none_about_a_step_nor_about_another_project() {
