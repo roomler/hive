@@ -93,6 +93,25 @@ impl Case {
         (id, text)
     }
 
+    /// The end of the session for the next one of its agent, which the person asked for or a rule did.
+    fn rotated(&mut self, by_a_person: bool) -> EventId {
+        let (id, text) = self.end_of(by_a_person, 0);
+        let mut end: Value = serde_json::from_str(&text).expect("an event");
+        end["data"]["cause"] = json!({"kind": "rotated"});
+        if !by_a_person {
+            let rule = Actor::Rule {
+                rule: "rotation".parse().expect("the name of a rule"),
+                project: None,
+            };
+            end["actor"] = serde_json::to_value(rule).expect("an actor");
+        }
+        self.hubbed
+            .hub
+            .grow(vec![end.to_string()])
+            .expect("the log grows");
+        id
+    }
+
     /// What the envelope of the launch names as `what`.
     fn place<T: serde::de::DeserializeOwned>(&self, what: &str) -> T {
         serde_json::from_value(self.launch[what].clone()).expect("a place")
@@ -252,6 +271,32 @@ fn a_session_that_a_stop_did_not_end_goes_on_and_the_person_has_one_item_about_i
         case.hubbed.hub.fall_due().is_none(),
         "nothing takes it away"
     );
+}
+
+/// The session before the next one of its agent is ended by a command of Hive as well. Where that was not carried out, the
+/// end is taken back and the person has one item, which says who had the agent rotated, and no other word of a stop.
+#[test]
+fn a_session_that_a_rotation_did_not_end_goes_on_and_the_person_has_one_item_about_it() {
+    for (by_a_person, who) in [(true, "You had the agent"), (false, "A rule had the agent")] {
+        let mut case = Case::not_stopped(true);
+        let end = case.rotated(by_a_person);
+        assert_eq!(case.state().0, "ended");
+        case.clock.advance(ms(20_000));
+        for _ in 0..2 {
+            case.told_of(end, Found::Runs(4321), true);
+            assert_eq!(case.state(), (json!("idle"), Value::Null), "{who}");
+            assert_eq!(case.written(), [1, 1, 0], "{who}");
+        }
+        let words = case.words();
+        for part in [who, "as the process 4321", "No new session begins."] {
+            assert!(words.contains(part), "{part}: {words}");
+        }
+        case.restarts();
+        case.told_of(end, Found::Unknown(None), true);
+        assert!(case.words().starts_with(who), "{}", case.words());
+        case.over(end);
+        assert_eq!(case.items(), Vec::<Value>::new());
+    }
 }
 
 /// The command that ends the harness is one whole row wherever a terminal of 80 columns shows the item, so that it can

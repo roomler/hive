@@ -1,11 +1,11 @@
-//! A stop of the person that the daemon recorded and could not carry out: what the log and the inbox then say of its
-//! session.
+//! A stop that the daemon recorded and could not carry out: what the log and the inbox then say of its session.
 //!
-//! A stop is recorded as the end `stopped` of the session before anything is done, as the contract of
-//! `sessions.stop` says. Where the keeper of the session does not answer, or cannot end the harness, the session goes
-//! on while every surface shows it as ended. So the part that holds it (`launched/part.rs`) looks at the process of the
-//! harness itself after each try that failed, and says what it found through
-//! [`Write::not_stopped`](crate::daemon::served::Write::not_stopped):
+//! A stop of the person is recorded as the end `stopped` of the session before anything is done, as the contract of
+//! `sessions.stop` says. So is the end `rotated` of a session whose agent goes on in the next one, by the word of the
+//! person or by a rule: to end the session before is a stop as well. Where the keeper of the session does not answer, or
+//! cannot end the harness, the session goes on while every surface shows it as ended. So the part that holds it
+//! (`launched/part.rs`) looks at the process of the harness itself after each try that failed, and says what it found
+//! through [`Write::not_stopped`](crate::daemon::served::Write::not_stopped):
 //!
 //! | What the part found | What is written |
 //! |---|---|
@@ -25,15 +25,17 @@
 //! session in its words: at the session it would have it wait for the person, and go on as they answer, while nobody in
 //! it asked and nothing goes in. A session has one at a time. A later stop, and another thing that the part found, take it
 //! away and raise another one. What was told last of a stop is not told again, however often the daemon starts, and not
-//! after the person has seen it either. Nothing in the inbox takes such an item away. The part does it
-//! ([`Write::stop_over`](crate::daemon::served::Write::stop_over)) at each end of the session that it makes stand, and
-//! where the person prompts the session after the stop.
+//! after the person has seen it either. It says who asked for the end, and of a rotation that no new session begins: the
+//! part gives the next one up as it finds that the one before runs on. Nothing in the inbox takes such an item away. The
+//! part does it ([`Write::stop_over`](crate::daemon::served::Write::stop_over)) at each end of the session that it makes
+//! stand, and where the person prompts the session after the stop.
 //!
 //! With the setting steer off no item is raised, as no other is. The end is taken back all the same, since a session
 //! that runs has not ended.
 
 use std::num::NonZeroUsize;
 
+use hive_core::actor::Actor;
 use hive_core::event::needs::Withdrawn;
 use hive_core::event::session::Resumed;
 use hive_core::event::{Data, Event, EventId, ReadEvent};
@@ -67,6 +69,53 @@ impl Harness {
             Self::Runs(process) if can_be(process) => self,
             Self::Unknown(process) => Self::Unknown(process.filter(|process| can_be(*process))),
             Self::Runs(_) => Self::Unknown(None),
+        }
+    }
+}
+
+/// Who asked for an end of a session that Hive carries out, and for what.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// The person stopped the session.
+    Stop,
+    /// The person had its agent go on in the next session.
+    Rotation,
+    /// A rule or a schedule had.
+    RotationByRule,
+}
+
+impl Asked {
+    /// That of the end `end` which `actor` asked for, and `None` of an end that is none of a command of Hive.
+    fn of(end: EndCause, actor: Option<&Actor>) -> Option<Self> {
+        match (end, actor) {
+            (EndCause::Stopped {}, _) => Some(Self::Stop),
+            (EndCause::Rotated {}, Some(Actor::Person { .. })) => Some(Self::Rotation),
+            (EndCause::Rotated {}, _) => Some(Self::RotationByRule),
+            _ => None,
+        }
+    }
+
+    /// What was asked of `session` and not done, in words that a colon or a full stop follows.
+    fn words(self, session: SessionId) -> String {
+        let who = match self {
+            Self::Stop => {
+                return format!(
+                    "You stopped the session {session}, and Hive could not carry that out"
+                );
+            }
+            Self::Rotation => "You",
+            Self::RotationByRule => "A rule",
+        };
+        format!(
+            "{who} had the agent of the session {session} go on in a new session, and Hive could not end this one first"
+        )
+    }
+
+    /// What becomes of the next session, before the next sentence.
+    const fn next(self) -> &'static str {
+        match self {
+            Self::Stop => "",
+            Self::Rotation | Self::RotationByRule => "No new session begins. ",
         }
     }
 }
@@ -119,25 +168,26 @@ fn by_hand(process: u32, on_windows: bool) -> String {
     }
 }
 
-/// The question of the item about a stop of `session`, of a daemon that runs on Windows or not. The command stands on the
-/// last line alone, so that no surface breaks it between two rows.
-fn question(session: SessionId, harness: Harness, on_windows: bool) -> String {
+/// The question of the item about a stop of `session` that was `asked` for, of a daemon that runs on Windows or not. The
+/// command stands on the last line alone, so that no surface breaks it between two rows.
+fn question(session: SessionId, asked: Asked, harness: Harness, on_windows: bool) -> String {
+    let (asked, next) = (asked.words(session), asked.next());
     match harness {
         Harness::Runs(process) => format!(
-            "You stopped the session {session}, and Hive could not carry that out: its harness still runs, as the process {process} of this node. \
-             Hive tries it again every minute, and this point goes by itself once the process has ended. \
+            "{asked}: its harness still runs, as the process {process} of this node. \
+             {next}Hive tries it again every minute, and this point goes by itself once the process has ended. \
              To end it by hand, run on this node:\n{}",
             by_hand(process, on_windows)
         ),
         Harness::Unknown(Some(process)) => format!(
-            "You stopped the session {session}, and Hive could not carry that out. Hive does not know whether it still runs: \
-             the system does not say whether the process {process} of this node is its harness. Look at that process first. \
+            "{asked}. Hive does not know whether it still runs: \
+             the system does not say whether the process {process} of this node is its harness. {next}Look at that process first. \
              Where it is the harness, end it by hand on this node:\n{}",
             by_hand(process, on_windows)
         ),
         Harness::Unknown(None) => format!(
-            "You stopped the session {session}, and Hive could not carry that out. Hive does not know whether it still runs, \
-             and has no process to name. Look on this node for a harness that runs in the folder of that session, and end it by hand."
+            "{asked}. Hive does not know whether it still runs, \
+             and has no process to name. {next}Look on this node for a harness that runs in the folder of that session, and end it by hand."
         ),
     }
 }
@@ -147,8 +197,8 @@ fn question(session: SessionId, harness: Harness, on_windows: bool) -> String {
 pub struct Ends {
     /// Whether Hive launched it.
     launched: bool,
-    /// The events of its stops.
-    stops: Vec<EventId>,
+    /// The events of its stops, each with who asked for it.
+    stops: Vec<(EventId, Asked)>,
     /// The events of its interrupts, each with the first end of a turn of its agent or of the session after it.
     interrupts: Vec<(EventId, Option<EventId>)>,
     /// Whether an end of it stands.
@@ -200,9 +250,8 @@ impl Ends {
                     Data::SessionEnded(end) => {
                         ends.last = ends.last.max(Some(event.at));
                         ends.stands = true;
-                        if end.cause == (EndCause::Stopped {}) {
-                            ends.stops.push(event.id);
-                        }
+                        let asked = Asked::of(end.cause, event.actor.as_ref());
+                        ends.stops.extend(asked.map(|asked| (event.id, asked)));
                     }
                     Data::SessionResumed(_) => ends.stands = false,
                     _ => {}
@@ -240,7 +289,7 @@ impl Ends {
 
     /// The items about its stops and its interrupts that wait in `inbox`.
     fn waiting(&self, inbox: &Inbox, session: SessionId) -> Vec<NeedsYouId> {
-        let told = |stop: &EventId| Self::told_of(inbox, session, *stop);
+        let told = |(stop, _): &(EventId, Asked)| Self::told_of(inbox, session, *stop);
         let waits = |last: Point| last.state.waits().then_some(last.item);
         (self.stops.iter().flat_map(told))
             .filter_map(waits)
@@ -334,9 +383,10 @@ pub fn told(
         harness,
     } = told;
     let mut events = Vec::new();
-    if !ends.launched || !ends.stops.contains(&stop) {
+    let asked = ends.stops.iter().find(|(of, _)| *of == stop);
+    let Some((_, asked)) = asked.filter(|_| ends.launched) else {
         return Ok(events);
-    }
+    };
     let harness = harness.checked();
     let runs = matches!(harness, Harness::Runs(_));
     let mut at = around.clock.now();
@@ -372,7 +422,7 @@ pub fn told(
     let raised = RaisedItem::new(RaisedItemFields {
         id: item,
         kind: NeedsYouKind::Question {},
-        question: body(&question(session, harness, cfg!(windows)))?,
+        question: body(&question(session, *asked, harness, cfg!(windows)))?,
         options: vec![NeedsYouOption {
             text: body(SEEN.0)?,
             then: body(SEEN.1)?,
