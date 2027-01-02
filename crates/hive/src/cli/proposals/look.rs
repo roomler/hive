@@ -13,8 +13,11 @@
 //! It says so, and `hive check` says what is wrong with a project file. Where the ids of the home do not read,
 //! nobody can say which repositories the home lists, and the command says that too.
 //!
-//! The code is 0 where it looked, whatever it found, 1 where something was not read, and 2 where the
-//! words are wrong or a folder named is wrong.
+//! Where no folder is named and the current one lies in no repository with a project of Hive, it looks through
+//! the person's own file alone and says why.
+//!
+//! The code is 0 where it looked, whatever it found, 1 where something was not read, the repository of the
+//! current folder among it, and 2 where the words are wrong or a folder named is wrong.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -108,8 +111,8 @@ fn look(
     if let Err(why) = &from.listed {
         let _ = writeln!(errors, "hive proposals look: {why}");
     }
-    let checkouts = match checkouts(around.home, from, words) {
-        Ok(checkouts) => checkouts,
+    let (checkouts, left_out) = match checkouts(around.home, from, words) {
+        Ok(chosen) => chosen,
         Err(wrong) => {
             for line in wrong {
                 let _ = writeln!(errors, "hive proposals look: {line}");
@@ -119,10 +122,10 @@ fn look(
     };
     let read = Looked::of(around, &checkouts);
     let _ = output.write_all(told(&read).as_bytes());
-    for not in &read.not {
+    for not in left_out.iter().chain(&read.not) {
         let _ = writeln!(errors, "hive proposals look: {not}");
     }
-    if read.not.is_empty() && from.listed.is_ok() {
+    if left_out.is_none() && read.not.is_empty() && from.listed.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -130,8 +133,12 @@ fn look(
 }
 
 /// The checkouts that hold the folders named, each once, or the one of the current folder where none is
-/// named and there is one.
-fn checkouts(home: &Path, from: &Places<'_>, words: &[&str]) -> Result<Vec<Given>, Vec<String>> {
+/// named. Where that one lies in none, there is no checkout, and the second of the two says why.
+fn checkouts(
+    home: &Path,
+    from: &Places<'_>,
+    words: &[&str],
+) -> Result<(Vec<Given>, Option<String>), Vec<String>> {
     let of = |folder: &Path| -> Result<Given, &'static str> {
         let canonical = Disk.canonical(folder).ok();
         let canonical = canonical
@@ -156,8 +163,15 @@ fn checkouts(home: &Path, from: &Places<'_>, words: &[&str]) -> Result<Vec<Given
         }
     };
     if words.is_empty() {
-        let here = from.here.and_then(|here| of(here).ok());
-        return Ok(here.into_iter().collect());
+        return Ok(match from.here.map_or(Err("is not known"), of) {
+            Ok(here) => (vec![here], None),
+            Err(why) => (
+                Vec::new(),
+                Some(format!(
+                    "no repository was looked through: the current folder {why}."
+                )),
+            ),
+        });
     }
     let (mut found, mut wrong) = (Vec::new(), Vec::new());
     for word in words {
@@ -172,7 +186,7 @@ fn checkouts(home: &Path, from: &Places<'_>, words: &[&str]) -> Result<Vec<Given
         }
     }
     if wrong.is_empty() {
-        Ok(found)
+        Ok((found, None))
     } else {
         Err(wrong)
     }

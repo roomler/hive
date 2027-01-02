@@ -82,7 +82,7 @@ The pass that makes the proposals is the job `proposals` of the [scheduler](sche
 | `hive proposals accept <id>` | shows the same, asks for four digits, and makes the commit |
 | `hive proposals reject <id>` | shows the same, asks for four digits, and changes nothing. The same change is not proposed again |
 | `hive proposals sets` | the servers, skills and tools that each role was given in the last 30 days and never used ([more](#the-largest-lever-is-not-the-file)) |
-| `hive proposals look` | everything that the finders say of a repository, whether it is proposed or not. It asks no daemon and writes nothing |
+| `hive proposals look` | everything that the finders say of a repository, whether it is proposed or not. It asks no daemon and writes nothing. In a folder that lies in no repository with a project it looks through your own file alone, and says so |
 
 The proposals and the decision on them are the person's alone. The daemon refuses a decision, and every read of them, that comes from a process of a session. What is sent names the diff that was shown, so a proposal cannot be another one between the look and the yes, and each is decided once. Where the daemon was stopped after it made the commit and before it wrote the decision down, the proposal still waits. A second yes writes down the commit that stands. A no is refused and names that commit, until you have taken it back. It does not look into a checkout that git cannot read, and the log of the daemon names that one.
 

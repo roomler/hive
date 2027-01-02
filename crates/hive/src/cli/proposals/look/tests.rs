@@ -22,6 +22,16 @@ impl Desk {
 
     /// The same, asking `git`.
     fn looks_by(&self, git: &dyn Fn(&Path) -> Git, words: &[&str]) -> (ExitCode, String, String) {
+        self.looks_from(Some(&self.at("shop")), git, words)
+    }
+
+    /// The same from the folder `here`.
+    fn looks_from(
+        &self,
+        here: Option<&Path>,
+        git: &dyn Fn(&Path) -> Git,
+        words: &[&str],
+    ) -> (ExitCode, String, String) {
         let (home, person, harness) = (self.at("home"), self.at("person"), self.at("harness"));
         let sanitizer = HomeSanitizer::of(&home, Arc::new(SystemClock));
         sanitizer.ready();
@@ -31,11 +41,10 @@ impl Desk {
             sanitizer: &sanitizer,
             git,
         };
-        let here = self.at("shop");
         let listed = listed_in(&home, Some(&person));
         let from = Places {
             person: Some(&person),
-            here: Some(&here),
+            here,
             listed: listed.as_ref().map_err(ToString::to_string),
         };
         let (mut output, mut errors) = (Vec::new(), Vec::new());
@@ -117,6 +126,42 @@ fn a_clean_repository_and_no_repository_give_nothing() {
         desk.looks(&[])
             .1
             .starts_with("Looked through 1 instruction file and found nothing.")
+    );
+}
+
+/// Nobody takes the look at their own file for one at the repository in which they stand.
+#[test]
+fn a_current_folder_in_no_repository_of_hive_is_said() {
+    let desk = seeded();
+    desk.write("harness/CLAUDE.md", "# Mine\n\n- Say what you ran.\n");
+    desk.write("person/plain/AGENTS.md", "- One.\n- One.\n");
+    desk.git_in("person/plain", &["init", "-q", "-b", "main"]);
+    let git = |folder: &Path| desk.as_hive(folder);
+    let why = "the current folder lies in no repository with a project of Hive";
+    for (here, why) in [
+        (Some(desk.at("person/plain")), why),
+        (Some(desk.at("person")), why),
+        (Some(desk.at("gone")), "the current folder is no folder"),
+        (None, "the current folder is not known"),
+    ] {
+        let (code, output, errors) = desk.looks_from(here.as_deref(), &git, &[]);
+        assert!(same(code, ExitCode::FAILURE), "{here:?}: {errors}");
+        assert!(
+            output.starts_with("Looked through 1 instruction file and found nothing."),
+            "the person's own file is looked through: {output}"
+        );
+        let said = format!("hive proposals look: no repository was looked through: {why}");
+        assert!(errors.starts_with(&said), "{here:?}: {errors}");
+        assert_eq!(errors.lines().count(), 1, "{errors}");
+    }
+    // A folder that is named is looked through from there, and nothing is said of the current one.
+    let shop = desk.at("shop");
+    let shop = shop.to_str().expect("a text");
+    let (code, output, errors) = desk.looks_from(Some(&desk.at("person")), &git, &[shop]);
+    assert!(same(code, ExitCode::SUCCESS), "{errors}");
+    assert!(
+        output.starts_with("Looked through 2 instruction files ") && errors.is_empty(),
+        "{output}{errors}"
     );
 }
 
