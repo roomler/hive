@@ -36,6 +36,11 @@
 // (`smoke.mjs`). Where its newest day does not agree, or the job failed, the ticket `provider`
 // holds it; where that day agrees, the ticket closes; a comparison that skipped or compared no
 // day, or a job that left none, leaves the ticket as it is ([`providerTicketOf`]).
+//
+// The launched steps (`launched.mjs`) have a job, an artifact and two tickets of their own, which a command
+// of its own keeps ([`launchedStep`]): `launched` for what the steps found, and `unread` for a job that left
+// nothing to read. The report of the night reads nothing of them, and their tickets are none of the findings
+// that hold up a raise.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -43,6 +48,7 @@ import path from "node:path";
 import { FORGE_LIMIT_MS } from "../ci/scope.mjs";
 import { TESTED_FILE, raised, testedOf } from "./release.mjs";
 import { NO_LINE_SHAPE, OTHER_FORM, SHAPE_FORM } from "./hive.mjs";
+import { STEPS, isFinding, linesOf } from "./launched.mjs";
 import { HEADERS_HELPER, STATUS_LINE } from "./record.mjs";
 import { compareNight, render } from "./shape.mjs";
 import { KINDS, STILL, refusalWords } from "./session.mjs";
@@ -84,7 +90,13 @@ export const MARKERS = {
   broken: "<!-- canary: broken -->",
   raise: "<!-- canary: raise -->",
   provider: "<!-- canary: provider -->",
+  launched: "<!-- canary: launched -->",
+  unread: "<!-- canary: unread -->",
 };
+
+/** The file of `out/` in which the launched steps say what they found (`launched.mjs`), and the artifact of a system that holds it. */
+export const LAUNCHED_FILE = "launched.json";
+export const launchedArtifactOf = (/** @type {string} */ system) => `launched-${system}`;
 
 /**
  * The files into which Hive's processes on the bench print, so that nothing that they print
@@ -560,6 +572,8 @@ const TITLES = {
   broken: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} did not run its script`,
   raise: (/** @type {string} */ v) => `The canary: Claude Code ${v} is green, and the tested file may name it`,
   provider: () => "The canary: Hive's totals of its sessions differ from the provider's report",
+  launched: (/** @type {string} */ v) => `The canary: a session of Claude Code ${v} that Hive launched did not go as it has to`,
+  unread: (/** @type {string} */ v) => `The canary: the launched steps on Claude Code ${v} left nothing to read`,
 };
 
 /** A table of the days of a comparison that do not agree, total by total. */
@@ -720,5 +734,68 @@ export function shapesStep(at) {
   fs.writeFileSync(path.join(at.bench.out, "night.json"), `${JSON.stringify(night, null, 2)}\n`);
   if (compared) fs.writeFileSync(path.join(at.bench.out, "diff.md"), `${render(compared.changes)}\n`);
   print(`${at.installed.system}: ${verdict(night)}${compared ? `, ${compared.changes.length} changes of shape` : ", no fixture"}`);
+  return 0;
+}
+
+/**
+ * What the launched steps of a system left: their release and what they found, or null where they left
+ * nothing that reads.
+ * @param {string} folder
+ * @param {string} system
+ * @returns {(import("./launched.mjs").Launched & { release: string }) | null}
+ */
+function launchedOf(folder, system) {
+  try {
+    const read = JSON.parse(fs.readFileSync(path.join(folder, launchedArtifactOf(system), LAUNCHED_FILE), "utf8"));
+    const steps = Array.isArray(read.steps) && read.steps.length === STEPS.length && read.steps.every((/** @type {any} */ step, /** @type {number} */ at) => step?.name === STEPS[at] && [true, false, null].includes(step.ok));
+    return steps && Array.isArray(read.others) && read.others.every(Number.isInteger) && read.system === system && /^\d+\.\d+\.\d+$/.test(read.release) && (read.skipped === null || typeof read.skipped === "string") ? read : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The tickets of the launched steps. `launched` is a finding of any system that left something to read; null where
+ * the steps of every system ran and went as they have to; and not there where a system skipped them or left nothing,
+ * so that its ticket stays as it is. `unread` names the systems that left nothing, and is null where each left
+ * something, steps that did not run among them: a night that was read closes the ticket of one that was not.
+ * @param {Map<string, ReturnType<typeof launchedOf>>} found
+ * @param {{ release: string, night: string, link: string }} run the newest release that the tested file names, and the run
+ * @returns {Map<"launched" | "unread", { title: string, body: string } | null>}
+ */
+export function launchedTicketsOf(found, run) {
+  const tickets = new Map();
+  const intro = (/** @type {"launched" | "unread"} */ kind, /** @type {string} */ release, /** @type {string[]} */ systems) => `${MARKERS[kind]}\n${standingLine(release, systems)}\nThe night of ${run.night} `;
+  const outro = "\n\nThese steps say nothing of the smoke or of the release of the night, and hold up no raise (`tools/canary/launched.mjs`).\n";
+  const red = [...found].flatMap(([system, one]) => (one !== null && isFinding(one) ? [{ system, one }] : []));
+  if (red.length > 0) {
+    const release = red[0].one.release;
+    const rows = red.map(({ system, one }) => `${system}:\n\n${linesOf(one).map((line) => `- ${line}`).join("\n")}`).join("\n\n");
+    tickets.set("launched", { title: TITLES.launched(release), body: `${intro("launched", release, red.map(({ system }) => system))}launched a session of Claude Code ${release} through Hive: [the run](${run.link}).\n\n${rows}${outro}` });
+  } else if ([...found.values()].every((one) => one !== null && one.skipped === null)) {
+    tickets.set("launched", null);
+  }
+  const unread = [...found].filter(([, one]) => one === null).map(([system]) => system);
+  tickets.set("unread", unread.length === 0 ? null : { title: TITLES.unread(run.release), body: `${intro("unread", run.release, unread)}took the launched steps to ${listed(unread)}, where the job left nothing to read: [the run](${run.link}). The log of the job says where it ended.${outro}` });
+  return tickets;
+}
+
+/**
+ * `launched-report <folder>`: the tickets of the launched steps, from their artifacts in the folder. It
+ * runs in a job of its own, and reads and writes nothing of the report of the smoke.
+ * @param {string} folder
+ * @param {Record<string, string | undefined>} env
+ * @param {{ root: string, night: string, forge?: Forge, print?: (line: string) => void }} io
+ * @returns {Promise<number>}
+ */
+export async function launchedStep(folder, env, io) {
+  const print = io.print ?? ((/** @type {string} */ line) => process.stdout.write(`${line}\n`));
+  const systems = /** @type {string[]} */ (JSON.parse(env.MATRIX || "[]").map((/** @type {{ system: string }} */ one) => one.system));
+  if (systems.length === 0) throw new Error("the plan named no session, so there are no launched steps to report");
+  const found = new Map(systems.map((system) => [system, launchedOf(folder, system)]));
+  for (const [system, one] of found) print(`${system}: ${one === null ? "nothing to read" : isFinding(one) ? "a finding" : (one.skipped ?? "as it has to be")}`);
+  const release = testedOf(fs.readFileSync(path.join(io.root, TESTED_FILE), "utf8")).at(-1)?.version ?? "";
+  const tickets = launchedTicketsOf(found, { release, night: io.night, link: `${env.GITHUB_SERVER_URL ?? ""}/${env.GITHUB_REPOSITORY ?? ""}/actions/runs/${env.GITHUB_RUN_ID ?? ""}` });
+  for (const line of await keepTickets(io.forge ?? ghForge(env.GITHUB_REPOSITORY ?? ""), tickets, io.night, { release, systems })) print(line);
   return 0;
 }

@@ -6,6 +6,8 @@
 //   node hive.mjs daemon --until-stdin-ends
 //   node hive.mjs import transcripts <dir> --no-wait
 //   node hive.mjs import check <dir>
+//   node hive.mjs setup claude --config-dir <dir>
+//   node hive.mjs keep
 //
 // A hook and the status line read their input whole, print what STAND_IN_HIVE_ANSWER holds (for
 // the status line, a line of text where that is not set), and end with the code
@@ -32,12 +34,27 @@
 // canary end a command of Hive's by force at its bound, and the recorder end one by force once the
 // harness ended the recorder.
 //
+// Where STAND_IN_HIVE_STEER is set, the daemon answers `GET /daemon/steer` with it: `on`, `off`, `unread` for a
+// turn that Hive cannot read, or `lost` for one that only the first daemon of the home holds. With `on` it
+// serves a session that it launches (`launching.mjs`), with the faults that STAND_IN_HIVE_FAULTS names, and
+// `steer` and `answer` hand it their words. The session has two processes that sleep: its keeper, which is this
+// program with the words `daemon keep` and no other, as Hive's is, and its harness, whose command line names the bench.
+// Their ids and starts stand in the folder of the session as Hive writes them, `keeper.json` with a token beside
+// the id, and the two files go as the session ends. The fault `stranger` starts a third that stands in no record and names the home by its real path,
+// and `wrong-start` writes the starts of other processes. Its transcript lies in the profile of the bench, and it
+// writes its file into the folder that the launch names.
+//
+// The command that STAND_IN_HIVE_FAILS names by its first word, as `setup` or `import`, ends with 3.
+//
 // Each command appends a line of JSON to the file STAND_IN_HIVE_LOG with its words and whether it
 // got the key of the harness, and the daemon a line for each request with its path and whether it
 // carried the token, and one with its own id of process once it serves, and never a value.
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { Launching } from "./launching.mjs";
+import { startOf } from "./start.mjs";
 
 const words = process.argv.slice(2);
 const keyed = Object.keys(process.env).some((name) => name.toUpperCase() === "ANTHROPIC_API_KEY");
@@ -59,10 +76,79 @@ const unending = () => {
   setInterval(() => {}, 1_000);
 };
 
-if (words[0] === "daemon") {
+/** The session that the daemon launches, with real processes and real files. */
+function launching() {
+  const held = { workspace: "" };
+  const faults = (process.env.STAND_IN_HIVE_FAULTS ?? "").split(",").filter(Boolean);
+  /** @type {{ role: string, id: number, start: string, child: import("node:child_process").ChildProcess }[]} */
+  let running = [];
+  const sleeps = ["-e", "setInterval(() => {}, 1_000)"];
+  const started = (/** @type {string} */ role, /** @type {string[]} */ args) => {
+    const child = spawn(process.execPath, args, { stdio: "ignore", detached: true, windowsHide: true });
+    child.unref();
+    const id = child.pid ?? 0;
+    return { role, id, start: startOf(id), child };
+  };
+  const folder = path.join(homeOf(), "sessions", "a-session");
+  const files = [path.join(folder, "keeper.json"), path.join(folder, "tree.json")];
+  const written = () => path.join(held.workspace, "notes", "launched.txt");
+  const transcript = path.join(process.env.CLAUDE_CONFIG_DIR ?? "", "projects", "workspace", "0c4a7000-0000-4000-8000-00000000c4a8.jsonl");
+  const session = new Launching({
+    faults,
+    file: {
+      read: () => say(fs.existsSync(written()) ? written() : undefined) || null,
+      write: (text) => {
+        fs.mkdirSync(path.dirname(written()), { recursive: true });
+        fs.writeFileSync(written(), text);
+      },
+    },
+    processes: {
+      start: () => {
+        running = [started("keeper", [process.argv[1], "daemon", "keep"]), started("harness", [...sleeps, path.join(homeOf(), "..", "harness", "bin", "claude")])];
+        const strangers = faults.includes("stranger") ? [started("stranger", [...sleeps, path.join(fs.realpathSync.native(homeOf()), "accounts.toml")])] : [];
+        const [keeper, harness] = running;
+        log({ pids: running.map(({ id }) => id), strangers: strangers.map(({ id }) => id), starts: [...running, ...strangers].map(({ id, start }) => ({ id, start })) });
+        const as = (/** @type {string} */ start) => (faults.includes("wrong-start") ? `${BigInt(start) + 90_000_000n}` : start);
+        fs.mkdirSync(folder, { recursive: true });
+        fs.writeFileSync(files[0], `{"port":1,"token":"a_private_word","proof":"a_private_word","keeper":${keeper.id},"since":"2030-01-07T00:00:00.000Z"}`);
+        fs.writeFileSync(files[1], `{"harness":${harness.id},"start":${as(harness.start)},"keeper_start":${as(keeper.start)},"boot":null}`);
+      },
+      list: () => running,
+      end: (role) => {
+        for (const one of running) if (role === undefined || one.role === role) one.child.kill("SIGKILL");
+        running = role === undefined ? [] : running.filter((one) => one.role !== role);
+      },
+    },
+  });
+  return {
+    run: (/** @type {string[]} */ given) => {
+      if (given[1] === "launch") held.workspace = given[2];
+      return session.run(given);
+    },
+    get: (/** @type {string} */ at) => {
+      const answer = session.get(at);
+      if (session.state === "ended") for (const file of files) fs.rmSync(file, { force: true });
+      // The harness writes its file as it goes, and its last line may be half there.
+      if (session.lines.length > 0) {
+        fs.mkdirSync(path.dirname(transcript), { recursive: true });
+        fs.writeFileSync(transcript, `${session.lines.map((line) => JSON.stringify(line)).join("\n")}\n{"type":"us`);
+      }
+      return answer;
+    },
+  };
+}
+
+if (words.join(" ") === "daemon keep") {
+  setInterval(() => {}, 1_000);
+} else if (words[0] === "daemon") {
+  const launched = process.env.STAND_IN_HIVE_STEER === "on" ? launching() : null;
   const deaf = process.env.STAND_IN_HIVE_DAEMON_DEAF === "1";
   const home = homeOf();
   const file = path.join(home, "api.json");
+  // With `lost` the first daemon of a home holds steer on, and each later one off.
+  const served = path.join(home, "served");
+  const again = fs.existsSync(served);
+  if (process.env.STAND_IN_HIVE_STEER === "lost") fs.writeFileSync(served, "");
   const server = http.createServer((request, answer) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
@@ -75,6 +161,14 @@ if (words[0] === "daemon") {
         answer.writeHead(200, { "content-type": "application/json" }).end('{"partialSuccess":{}}');
       } else if (request.method === "GET" && request.url?.startsWith("/v1/cost?") && process.env.STAND_IN_HIVE_COST) {
         answer.writeHead(200, { "content-type": "application/json" }).end(fs.readFileSync(process.env.STAND_IN_HIVE_COST));
+      } else if (request.url === "/daemon/steer" && ["off", "unread", "lost"].includes(process.env.STAND_IN_HIVE_STEER ?? "")) {
+        const said = process.env.STAND_IN_HIVE_STEER;
+        answer.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ holds: said === "lost" && !again, next: false, why: said === "unread" ? "unread" : "never", launched: [] }));
+      } else if (launched !== null && request.method === "POST" && request.url === "/stand-in/run") {
+        answer.writeHead(200).end(JSON.stringify(launched.run(JSON.parse(body))));
+      } else if (launched !== null && request.method === "GET") {
+        const { status, body: given } = launched.get(request.url ?? "");
+        answer.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(given));
       } else {
         answer.writeHead(404).end();
       }
@@ -84,7 +178,7 @@ if (words[0] === "daemon") {
     const address = /** @type {import("node:net").AddressInfo} */ (server.address());
     fs.writeFileSync(`${file}.new`, JSON.stringify({ api: 1, port: address.port, token: TOKEN, proof: PROOF }));
     fs.renameSync(`${file}.new`, file);
-    log({ serves: true, pid: process.pid });
+    log({ serves: true, pid: process.pid, first: (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)[0], updates: process.env.DISABLE_AUTOUPDATER !== "1", starts: process.env.STAND_IN_HIVE_STEER ? [{ id: process.pid, start: startOf(process.pid) }] : [] });
     process.stdout.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     process.stderr.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     const later = process.env.STAND_IN_HIVE_DAEMON_LATER;
@@ -108,6 +202,16 @@ if (words[0] === "daemon") {
     server.close();
     server.closeAllConnections();
   });
+} else if (words[0] === "steer" || words[0] === "answer") {
+  log({});
+  const api = JSON.parse(fs.readFileSync(path.join(homeOf(), "api.json"), "utf8"));
+  const ran = await (await fetch(`http://127.0.0.1:${api.port}/stand-in/run`, { method: "POST", headers: { authorization: `Bearer ${api.token}` }, body: JSON.stringify(words) })).json();
+  process.stdout.write(ran.out);
+  process.stderr.write(ran.err);
+  process.exitCode = ran.code;
+} else if (words[0] === process.env.STAND_IN_HIVE_FAILS) {
+  log({});
+  process.exitCode = 3;
 } else if (words[0] === "telemetry") {
   if (process.env.STAND_IN_HIVE_DEAF === "1") {
     unending();

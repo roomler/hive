@@ -5,6 +5,7 @@
 # the adapter's fixtures, Hive's check reads its transcript, and Hive's totals are compared with the
 # provider's. It runs on a schedule and by hand, and never on a change: no pull request, no queue
 # and no push starts it, so no gate waits on it and no change of a branch reaches its key.
+# A second job launches a session through Hive behind it, and no end of that job reaches the smoke.
 # docs/testing.md says where it runs and who pays. tools/canary/workflow.test.mjs holds this file
 # to its rules.
 
@@ -192,3 +193,86 @@ jobs:
           path: ${{ runner.temp }}/night/raise
           if-no-files-found: ignore
           retention-days: 30
+
+  # The launched steps: a session that Hive launches, prompts, answers, interrupts and stops
+  # (tools/canary/launched.mjs). Nothing waits on this job but its own report, it holds no key, and its
+  # artifact has a name that neither the report nor the smoke reads, so no end of it, a hang included,
+  # changes what the night says of the smoke. Each step has a bound, and all of them fit in that of the job: a step
+  # past its bound has failed, and `continue-on-error` is for a job that failed, while a job past its own is cancelled.
+  launched:
+    name: launched (${{ matrix.system }})
+    needs: [plan, session]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the main branch
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        timeout-minutes: 5
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        timeout-minutes: 5
+        run: rustup toolchain install
+      - name: Build Hive
+        timeout-minutes: 40
+        run: cargo build --locked --release -p hive --bin hive
+      - name: A session that Hive launches, prompts, answers, interrupts and stops
+        timeout-minutes: 55
+        run: node tools/canary/main.mjs launched "$RUNNER_TEMP/launched"
+      - name: Keep what the steps found, in the canary's own words
+        timeout-minutes: 5
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: launched-${{ matrix.system }}
+          path: ${{ runner.temp }}/launched/out
+          if-no-files-found: error
+          retention-days: 30
+
+  launched-report:
+    name: launched report
+    needs: [plan, launched]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the main branch
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        timeout-minutes: 3
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Take what the launched steps kept
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: launched-*
+          path: ${{ runner.temp }}/launched
+      - name: The tickets of the launched steps
+        timeout-minutes: 3
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: node tools/canary/main.mjs launched-report "$RUNNER_TEMP/launched"
