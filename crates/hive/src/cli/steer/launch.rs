@@ -765,7 +765,7 @@ pub fn prompt(call: &mut Call<'_, '_>, daemon: &dyn Daemon) -> Code {
         );
         return said(call, &words, Code::Words);
     }
-    let body = serde_json::to_vec(&PromptBody { text }).unwrap_or_default();
+    let body = serde_json::to_vec(&PromptBody::new(text)).unwrap_or_default();
     let target = format!("/v1/sessions/{session}/prompt");
     let commanded = daemon.command(&target, &body);
     let took = judged("sessions.prompt", commanded, look.is_newer());

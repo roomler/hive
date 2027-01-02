@@ -288,9 +288,7 @@ fn held_of(page: &Page, session: SessionId) -> Option<Held> {
 fn prompt(held: &Held, text: &str) -> Ask {
     let id = held.session.to_string();
     let node = held.node.as_ref().map(|node| on(node));
-    let body = PromptBody {
-        text: text.to_owned(),
-    };
+    let body = PromptBody::new(text.to_owned());
     Ask {
         what: format!(
             "prompt to {}, {}, session {}{}",
