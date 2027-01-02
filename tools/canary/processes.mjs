@@ -63,11 +63,25 @@ export function startInStat(text) {
  */
 export const starts = (platform, ids) =>
   platform === "win32"
-    ? shell(`Get-Process -Id ${ids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.StartTime.ToFileTimeUtc())" }`)
+    ? shell(PROCESSES, `Get-Process -Id ${ids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.StartTime.ToFileTimeUtc())" }`)
     : { program: "ps", args: ["-o", "pid=,stat=,lstart=", "-p", ids.join(",")] };
 
-/** A command of PowerShell. */
-const shell = (/** @type {string} */ words) => ({ program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", words] });
+/** The modules of Windows' own PowerShell that hold the commands of the looks: `Get-Process`, and `Get-CimInstance`. */
+const PROCESSES = "Microsoft.PowerShell.Management";
+const CIM = "CimCmdlets";
+
+/**
+ * A command of PowerShell that loads the one module that it needs by its place, and looks for no other. PowerShell
+ * reads every module of the machine to find a command that it has not loaded, and remembers what it read in a folder
+ * of the person's, which no process of the bench has: each look then took as long as the machine has modules, 12
+ * to 20 seconds on a runner of the forge.
+ * @param {string} module
+ * @param {string} words
+ */
+const shell = (module, words) => ({
+  program: "powershell",
+  args: ["-NoProfile", "-NonInteractive", "-Command", `$PSModuleAutoLoadingPreference = "None"; Import-Module "$PSHOME\\Modules\\${module}\\${module}.psd1"; ${words}`],
+});
 
 /**
  * What the command [`starts`] said, by the id, without those that ended.
@@ -115,12 +129,12 @@ export function running(platform, known, now, own) {
  * the start, so the id goes to no other one in between. Elsewhere the canary looks and then sends the signal.
  * @param {Known} known
  */
-export const ending = (known) => shell(`$one = Get-Process -Id ${known.id} -ErrorAction SilentlyContinue; if ($one) { $null = $one.Handle; if ($one.StartTime.ToFileTimeUtc() -eq ${known.start}) { $one.Kill() } }`);
+export const ending = (known) => shell(PROCESSES, `$one = Get-Process -Id ${known.id} -ErrorAction SilentlyContinue; if ($one) { $null = $one.Handle; if ($one.StartTime.ToFileTimeUtc() -eq ${known.start}) { $one.Kill() } }`);
 
 /** The command that lists every process with its id and its command line, a line each. */
 export const listing = (/** @type {string} */ platform) =>
   platform === "win32"
-    ? shell('Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }')
+    ? shell(CIM, 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }')
     : { program: "ps", args: ["-A", "-ww", "-o", "pid=,command="] };
 
 /**
