@@ -24,7 +24,7 @@ From weakest to strongest:
 
 | Mode | How | The agent can see the value? |
 |---|---|---|
-| **environment** | the value is put in the session's environment at start. This is how the API key of an [account](account.md) is to reach a session that Hive launches | yes, as every process that the session starts |
+| **environment** | the value is put in the session's environment at start. This is how the API key of an [account](account.md) reaches a session that Hive launches | yes, as every process that the session starts, and any other process of the same person on the node while it runs |
 | **helper** | the harness or tool calls a helper command when it needs the key, in a session that holds a grant | yes, through the helper, as any process of its session can |
 | **brokered connection** | Hive opens an authenticated endpoint (a local port, a tunnel, a signed request) and gives the agent only `host:port` or a ready tool | no |
 

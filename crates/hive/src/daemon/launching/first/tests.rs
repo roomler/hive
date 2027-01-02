@@ -39,6 +39,8 @@ use crate::setup::claude::{Context, OsDaemon, run as setup};
 const SHOP: &str = "019af463-8f9b-7001-8203-040506070809";
 const FARM: &str = "019af463-8f9b-7002-8203-040506070809";
 
+mod keyed;
+
 /// An account that pays by a login, and one that pays by a key.
 const BY_LOGIN: &str = "019af463-8f9b-7003-8203-040506070809";
 const BY_KEY: &str = "019af463-8f9b-7004-8203-040506070809";
@@ -153,6 +155,8 @@ impl Placed {
     fn first_over(&self, watching: &Watching) -> First {
         let policy = self.policy();
         First {
+            vault: super::keyed::of_the_home(&watching.files()),
+            paying: Mutex::default(),
             files: watching.files(),
             managed: vec![self.home.folder().join("managed.json")],
             policy: Box::new(move || match std::fs::read_to_string(&policy) {
@@ -759,6 +763,7 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
     list(&(profile("codex", "~/.codex") + &profile("claude-code", "~/.claude-studio")));
     let studio = here.person().join(".claude-studio");
     here.set_up(&studio);
+    here.set_up(&here.person().join(".claude-key"));
     let first = here.first();
     let workspace = places(&first)["shop"].workspace;
     let asked =
@@ -773,15 +778,16 @@ fn a_launch_on_an_account_gets_the_profile_that_the_accounts_file_names() {
     };
     let (of_login, of_key) = cannot(&first);
     assert_eq!(of_login, None);
-    let of_key = of_key.expect("no session starts on a key");
-    assert!(of_key.starts_with("pays by an API key"), "{of_key}");
+    let of_key = of_key.expect("no session starts on an account without its key");
+    let says = "pays by an API key, and the accounts file names none for it";
+    assert!(of_key.starts_with(says), "{of_key}");
     for account in [None, Some(account_of(BY_LOGIN))] {
         Logins::stands(&first, account.as_ref()).expect("a login of its own");
         let login = first.login(account.as_ref()).expect("a login");
         assert!(matches!(login, Login::Profile));
     }
     let by_key = words(Logins::stands(&first, Some(&account_of(BY_KEY))));
-    let says = "The account metered pays by an API key";
+    let says = "The account metered pays by an API key, and the accounts file names none for it";
     assert!(by_key.contains(says), "{by_key}");
     let by_key = words(asked(&first, account_of(BY_KEY)));
     assert!(by_key.contains(says), "{by_key}");
@@ -994,6 +1000,7 @@ fn the_router_places_a_launch_and_says_what_the_budgets_leave_it() {
             left: left.clone(),
             asks: None,
             passes: None,
+            pays: false,
         },
         asked: Vec::new(),
         looked: Some(looked(&default, None)),

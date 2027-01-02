@@ -35,6 +35,7 @@ use crate::enforce::launch::Left;
 
 mod by_the_order;
 mod into_a_checkout;
+mod metered;
 
 /// The commands of the sessions, as far as a launch: the launch `n` is of the session, the agent and the
 /// run `100 + n`.
@@ -52,6 +53,8 @@ struct Launching {
     turns: Arc<Mutex<Option<Withdrawn>>>,
     /// Gets the account of each launch that was placed, at every level.
     on: Arc<Mutex<Vec<Option<AccountRef>>>>,
+    /// Gets of each launch that was placed whether it pays by a key.
+    pays: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Serve for Launching {
@@ -83,12 +86,13 @@ impl Serve for Launching {
         let later = *lock(&self.later);
         let (read, looked) = (Arc::clone(&self.read), Arc::clone(&self.looked));
         let (steps, turns) = (Arc::clone(&self.steps), Arc::clone(&self.turns));
-        let on = Arc::clone(&self.on);
+        let (on, pays) = (Arc::clone(&self.on), Arc::clone(&self.pays));
         let job = move |deciding: &mut dyn Deciding| {
             *lock(&looked) = deciding.looked().cloned();
             let became = deciding.places(&asked)?;
             if let Ok(placement) = &became.placed {
                 lock(&on).push(account_of(placement).cloned());
+                lock(&pays).push(became.pays);
             }
             if let Some(steer) = lock(&turns).take() {
                 steer.says();
@@ -211,6 +215,7 @@ struct Hive {
     steps: Arc<Mutex<Vec<&'static str>>>,
     turns: Arc<Mutex<Option<Withdrawn>>>,
     on: Arc<Mutex<Vec<Option<AccountRef>>>>,
+    pays: Arc<Mutex<Vec<bool>>>,
     /// What the body of a launch names beside its project, its run and its brief.
     names: Value,
     /// How many commands were sent.
@@ -225,6 +230,7 @@ impl Hive {
         let mut played = played(home, level);
         let (later, read, looked) = (Arc::default(), Arc::default(), Arc::default());
         let (steps, turns, on) = (Arc::default(), Arc::default(), Arc::default());
+        let pays = Arc::default();
         played.hubbed.hub.steers();
         played.hubbed.hub.steered_by(Box::new(Launching {
             next: Arc::new(AtomicUsize::new(1)),
@@ -234,6 +240,7 @@ impl Hive {
             steps: Arc::clone(&steps),
             turns: Arc::clone(&turns),
             on: Arc::clone(&on),
+            pays: Arc::clone(&pays),
         }));
         Self {
             played,
@@ -243,6 +250,7 @@ impl Hive {
             steps,
             turns,
             on,
+            pays,
             names: json!({}),
             commands: 0,
         }

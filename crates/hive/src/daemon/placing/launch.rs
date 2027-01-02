@@ -35,6 +35,13 @@
 //!   accounts file (`super::listed`). It is one of the day of the launch, by the clock of the daemon: what was spent
 //!   before midnight counts in no launch after it, and a clock that is set back over midnight finds the day before as
 //!   it was left.
+//! - **An account that pays by a key** costs money with each request and has no window that would stop it. So a launch that
+//!   the order places there is refused at every level unless a budget of a day stands on that very account, set by the
+//!   accounts file or by a command ([`Facts::pays`]). It is refused as well where the log shows that Hive does not count
+//!   what is spent there (`super::uncounted`), since a budget holds nothing that nobody counts. A budget of the run or of the project does not take its place: it
+//!   bounds that work and not what the account costs. No other account is taken instead. The place of the account in
+//!   the order and its budget are the person's word for it, said once, so nobody is asked at each launch, and each
+//!   refusal by that budget names the account, that it pays by a key, and what is left of it today.
 //! - **The hold** is taken in the step that places the launch (`super::desk::Desk::launch`), in the name of
 //!   its session and its agent. It ends with the first request of them that is counted, with their end, with a
 //!   launch that did not begin, or by its time. It is in memory, so a daemon that starts holds nothing.
@@ -54,20 +61,23 @@
 //! - **What a refusal says** names no folder, but for the place of a project file that is to be written
 //!   ([`Uncapped`]), since it is the answer to a command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use hive_adapter::Declaration;
 use hive_api::contract::cost::CostLine;
 use hive_api::contract::error::Problem;
-use hive_core::account::Account;
+use hive_api::contract::views::CostSum;
+use hive_core::account::{Account, AccountKind};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::cost::{Money, PriceTable};
-use hive_core::event::budget::Reached;
+use hive_core::event::budget::{BoundPlace, Reached};
 use hive_core::event::placement::Level;
 use hive_core::event::{Data, Event};
-use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId};
+use hive_core::id::{
+    AccountId, AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
+};
 use hive_core::name::RoleName;
 use hive_core::place::Folder as Path;
 use hive_core::placement::{AccountRef, DialSetting, Placement, Tier};
@@ -75,16 +85,17 @@ use hive_core::spine::AgentRole;
 use hive_core::time::Timestamp;
 use hive_registry::problem::printable;
 use hive_router::accounts::Item;
-use hive_router::budget::{Budget, Place, Spending, Work, line};
+use hive_router::budget::{Budget, Place, Spending, Standing, Work, line};
 use hive_router::contract::{AccountState, For, NodeState, Request, Router, State};
 use hive_router::enforce::accounts::{Line, through};
 use hive_router::enforce::files::{of_list, steps};
-use hive_router::enforce::{Limits, pins};
+use hive_router::enforce::{Limits, account_of, pins};
 use hive_router::rules::Rules;
 use hive_router::rules::ways::{Answer, Ways};
 use hive_router::shadow::kind;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::places::Place as Folder;
+use hive_tui::page::words;
 
 use super::came::is_masked;
 use super::item::Estimated;
@@ -94,6 +105,7 @@ use super::prices::Prices;
 use super::runs::Runs;
 use super::spent::{Holds, Weighed};
 use super::step;
+use super::uncounted::Shown;
 use super::worker::{Around, NoFacts, Weighing, estimated, places, weighing, without_a_place};
 use crate::accounts::launch::OfOrder;
 use crate::enforce::launch::{Known, Launch, Left, NoLaunch, Uncapped, outcome};
@@ -257,6 +269,9 @@ pub struct Facts {
     above: BTreeSet<Path>,
     /// What the launch says that goes while other places are still being read ([`Self::as_read`]).
     reads: Option<String>,
+    /// The accounts that pay by a key with a budget of a day and on which Hive does not count what is spent, each with a
+    /// session that shows it (`super::uncounted`).
+    uncounted: BTreeMap<AccountId, Shown>,
 }
 
 /// The facts of the launch `asked` in the folder `folder`, whose files `around` holds. `at` is the time of the
@@ -276,6 +291,7 @@ pub fn facts(
         answered: None,
         kept: None,
         lines: &no_lines,
+        uncounted: &|_, _| None,
         ..*around
     };
     let around = if level == Level::Shadow {
@@ -313,6 +329,11 @@ pub fn facts(
         looked_for(*project, places, (asked.node, around.unnamed))
     };
     let uncapped = of.uncapped.iter().map(looked).collect();
+    let holds =
+        |account: &Account| (of.budgets.iter()).any(|one| one.place == Place::Account(account.id));
+    let paid = (around.accounts.iter()).filter(|one| one.kind == AccountKind::Api && holds(one));
+    let uncounted = paid.filter_map(|one| Some((one.id, (around.uncounted)(one.id, at)?)));
+    let uncounted = uncounted.collect();
     let (ways, way_out) = (around.stands).ways_and_way_out(asked.project, Some(at));
     let above = (runs.iter().skip(1))
         .flat_map(|run| places_of(around.tree, *run))
@@ -337,6 +358,7 @@ pub fn facts(
         uncapped,
         above,
         reads: None,
+        uncounted,
     })
 }
 
@@ -612,7 +634,9 @@ impl Facts {
                 ..no
             },
             _ => no,
-        })?;
+        })
+        .map_err(|no| self.by_its_budget(no, holds))
+        .and_then(|launch| self.pays(launch, holds))?;
         let lacks = self.reads.clone().into_iter().chain(self.without_a_place());
         let said: Vec<String> = lacks.chain(launch.unasked).collect();
         Ok(Launch {
@@ -644,6 +668,127 @@ impl Facts {
         }
         *order = order.clone().beside(level, by_budget);
         self.outcome(level, order, holds)
+    }
+}
+
+impl Facts {
+    /// The tightest budget of a day that stands on `account`.
+    fn day_of(&self, account: &Account) -> Option<Budget> {
+        let place = Place::Account(account.id);
+        let of_it = self.of.budgets.iter().filter(|one| one.place == place);
+        of_it.min_by_key(|one| one.cap).copied()
+    }
+
+    /// The account of `placement`, where that one pays by a key. A launch goes there under a budget of a day of that
+    /// account alone ([`Self::by_the_order`]).
+    pub fn payer(&self, placement: &Placement) -> Option<&Account> {
+        let Some(AccountRef::Listed { account }) = account_of(placement) else {
+            return None;
+        };
+        let of = |one: &&Account| one.id == *account && one.kind == AccountKind::Api;
+        self.accounts.iter().find(of)
+    }
+
+    /// The launch that was placed, unless it pays by a key on an account on which no budget of a day stands, or on one on
+    /// which Hive does not count what is spent. That refusal names the accounts that their own budget leaves out as the
+    /// launch did, since the order is asked with them.
+    fn pays(&self, launch: Launch, holds: &Holds) -> Result<Launch, NoLaunch> {
+        let Some(payer) = self.payer(&launch.placement) else {
+            return Ok(launch);
+        };
+        let refused = |words| {
+            Err(NoLaunch {
+                by_budget: launch.by_budget.clone(),
+                ..NoLaunch::saying(words)
+            })
+        };
+        let Some(budget) = self.day_of(payer) else {
+            return refused(format!(
+                "Hive launches nothing here: the account {} pays by an API key, so each request of this session costs money, and no budget of a day stands on that account, so nothing says what it may cost today. Write budget_per_day_usd = with the most dollars of a day in the block of that account in accounts.toml in the home of Hive, above its [[account.profile]], and launch this again. That line is your word that Hive may spend money there.",
+                payer.name
+            ));
+        };
+        if let Some(shown) = self.uncounted.get(&payer.id) {
+            let file = shown.file.as_ref();
+            let file = file.map(|file| format!(", in a file {file}"));
+            return refused(format!(
+                "Hive launches nothing here: the account {} pays by an API key, so each request of this session costs money, and Hive cannot count what is spent there. The model answered in the session {} on that account today, and no request of it is counted, so nobody knows what is left of the budget of the day. Launch this again in a minute, as Hive may still be reading what the session wrote. Where it stays so, look whether Claude Code wrote the conversation of that session below the folder projects of the profile of that account{}. If it did, the log of the daemon says why Hive does not read it. If it did not, as where a setting switches that off, Hive has nothing to count by. The account takes a launch again once a request of that session is counted, and by itself on the next day.",
+                payer.name,
+                shown.session,
+                file.unwrap_or_default()
+            ));
+        }
+        let left = match launch.left {
+            Left::Unknown(why) => {
+                Left::Unknown(format!("{} {why}", self.left_today(payer, budget, holds)))
+            }
+            left @ (Left::Unheld | Left::Within(_)) => left,
+        };
+        Ok(Launch { left, ..launch })
+    }
+
+    /// The refusal `no`, with who pays where the budget of an account that pays by a key refuses it, or money that is
+    /// held of that budget.
+    fn by_its_budget(&self, no: NoLaunch, holds: &Holds) -> NoLaunch {
+        let weighed = Weighed {
+            spends: &self.of.spends,
+            holds,
+        };
+        let refuses = |account: &Account| match &no.record {
+            Some(record) => {
+                let of = AccountRef::Listed {
+                    account: account.id,
+                };
+                matches!(&record.bound.place, BoundPlace::Account { account } if *account == of)
+            }
+            None => {
+                let held = || weighed.held(Place::Account(account.id), self.at);
+                no.since.is_some() && held().is_some()
+            }
+        };
+        let pays = self
+            .accounts
+            .iter()
+            .filter(|one| one.kind == AccountKind::Api);
+        let refusing = pays.filter(|one| refuses(one));
+        let said = refusing.filter_map(|one| Some(self.left_today(one, self.day_of(one)?, holds)));
+        let said: String = said.map(|one| format!(" {one}")).collect();
+        NoLaunch {
+            words: no.words + &said,
+            ..no
+        }
+    }
+
+    /// Who pays on the account `payer`, and what is left today of its `budget`, in a sentence each.
+    fn left_today(&self, payer: &Account, budget: Budget, holds: &Holds) -> String {
+        let weighed = Weighed {
+            spends: &self.of.spends,
+            holds,
+        };
+        let day = self.zone.day(self.at);
+        let standing = Standing {
+            budget,
+            day: Some(day),
+            spent: weighed.account(payer.id, day),
+            held: weighed.held(budget.place, self.at),
+        };
+        let amount = |money| {
+            words::money(&CostSum {
+                money,
+                ..CostSum::default()
+            })
+        };
+        // A request that nobody can estimate weighs nothing, so the sum says more than is left.
+        let is_known = standing.spent.is_whole() || standing.spent.estimate != Money::ZERO;
+        let left = Money::from_micros(standing.left())
+            .ok()
+            .filter(|_| is_known);
+        let left = left.map_or_else(|| "nobody knows how much".to_owned(), amount);
+        format!(
+            "The account {} pays by an API key, so each request costs money. Of its budget of {} a day {left} is left today.",
+            payer.name,
+            amount(budget.cap)
+        )
     }
 }
 
@@ -751,6 +896,9 @@ pub struct Became {
     /// The accounts before the one of the launch that the order passed over since no session can start on them here, or
     /// since their budget leaves them out, in a sentence for whoever launches.
     pub passes: Option<String>,
+    /// Whether it goes on an account that pays by a key, so under a budget of a day of that account ([`Facts::payer`]).
+    /// No other launch is given a key, whatever the accounts file says by the time the session starts.
+    pub pays: bool,
 }
 
 impl Became {
@@ -769,6 +917,7 @@ impl Became {
             left: Left::Unheld,
             asks: None,
             passes: None,
+            pays: false,
         }
     }
 }

@@ -108,6 +108,8 @@ pub mod named;
 pub mod off;
 mod texts;
 
+pub use first::uncounted;
+
 /// The words of this program before the word of the mode `keep`.
 const DAEMON: &str = "daemon";
 

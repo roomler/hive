@@ -59,7 +59,7 @@ use hive_claude::versions::worker::given;
 use hive_core::account::Account;
 use hive_core::cost::{Count, Money, PriceTable};
 use hive_core::event::budget::Reached;
-use hive_core::id::{AgentId, ProjectId, ReportedName, RunId, SessionId, WorkspaceId};
+use hive_core::id::{AccountId, AgentId, ProjectId, ReportedName, RunId, SessionId, WorkspaceId};
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{AgentRole, Project};
 use hive_core::time::Timestamp;
@@ -97,6 +97,7 @@ use super::runs::Runs;
 use super::spent::{Holds, Spends, Weighed};
 use super::step::stands;
 use super::types::Types;
+use super::uncounted::Shown;
 use crate::enforce::worker::{Known, Outcome, Record, outcome, waits};
 use crate::enforce::{Becomes, Spawn, WorkerType};
 
@@ -158,6 +159,9 @@ pub struct Around<'a> {
     pub lines: &'a dyn Fn(Option<Timestamp>) -> Result<Vec<CostLine>, Problem>,
     /// The types of workers that the session can call, read when it is called.
     pub types: &'a dyn Fn() -> Types,
+    /// A session that shows at a time that Hive does not count what is spent on an account (`super::uncounted`). It is
+    /// asked of an account that pays by a key, as a launch goes there.
+    pub uncounted: &'a dyn Fn(AccountId, Timestamp) -> Option<Shown>,
 }
 
 /// What the daemon knows of a spawn of one session at one time (the module doc).

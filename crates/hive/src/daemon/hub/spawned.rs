@@ -108,6 +108,7 @@ use crate::daemon::placing::lost::{Waits, allowed};
 use crate::daemon::placing::runs::Runs;
 use crate::daemon::placing::step::{self, EndedBy, Stood, Unplaced, Untested};
 use crate::daemon::placing::types::Types;
+use crate::daemon::placing::uncounted;
 use crate::daemon::placing::worker::{Around, NoFacts, facts, of_agent, starts_on};
 use crate::daemon::router::Routing;
 use crate::daemon::ruled::NotReached;
@@ -714,6 +715,15 @@ impl Spawned {
             kept: sums.at(followers.at(), one_of(&followers), &taken.world.accounts),
             lines: &lines,
             types: &Types::default,
+            uncounted: &|account, at| {
+                let look = uncounted::Look {
+                    tree,
+                    log: taken.log.as_ref(),
+                    zone: cost.zone(),
+                    counted: &|session, agent| step::is_counted(cost, session, agent),
+                };
+                look.on(account, at)
+            },
         };
         ask(around, cost)
     }
@@ -923,6 +933,8 @@ impl Spawned {
         self.reached.borrow_mut().extend(reached);
         Ok(match placed {
             Ok(launch) => Became {
+                pays: (judged.as_ref())
+                    .is_some_and(|facts| facts.payer(&launch.placement).is_some()),
                 placed: Ok(launch.placement),
                 kind: None,
                 events,

@@ -102,7 +102,7 @@ What `hive accounts` shows:
 
 Five things bound what the order can do:
 
-- **A profile must exist.** An account is skipped on a node where the person has not signed it in. So is one on which no session of a launch can start there: one that pays by a key, since Hive gives no session a key yet, one whose folder is not there, and one whose profile `hive setup claude` did not set up. Of two accounts whose profiles lead to one folder, as by a link, the login there counts for the first, so the second takes no session. Nothing is used up there, so nothing is asked, and the log of the daemon names the account with the reason. Once the accounts file lists an account, the list decides: the default profile of the harness takes a session only where an account of the list names it, and the refusal of a launch gives the lines that name it.
+- **A profile must exist.** An account is skipped on a node where the person has not signed it in. So is one on which no session of a launch can start there: one that pays by [a key that no session gets there](#a-launch-on-an-api-account), one whose folder is not there, and one whose profile `hive setup claude` did not set up. Of two accounts whose profiles lead to one folder, as by a link, the login there counts for the first, so the second takes no session. Nothing is used up there, so nothing is asked, and the log of the daemon names the account with the reason. Once the accounts file lists an account, the list decides: the default profile of the harness takes a session only where an account of the list names it, and the refusal of a launch gives the lines that name it.
 - **In-session workers share their parent's account.** Only a worker with a session of its own can be placed elsewhere. See [the two ways to host a worker](agent.md#two-ways-to-host-a-worker). A session the person started by hand therefore changes account as a whole, at its rotation.
 - **A reading has an age.** The same account may be in use outside Hive, so headroom can fall without Hive having spent it. That is why the rules are thresholds and not arithmetic. Once the reset in force at the latest reading has passed, the window counts as fresh, with nothing used, until the next reading: the reset that the reading names, or where it names none, the one that the last reading before it in its period named.
 - **A project can narrow the list**, by tag: a client's work on the client's account only. A file in a repository never names a person's accounts. It names a tag. See [Project](project.md).
@@ -219,10 +219,36 @@ provider = "anthropic"
 kind = "api"
 tags = ["work"]
 key = "vault:anthropic/work"      # a handle, not a value
-budget_per_day_usd = 60
+budget_per_day_usd = 60           # above the profile, as what stands below it is the profile's
+
+  [[account.profile]]
+  harness = "claude-code"
+  config_dir = "~/.claude-work"
 ```
 
 A node may hold several profiles of one harness, each in a configuration directory of its own. When the account signed in to a profile changes, the event names the harness, the account now signed in and the account that the profile held before, which says which account the profile held. It does not tell two profiles of one account apart: Hive knows one profile of an account on a node for a harness.
+
+### A launch on an API account
+
+Each request on an API account costs money, and no window stops it. Where no session gets the key there, or Hive could not count what one costs, the order passes the account over, as one without a profile. The refusal says why where no account is left, and else the log of the daemon does. A launch without a budget of the account is refused, with the line to add, and so is one where the log shows that nothing was counted. Hive starts a session there where all of this stands:
+
+- **The handle.** The account names the handle of its key in the accounts file of the home. A file of a repository names no account.
+- **The word of the vault.** The [vault](vault.md) holds that handle with the delivery `environment` and a scope that covers the project. The project is one that the home keeps with its folder, named in full: a path with `~`, a `node` or a link counts for nothing here. A project is kept [in the home or in its repositories](project.md#sketch) and never in both, so work in a checkout with a `.hive/project.toml` of its own gets no key. To give it one, what that file says goes into the one of the home, and the file of the checkout goes. Once that is committed, whoever else uses the file has it no more. The lists of the project files let the handle through. The value begins as a key of the provider does, so the handle of another secret, put there by a slip, is sent to nobody.
+- **The budget.** `budget_per_day_usd` stands on that account, or a budget that a command set there. One of the project or of the run holds beside it and does not take its place. The session gets what is left of it as its cap, and [cost](cost.md) says how far that can be passed.
+- **The level of the router.** It is `advise` or `enforce`. A home begins in [shadow](router.md#three-levels-of-control), where no budget holds a launch, so nothing starts there under one.
+- **The profile.** The account has a profile of Claude Code in the accounts file that `hive setup claude` set up. No settings file of the folder leads the requests of the session through another machine, as a proxy would: that machine would read the key.
+- **The count.** Hive counts what such a session costs by the conversation that Claude Code writes in the profile, and a budget holds nothing that is not counted. So nothing starts where Hive does not read that folder, since another user may write into it or into one above it. Nothing starts either where the model answered in a session of that day on the account, a minute ago or longer, and no request of that session is counted. The account takes a launch again once one is, and else on the next day. What the harness asks the model for beside the work, as the title of a session or a compaction, stands [in no conversation](harness.md#what-the-claude-code-adapter-stands-on) and is not in the day, so what is left is less than Hive says.
+
+```text
+$ hive secrets add vault:anthropic/work --delivery environment --project 0193a5b2-7c00-7abc-8def-0123456789af
+$ hive setup claude --config-dir ~/.claude-work
+```
+
+The place of the account in the order and its budget are the person's word that Hive may spend money there. They say it once, so no launch asks for it again. That word hangs on the lines of `accounts.toml`: a process of a session runs as the person and can write that file, so it could raise the budget, or name another handle that the vault lets the project use, for the next launch of the person.
+
+The key goes into the environment of the session, and its use is in the log before that. Every process that the session starts has it there, and can use it or send it away. So can any other process of yours on that node while the session runs, a session of another project among them, since a system lets a person's processes read each other: the scope of the handle says to whom Hive gives the key, and not who can take it there. Hive masks it in what it keeps of the session, and can do no more. A limit at the provider, on a key that Hive alone uses, bounds what such a process can spend.
+
+An API account takes only what the person launches themselves. A key that is changed in the vault reaches the next session, and a session that runs keeps the one that it started with.
 
 ## Open questions
 

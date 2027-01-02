@@ -17,11 +17,12 @@ use hive_core::cost::{Count, Money, PriceTable, TokenCountFields, TokenCounts};
 use hive_core::event::budget::{BudgetPlace, BudgetUnit, Set};
 use hive_core::event::placement::Level;
 use hive_core::event::{
-    Data, Event, EventFields, EventId, Kind, KindName, ReportKey, Source, agent, run, session,
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent, run,
+    session,
 };
 use hive_core::id::{
-    AccountFingerprint, AccountId, AgentId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
-    SessionId, WorkspaceId,
+    AccountFingerprint, AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES,
+    RunId, SessionId, WorkspaceId,
 };
 use hive_core::place::Folder;
 use hive_core::placement::{AccountRef, DialSetting};
@@ -49,6 +50,7 @@ use super::line::Lines;
 use super::prices::Prices;
 use super::runs::Runs;
 use super::types;
+use super::uncounted;
 use super::worker::{Around, Facts, NoFacts, facts};
 use crate::enforce::{Spawn, WorkerType};
 
@@ -149,6 +151,8 @@ pub struct World {
     /// The folders that are checkouts at the work and above it, the nearest first, each with the time since which it
     /// is one, or `None` where it is one since ever. Where there are none, the first of `checkouts` is the only one.
     pub roots: Vec<(&'static str, Option<Timestamp>)>,
+    /// The harness's own id of the session, where its start names one. Hive's id of it is derived from that then.
+    pub harness_id: Option<&'static str>,
     /// Whether the registry holds no file of a checkout.
     pub unloaded: bool,
     /// The project trees that the daemon had before the one of the files.
@@ -201,6 +205,7 @@ impl World {
             resumed: false,
             other: Vec::new(),
             roots: Vec::new(),
+            harness_id: None,
             unloaded: false,
             trees: Vec::new(),
             stood: BTreeMap::new(),
@@ -365,6 +370,19 @@ impl World {
         ]
     }
 
+    /// The session of the log, by Hive's id.
+    pub fn session(&self) -> SessionId {
+        let harness = "claude-code".parse().expect("a harness");
+        let id = self.of_the_harness();
+        id.map_or(session_id(31), |id| SessionId::derived(&harness, None, &id))
+    }
+
+    /// The harness's own id of that session.
+    fn of_the_harness(&self) -> Option<ExternalId> {
+        let id = self.harness_id?;
+        Some(ExternalId::from_reported(id).expect("an id of a test"))
+    }
+
     /// The log, but for the starts of the runs `without`.
     fn log(&self, without: &[u8]) -> MemoryStore {
         let person = PersonId::new(at(0), random(9));
@@ -398,7 +416,16 @@ impl World {
             })
         };
         let of_person = || Some(Actor::Person { person });
-        let session_started = EventId::new(at(0), random(104));
+        // The id of a start that names the harness's own id is derived from that one.
+        let derived = |harness_id| {
+            EventId::derived(&EventKey {
+                session: self.session(),
+                kind: KindName::of::<session::Started>(),
+                harness_id,
+            })
+        };
+        let made = EventId::new(at(0), random(104));
+        let session_started = self.of_the_harness().map_or(made, derived);
         // The id of a report is derived from the event that it is about.
         let reported = EventId::reported(&ReportKey {
             about: session_started,
@@ -449,22 +476,23 @@ impl World {
             EventFields {
                 run: Some(run_id(12)),
                 agent: Some(agent_id(21)),
-                session: Some(session_id(31)),
+                session: Some(self.session()),
                 at: at(5),
                 source: Source::Hook,
+                id: session_started,
                 ..fields(
                     104,
                     Data::SessionStarted(session::Started {
                         harness: "claude-code".parse().expect("a harness"),
                         workspace: WorkspaceId::new(at(0), random(7)),
-                        harness_id: None,
+                        harness_id: self.of_the_harness(),
                     }),
                 )
             },
             EventFields {
                 run: Some(run_id(12)),
                 agent: Some(agent_id(21)),
-                session: Some(session_id(31)),
+                session: Some(self.session()),
                 at: at(5),
                 source: Source::Hook,
                 id: reported,
@@ -647,6 +675,17 @@ impl World {
                 kept,
                 lines,
                 types: &|| types::of(&Disk, Some(&self.place()), Some(&self.config()), &[]),
+                uncounted: &|account, at| {
+                    let look = uncounted::Look {
+                        tree: &tree,
+                        log: &store.reader(),
+                        zone: &Zone::utc(),
+                        counted: &|session, _| {
+                            self.lines().iter().any(|one| one.session == session)
+                        },
+                    };
+                    look.on(account, at)
+                },
             })
         };
         let by_the_lines = of(None, &lines);
@@ -667,7 +706,7 @@ impl World {
             }),
             run: run_id(*run),
             agent: agent_id(21),
-            session: session_id(31),
+            session: self.session(),
             tier: None,
             role: None,
             account: self.account.clone(),

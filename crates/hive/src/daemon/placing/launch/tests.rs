@@ -1,9 +1,16 @@
+use std::num::NonZeroUsize;
+
+use hive_core::account::AccountFields;
 use hive_core::clock::NoEntropy;
 use hive_core::cost::Money;
 use hive_core::event::budget::{BoundPlace, BudgetPlace};
-use hive_core::event::{EventFields, EventId, Source, workspace};
-use hive_core::id::RANDOM_BYTES;
+use hive_core::event::{
+    EventFields, EventId, Source, model_request, session, tool, turn, workspace,
+};
+use hive_core::id::{ExternalId, RANDOM_BYTES, TurnId};
+use hive_core::name::RunName;
 use hive_core::place::System;
+use hive_core::spine::TurnEndCause;
 use hive_orch::inbox::record::Inbox;
 use hive_registry::file::{Disk, Files};
 use hive_registry::kinds::accounts::Using;
@@ -12,12 +19,16 @@ use hive_router::budget::{Budget, Spending};
 use hive_router::enforce::account_of;
 use hive_router::rules::stood::Stood;
 use hive_router::rules::ways::Why;
+use hive_store::contract::{
+    self, Difference, Page, Position, ReadError, Reader, Scope, StoreError, StoreId, Stored,
+};
 use hive_store::projections::limits::{self, Limits as Readings};
 use hive_store::projections::tree::Tree;
 
 use super::super::budgets::Told;
 use super::super::desk::{Back, Desk, Went};
 use super::super::door::testing::WAY_OUT;
+use super::super::uncounted;
 use super::super::world::{
     World, account_id, agent_id, at, declares, node, project_id, run_id, session_id, spawn,
 };
@@ -26,6 +37,7 @@ use crate::accounts::known::Look;
 use crate::accounts::launch::OfFile;
 use crate::accounts::skips::Skips;
 use crate::daemon::stamp::StampClock;
+use crate::enforce::launch::ByBudget;
 
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/placing/launch.rs";
@@ -550,7 +562,11 @@ fn on_the_api(
         |_, _| false,
         |_| false,
     );
-    placed.map(|(launch, _)| launch)
+    placed.map(|(launch, _)| {
+        let payer = facts.payer(&launch.placement).map(|one| one.id);
+        assert_eq!(payer, Some(account_id(1)), "{RULES}");
+        launch
+    })
 }
 
 /// A world with the API account 1, this budget of its day, and what work on it has spent.
@@ -580,12 +596,44 @@ fn the_budget_of_the_accounts_file_holds_a_launch_on_its_account() {
 
         let world = on_a_budget("launch-accounts-reached", cap, vec![(11, at(6), cap)]);
         let no = launched(&world).expect_err("its budget is reached");
+        let pays = "The account api pays by an API key, so each request costs money. Of its budget of $60.00 a day $0.00 is left today.";
+        assert!(no.words.contains(pays), "{}: {RULES}", no.words);
         let record = no.record.expect("the refusal of a budget is recorded");
         assert!(
             matches!(record.bound.place, BoundPlace::Account { .. }),
             "{level:?}"
         );
     }
+    // A command may have set a lower one, and the words are those of the one that refuses.
+    let mut world = on_a_budget("launch-accounts-lower", cap, vec![(11, at(6), 7_000_000)]);
+    let on_it = BudgetPlace::Account {
+        account: AccountRef::Listed {
+            account: account_id(1),
+        },
+    };
+    world.set = vec![(on_it, None, 7_000_000)];
+    let no = on_the_api(&Desk::default(), &world, (1, Level::Enforce), 10);
+    let no = no.expect_err("the budget of the command is reached").words;
+    let left = "Of its budget of $7.00 a day $0.00 is left today.";
+    assert!(no.contains(left), "{no}: {RULES}");
+
+    // Where the budget of a project refuses, who pays is no part of the reason.
+    let world = on_a_budget("launch-accounts-project", cap, vec![(11, at(6), 5_000_000)]);
+    world.limits("[limits]\nbudget_per_day_usd = 5\n");
+    let no = on_the_api(&Desk::default(), &world, (1, Level::Enforce), 10);
+    let no = no.expect_err("the budget of the project is reached");
+    let of = no
+        .record
+        .expect("the refusal of a budget is recorded")
+        .bound
+        .place;
+    assert!(matches!(of, BoundPlace::Project { .. }), "{RULES}");
+    assert!(
+        !no.words.contains("pays by an API key"),
+        "{}: {RULES}",
+        no.words
+    );
+
     let world = on_a_budget("launch-accounts-shadow", cap, Vec::new());
     let shadow = world.asks(|around| {
         let facts = facts(&launch(1), &world.place(), (at(10), Level::Shadow), around);
@@ -617,6 +665,8 @@ fn what_was_spent_on_an_account_and_nobody_knows_leaves_nobody_knowing_what_is_l
         words.contains("the budget of the account's day whose cost nobody knows"),
         "{words}"
     );
+    let pays = "The account api pays by an API key, so each request costs money. Of its budget of $60.00 a day nobody knows how much is left today.";
+    assert!(words.starts_with(pays), "{words}: {RULES}");
     assert_eq!(left(MIDNIGHT), micros(60_000_000), "{RULES}");
 }
 
@@ -678,6 +728,299 @@ fn launches_at_one_moment_see_what_is_held_for_each_other_and_each_gets_the_rest
     assert_eq!(enforce(1).expect("the first").left, micros(held), "{RULES}");
     let no = enforce(2).expect_err("all of it is held for the first");
     assert_eq!(Kind::of(&no), Kind::Held, "{}", no.words);
+    assert!(
+        no.words.contains("pays by an API key") && no.words.contains("$0.00 is left today"),
+        "{}: {RULES}",
+        no.words
+    );
+}
+
+/// An account that pays by a key takes no launch at any level without a budget of a day of its own. One of the run or
+/// of the project holds beside it and does not take its place. A budget that a command set there does as well as one
+/// of the accounts file, and an account with a login needs none. What another account has of it, which pays by a key as
+/// well and stands before this one, counts for that one alone.
+#[test]
+fn a_launch_on_an_account_that_pays_by_a_key_needs_a_budget_of_that_account() {
+    let of_the_project = BudgetPlace::Project {
+        project: project_id(1),
+    };
+    let of_the_account = BudgetPlace::Account {
+        account: AccountRef::Listed {
+            account: account_id(1),
+        },
+    };
+    let world = |name: &str| {
+        let mut world = on_a_budget(name, 1, Vec::new());
+        world.lists(None);
+        world.set = Vec::new();
+        world
+    };
+    for level in [Level::Advise, Level::Enforce] {
+        let launched = |world: &World| on_the_api(&Desk::default(), world, (1, level), 10);
+        let mut bare = world("launch-key-bare");
+        for set in [None, Some((of_the_project.clone(), None, 60_000_000))] {
+            bare.set = set.into_iter().collect();
+            let no = launched(&bare).expect_err("nothing holds the account");
+            for says in [
+                "the account api pays by an API key, so each request of this session costs money",
+                "no budget of a day stands on that account",
+                "Write budget_per_day_usd =",
+                "above its [[account.profile]]",
+            ] {
+                assert!(no.words.contains(says), "{level:?}: {}: {RULES}", no.words);
+            }
+            assert!(no.record.is_none(), "{level:?}: no budget refused it");
+        }
+        bare.set.clear();
+        let bare = known(&bare, &launch(1), 10);
+        let mut set = world("launch-key-set");
+        set.set = vec![(of_the_account.clone(), None, 7_000_000)];
+        let launch = launched(&set).expect("a command set a budget there");
+        assert_eq!(launch.left, micros(7_000_000), "{level:?}: {RULES}");
+
+        // The order is asked with the accounts that their budget leaves out, whoever refuses the launch.
+        let by_budget = vec![ByBudget {
+            account: account_id(2),
+            until: None,
+            reached: true,
+        }];
+        let launch = Launch {
+            by_budget: by_budget.clone(),
+            ..launch
+        };
+        let no = bare.pays(launch, &Holds::default());
+        let no = no.expect_err("nothing holds the account");
+        assert_eq!(no.by_budget, by_budget, "{RULES}");
+    }
+    let shadow = world("launch-key-shadow");
+    let order = the_api(&shadow);
+    let shadow = shadow.asks(|around| {
+        let facts = facts(&launch(1), &shadow.place(), (at(10), Level::Shadow), around);
+        let facts = facts.expect("the facts of a test");
+        facts.outcome(Level::Shadow, &order, &Holds::default())
+    });
+    let no = shadow.0.expect_err("nothing holds the account");
+    assert!(
+        no.words.contains("Write budget_per_day_usd ="),
+        "{}",
+        no.words
+    );
+
+    let world = world("launch-key-login");
+    let mut login = known(&world, &launch(1), 10);
+    let by_login = |one: Account| {
+        if one.id != account_id(1) {
+            return one;
+        }
+        let kind = AccountKind::Subscription;
+        let fields = AccountFields {
+            kind,
+            ..one.into_fields()
+        };
+        Account::new(fields).expect("an account of a test")
+    };
+    let accounts = std::mem::take(&mut login.accounts).into_iter();
+    login.accounts = accounts.map(by_login).collect();
+    let mut order = listed_in(&world, &login.accounts);
+    let order = (&login, Level::Advise, &mut order);
+    let launch = Desk::default().launch((order.0, order.1), order.2, |_, _| false, |_| false);
+    let (launch, _) = launch.expect("a login needs no budget");
+    assert_eq!(launch.left, Left::Unheld);
+    assert_eq!(login.payer(&launch.placement), None, "{RULES}");
+}
+
+/// A log that gives no event of any session.
+struct Unread(StoreId);
+
+impl Reader for Unread {
+    fn store(&self) -> StoreId {
+        self.0
+    }
+    fn read(&self, _: &Scope, _: Option<&Position>, _: NonZeroUsize) -> Result<Page, ReadError> {
+        Err(ReadError::Store(StoreError::new("the test fails the read")))
+    }
+    fn get(&self, _: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+        Err(StoreError::new("the test fails the read"))
+    }
+    fn counts(&self) -> Result<contract::Counts, StoreError> {
+        Err(StoreError::new("the test fails the read"))
+    }
+    fn difference(&self, _: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
+        Err(StoreError::new("the test fails the read"))
+    }
+    fn run_named(&self, _: ProjectId, _: &RunName) -> Result<Option<RunId>, StoreError> {
+        Err(StoreError::new("the test fails the read"))
+    }
+}
+
+/// An account whose budget nobody counts against takes no launch: a session that Hive launched there called a tool, or a
+/// turn of it ended in order, that day and a minute ago or longer, and no request of it is counted. A turn that was
+/// stopped and one whose request failed leave nothing to count, and close the account for nobody. Each event of the
+/// session counts, however many it has, and where the log does not give them the session closes the account. The refusal
+/// names the file of the conversation by the id that the harness gave the session, and no file where nobody knows that id.
+#[test]
+fn a_launch_on_an_account_where_hive_counts_nothing_of_a_session_is_refused() {
+    let in_session = |n: u16, minutes: i64, data: Data| {
+        let mut random = [0xb7; RANDOM_BYTES];
+        random[..2].copy_from_slice(&n.to_be_bytes());
+        let fields = EventFields {
+            id: EventId::new(at(0), random),
+            at: at(minutes),
+            node: node(),
+            source: Source::Hook,
+            run: Some(run_id(12)),
+            agent: Some(agent_id(21)),
+            session: Some(session_id(31)),
+            turn: Some(TurnId::new(at(0), [0x71; RANDOM_BYTES])),
+            actor: None,
+            data,
+        };
+        let launched = matches!(fields.data, Data::SessionLaunched(_));
+        let fields = EventFields {
+            source: if launched { Source::Hive } else { Source::Hook },
+            turn: fields.turn.filter(|_| !launched),
+            ..fields
+        };
+        let event = Event::new(fields).expect("an event of a test keeps its rules");
+        serde_json::to_string(&event).expect("its text")
+    };
+    let launched = || {
+        let first = session::Launched {
+            rotation: None,
+            carry: None,
+            continues: None,
+        };
+        in_session(0xb0, 5, Data::SessionLaunched(first))
+    };
+    let name = |name: &str| ExternalId::from_reported(name).expect("a name of a test");
+    let called = || {
+        let called = tool::Called {
+            harness_id: None,
+            tool: name("Read"),
+            class: None,
+        };
+        in_session(0xb1, 7, Data::ToolCalled(called))
+    };
+    let ended = |cause: TurnEndCause| {
+        let goes_on = None;
+        in_session(0xb2, 7, Data::TurnEnded(turn::Ended { cause, goes_on }))
+    };
+    let finished = || ended(TurnEndCause::Finished {});
+    let failed_as = |n: u16| {
+        let failed = model_request::Failed {
+            harness_id: None,
+            error: name("authentication_failed"),
+        };
+        in_session(n, 7, Data::ModelRequestFailed(failed))
+    };
+    let failed = || failed_as(0xb3);
+    let many = [launched()]
+        .into_iter()
+        .chain((0x200..0x200 + 300).map(failed_as));
+    let day = 24 * 60;
+    for (case, more, minutes, is_refused) in [
+        ("a tool", vec![launched(), called()], 8, true),
+        ("a turn", vec![launched(), finished()], 8, true),
+        ("at once", vec![launched(), called()], 7, false),
+        ("the day after", vec![launched(), called()], day, false),
+        ("the person's own", vec![called()], 8, false),
+        (
+            "stopped",
+            vec![launched(), ended(TurnEndCause::Interrupted {})],
+            8,
+            false,
+        ),
+        (
+            "a wrong key",
+            vec![launched(), finished(), failed()],
+            8,
+            false,
+        ),
+        (
+            "a failure after a tool",
+            vec![launched(), called(), failed(), finished()],
+            8,
+            true,
+        ),
+        (
+            "behind many others",
+            many.chain([called()]).collect(),
+            8,
+            true,
+        ),
+    ] {
+        for level in [Level::Advise, Level::Enforce] {
+            let world = |spent, account| {
+                let mut world = on_a_budget("launch-uncounted", 60_000_000, spent);
+                world.more.clone_from(&more);
+                world.account = Some(AccountRef::Listed {
+                    account: account_id(account),
+                });
+                on_the_api(&Desk::default(), &world, (1, level), minutes)
+            };
+            let case = format!("{case}, {level:?}");
+            match world(Vec::new(), 1) {
+                Ok(_) => assert!(!is_refused, "{case}"),
+                Err(no) => {
+                    assert!(is_refused, "{case}: {}", no.words);
+                    let session = session_id(31).to_string();
+                    for says in [
+                        "the account api pays by an API key",
+                        "cannot count",
+                        &format!("answered in the session {session} on that account today"),
+                        "below the folder projects of the profile of that account. If it did",
+                        "by itself on the next day",
+                    ] {
+                        assert!(no.words.contains(says), "{case}: {}", no.words);
+                    }
+                    assert!(!no.words.contains(".jsonl"), "{case}: {}", no.words);
+                }
+            }
+            let counted = world(vec![(12, at(6), 1)], 1);
+            assert!(counted.is_ok(), "a request is counted: {case}");
+            let elsewhere = world(Vec::new(), 2);
+            assert!(elsewhere.is_ok(), "on another account: {case}");
+        }
+    }
+
+    for (harness_id, file) in [
+        (
+            "0f5a6c1e-2b7d-4e93-8a40-5d1c9e7b3f26",
+            Some("0f5a6c1e-2b7d-4e93-8a40-5d1c9e7b3f26.jsonl"),
+        ),
+        ("../plums", None),
+    ] {
+        let mut world = on_a_budget("launch-uncounted-file", 60_000_000, Vec::new());
+        world.harness_id = Some(harness_id);
+        let session = world.session().to_string();
+        let of_it = |text: String| text.replace(&session_id(31).to_string(), &session);
+        world.more = vec![of_it(launched()), of_it(called())];
+        let no = on_the_api(&Desk::default(), &world, (1, Level::Enforce), 8);
+        let no = no.expect_err("nothing of it is counted").words;
+        assert!(no.contains(&session), "{no}: {RULES}");
+        let named = file.map(|file| {
+            format!("below the folder projects of the profile of that account, in a file {file}. ")
+        });
+        match named {
+            Some(named) => assert!(no.contains(&named), "{no}: {RULES}"),
+            None => assert!(!no.contains("in a file"), "{no}: {RULES}"),
+        }
+        assert!(!no.contains(&format!("{session}.jsonl")), "{no}: {RULES}");
+    }
+
+    let mut world = on_a_budget("launch-uncounted-log", 60_000_000, Vec::new());
+    world.more = vec![launched()];
+    let look = uncounted::Look {
+        tree: &world.tree(),
+        log: &Unread(StoreId::from_uuid(uuid::Uuid::from_u128(1))),
+        zone: &Zone::utc(),
+        counted: &|_, _| false,
+    };
+    let shown = uncounted::Shown {
+        session: session_id(31),
+        file: None,
+    };
+    assert_eq!(look.on(account_id(1), at(8)), Some(shown), "{RULES}");
 }
 
 /// In shadow the routes alone choose where no budget holds the launch, and one that a budget holds is refused,

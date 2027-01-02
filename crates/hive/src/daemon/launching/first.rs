@@ -6,8 +6,8 @@
 //! |---|---|---|
 //! | placement | the model, the effort and the account that the router and the budgets give a launch, in the tier that the person named where they named one (`placing/launch.rs`) | what a budget, a pin or a limit of the project refuses, in their words, and what the look before the job refuses for the profile of the placement |
 //! | workspace | the folder of the placement, one that a project file declares for the project on this node, as the file system resolves it | a folder that no file declares, one of another project, one that is not there now, a placement on another node |
-//! | profile | with an account of the person's list, its profile of the harness on this node; with none, the default profile of the user. Right before the start, whether one may still start on it | an account that is not listed or has no profile here |
-//! | login | the profile's own, which the harness reads and Hive never does | an account that pays by a key |
+//! | profile | with an account of the person's list, its profile of the harness on this node; with none, the default profile of the user. Right before the start, whether one may still start on it, and last the key of an account that pays by one, out of the vault (`first/keyed.rs`) | an account that is not listed or has no profile here; a handle that the vault does not hold, or does not give to this project |
+//! | login | the profile's own, which the harness reads and Hive never does, or the key of an account that pays by one | an account of another provider, and one that names no key |
 //! | definitions | none: the session runs as the person's own configuration makes it | a role |
 //! | bodies | the brief and each prompt, kept as it was written once it is searched (`texts.rs`) | a text that holds a value of the vault, and one that cannot be searched |
 //! | definitions of a run | what the files define for the project now, as for a run that a hook opens | nothing |
@@ -56,10 +56,15 @@
 //! look ([`Looked::files`]). The daemon takes the checkout up once the launch is in the log. The text of the folder, of which
 //! a launch names the id, is the one that `hive steer launch` left (`launching/named.rs`).
 //!
+//! **An account that pays by a key** takes what the person launches themselves and nothing else, until they say which
+//! other runs may spend there. That it has a budget of its own is asked where the launch is placed
+//! (`placing/launch.rs`).
+//!
 //! The program of the harness and the places of the settings that an administrator manages are looked up
 //! once, as the part starts ([`seams`]), and only while the setting steer of the
 //! installation is on (`parts.rs`, `Part::may_launch_by`).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -69,13 +74,13 @@ use hive_adapter::Launch;
 use hive_claude::adapter::harness;
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Logins, account};
-use hive_claude::launch::env::{DEFAULT_PROFILE, Login};
+use hive_claude::launch::env::{DEFAULT_PROFILE, KeyValue, Login};
 use hive_claude::launch::native;
 use hive_core::account::AccountKind;
 use hive_core::actor::Actor;
 use hive_core::clock::Clock;
 use hive_core::event::run;
-use hive_core::id::{AccountId, NodeId, ProjectId, WorkspaceId};
+use hive_core::id::{AccountId, NodeId, ProjectId, SessionId, WorkspaceId};
 use hive_core::name::RoleName;
 use hive_core::place::Folder;
 use hive_core::placement::{AccountRef, Placement, Tier};
@@ -87,6 +92,7 @@ use crate::daemon::home;
 use crate::daemon::launched::commands::{
     LaunchSeams, NotLaunched, Placed, Placing, Profiles, Runs, ToPlace, Workspaces,
 };
+use crate::daemon::launched::keys::{KeyOf, Records};
 use crate::daemon::launched::said::{self, NO_YES};
 use crate::daemon::launched::spawn::{POLICY, policy_under};
 use crate::daemon::launching::named::Named;
@@ -100,6 +106,10 @@ use crate::sanitizer::HomeSanitizer;
 use crate::setup::harness::keeps;
 use crate::setup::shell::quoted;
 
+mod keyed;
+
+pub use keyed::uncounted;
+
 /// The seams of the first case, over what the definition files say.
 pub struct First {
     files: OfFiles,
@@ -111,6 +121,10 @@ pub struct First {
     looked: Mutex<Option<Looked>>,
     /// The folders that launches named, for the look before one.
     left: Option<Named>,
+    /// What opens the vault of the home, for the key of an account that pays by one.
+    vault: keyed::Opens,
+    /// The sessions that were placed on an account that pays by a key, and were given none yet.
+    paying: Mutex<BTreeSet<SessionId>>,
 }
 
 /// Gives the policy of the harness that the keys of the user hold, or none.
@@ -120,6 +134,8 @@ impl First {
     /// The seams over `files`, with these settings of the administrator and this key of the user for the policy.
     fn over(files: OfFiles, managed: Vec<PathBuf>, policy: String) -> Self {
         Self {
+            vault: keyed::of_the_home(&files),
+            paying: Mutex::default(),
             files,
             managed,
             policy: Box::new(move || policy_under(&policy)),
@@ -209,6 +225,18 @@ impl Placing for ByTheRouter {
             Ok(placement) => {
                 self.0.goes_by(deciding.looked());
                 self.0.lets(&placement)?;
+                if self.0.login(account(&placement))? == Login::Key {
+                    if !is_of_a_person {
+                        return not(
+                            "Only the person launches a session on an account that pays by an API key.",
+                        );
+                    }
+                    // By the files of now it pays, and by those that placed it it does not.
+                    if !became.pays {
+                        return not(NOT_IN_TIME);
+                    }
+                    lock(&self.0.paying).insert(asked.session);
+                }
                 Ok(Placed {
                     placement,
                     parent: None,
@@ -239,9 +267,6 @@ pub fn instead_of_the_accounts(files: &OfFiles, snapshot: &Snapshot) -> Option<S
 fn startable(found: Option<PathBuf>) -> Option<PathBuf> {
     found.filter(|program| native(program).is_ok())
 }
-
-/// Why no session starts on an account that pays by a key, behind its name.
-const BY_KEY: &str = "pays by an API key, and Hive gives no session a key yet";
 
 /// Why a launch is refused of which the look before its job says nothing.
 const NOT_IN_TIME: &str = "Hive launched nothing: it did not look in time at what the folder and the profile of this session bring, or the files that name them changed meanwhile. Launch again.";
@@ -384,6 +409,10 @@ impl Profiles for First {
         self.may_start(&launch.profile, &launch.workspace, None)
             .or_else(not)
     }
+
+    fn key(&self, of: KeyOf<'_>, records: &Records<'_>) -> io::Result<KeyValue> {
+        self.key_of(of, records)
+    }
 }
 
 impl Looks for First {
@@ -418,7 +447,8 @@ impl Looks for First {
         };
         let folder = Path::new(folder.as_str());
         // It was asked for when the files were read. A link may lie at its path by now.
-        let stands = match folder_there(folder) {
+        let now = folder_there(folder);
+        let stands = match &now {
             Some(now) if now.workspace(self.files.node()) == workspace => LaunchStands::Itself,
             Some(_) => LaunchStands::Another,
             None => LaunchStands::Nothing,
@@ -431,17 +461,10 @@ impl Looks for First {
         let listed = accounts::of(&snapshot)
             .into_iter()
             .flat_map(|file| &file.listed);
-        // No session starts on an account that pays by a key ([`Logins::stands`]).
-        let (listed, by_key): (Vec<_>, Vec<_>) =
-            listed.partition(|one| one.account.kind == AccountKind::Subscription);
-        let by_key = by_key
-            .into_iter()
-            .map(|one| (one.account.id, BY_KEY.to_owned()));
-        looked.cannot.extend(by_key);
-        let listed = listed.into_iter().map(|one| AccountRef::Listed {
-            account: one.account.id,
-        });
-        for account in iter::once(None).chain(listed.map(Some)) {
+        for listed in iter::once(None).chain(listed.map(Some)) {
+            let account = listed.map(|one| AccountRef::Listed {
+                account: one.account.id,
+            });
             let mut gone = None;
             let stands = |named: &ConfigDir, folder: &Path| {
                 let is_there = self.files.profile(named).is_some();
@@ -454,6 +477,12 @@ impl Looks for First {
                 Some(AccountRef::Listed { account }) => Some(*account),
                 _ => None,
             };
+            let pays = listed.filter(|one| one.account.kind == AccountKind::Api);
+            let pays = pays.zip(profile.as_ref().ok()).zip(now.as_ref());
+            // The job says of a folder that is not there.
+            let pays = pays.and_then(|((listed, profile), now)| {
+                self.gets_no_key(&snapshot, listed, (project, now), profile)
+            });
             let cannot = match (&gone, &profile) {
                 (Some(folder), _) => Some(format!(
                     "has its profile in {}, which is not there",
@@ -463,15 +492,14 @@ impl Looks for First {
                     "has a profile that Hive did not set up, in {}, so nothing would report the session: run hive setup claude with that --config-dir first",
                     profile.display()
                 )),
-                _ => None,
+                _ => pays,
             };
             looked.cannot.extend(of.zip(cannot));
             looked.gone.extend(gone);
-            if let Ok(profile) = profile {
-                (looked.on)
-                    .entry(profile)
-                    .or_insert_with_key(|profile| self.may_start(profile, folder, tier).err());
-            }
+            let Ok(profile) = profile else { continue };
+            (looked.on)
+                .entry(profile)
+                .or_insert_with_key(|profile| self.may_start(profile, folder, tier).err());
         }
         looked
     }
@@ -515,11 +543,22 @@ impl First {
         let account = account(placement);
         Logins::stands(self, account)?;
         let looked = self.found(placement)?;
-        match looked.on.get(&self.profile_found(&looked, account)?) {
+        let may = |may: Option<&Option<String>>| match may {
             Some(None) => Ok(()),
             Some(Some(why)) => not(why),
             None => not(NOT_IN_TIME),
+        };
+        let profile = self.profile_found(&looked, account)?;
+        // The order passes such an account over, so the router places nothing there.
+        if let Some(AccountRef::Listed { account: of }) = account
+            && self.login(account)? == Login::Key
+            && let Some(why) = looked.cannot.get(of)
+        {
+            let snapshot = self.snapshot();
+            let name = &listed(&snapshot, *of)?.account.name;
+            return not(format!("The account {name} {why}."));
         }
+        may(looked.on.get(&profile))
     }
 
     /// Whether a session may start in `workspace` on `profile`, or why not, in words for the person: what the
@@ -592,9 +631,16 @@ impl First {
 }
 
 impl Logins for First {
-    /// The login of the profile, always: the harness reads it itself.
-    fn login(&self, _: Option<&AccountRef>) -> io::Result<Login> {
-        Ok(Login::Profile)
+    /// The login of the profile, which the harness reads itself, but for an account that pays by a key.
+    fn login(&self, account: Option<&AccountRef>) -> io::Result<Login> {
+        let Some(AccountRef::Listed { account }) = account else {
+            return Ok(Login::Profile);
+        };
+        let snapshot = self.files.snapshot();
+        Ok(match listed(&snapshot, *account)?.account.kind {
+            AccountKind::Subscription => Login::Profile,
+            AccountKind::Api => Login::Key,
+        })
     }
 
     fn stands(&self, account: Option<&AccountRef>) -> io::Result<()> {
@@ -605,10 +651,7 @@ impl Logins for First {
         let listed = listed(&snapshot, *account)?;
         match listed.account.kind {
             AccountKind::Subscription => Ok(()),
-            AccountKind::Api => not(format!(
-                "The account {} pays by an API key, and Hive gives no session a key yet: launch on an account with a login of its own.",
-                listed.account.name
-            )),
+            AccountKind::Api => keyed::handle_of(listed).map(drop),
         }
     }
 }
