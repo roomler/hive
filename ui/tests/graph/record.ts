@@ -4,7 +4,8 @@
 // the pictures of `picture.test.ts`. With `--check` it writes nothing, and ends with 1 where a
 // fixture is not what the mock answers now; the flow "the recorded answers of the graph are what
 // the mock answers now" of `ends/graph.ends.ts` holds the same in the lane of the browser flows,
-// which has the mock.
+// which has the mock. A field that the contract gained since the recording is named and makes no
+// fixture wrong (`../kit/gained.ts`), and the next recording takes it in.
 //
 // What is recorded is what the loader of the graph asks (`../../src/tabs/graph/load.ts`), through
 // the client of the page: the list of runs, and the run of the log with the card of its agent of
@@ -26,6 +27,7 @@ import type { AgentId, RunId } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { loadRun, loadRuns } from "../../src/tabs/graph/load.ts";
 import { mock, type Server } from "../kit/ends/servers.ts";
+import { same } from "../kit/gained.ts";
 import { mockProgram } from "../kit/record.ts";
 
 /** The folder `ui/`. */
@@ -126,9 +128,10 @@ export function text(file: File): string {
   return `${JSON.stringify(file, null, 1)}\n`;
 }
 
-/** The fixtures that differ from what the mock answers now, by their files; with `write`, each
- * fixture is written instead. */
-export async function differing(write: boolean, start: (log: string) => Promise<Server> = bare): Promise<string[]> {
+/** The fixtures that differ from what the mock answers now, by their files, but for the fields that the
+ * contract gained since, whose names go into `gained`; with `write`, each fixture is
+ * written instead. */
+export async function differing(write: boolean, start: (log: string) => Promise<Server> = bare, gained: Set<string> = new Set()): Promise<string[]> {
   const differ: string[] = [];
   for (const log of SAMPLES) {
     const running = await start(log);
@@ -136,11 +139,11 @@ export async function differing(write: boolean, start: (log: string) => Promise<
       for (const after of checkpoints(log)) {
         await running.release!(after);
         const file = path(log, after);
-        const made = text(await record(running, log, after));
+        const made = await record(running, log, after);
         if (write) {
           mkdirSync(join(file, ".."), { recursive: true });
-          writeFileSync(file, made);
-        } else if (!existsSync(file) || readFileSync(file, "utf8") !== made) differ.push(file);
+          writeFileSync(file, text(made));
+        } else if (!existsSync(file) || !same(readFileSync(file, "utf8"), made, text, gained)) differ.push(file);
       }
     } finally {
       await running.stop();
@@ -166,7 +169,9 @@ function bare(log: string): Promise<Server> {
 
 if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const check = process.argv.includes("--check");
-  const differ = await differing(!check);
+  const gained = new Set<string>();
+  const differ = await differing(!check, bare, gained);
+  for (const name of gained) console.log(`${name} is new since the recording, and may be left out: the next recording takes it in`);
   for (const file of differ) console.error(`${file} is not what the mock answers now`);
   process.exitCode = differ.length === 0 ? 0 : 1;
 }
