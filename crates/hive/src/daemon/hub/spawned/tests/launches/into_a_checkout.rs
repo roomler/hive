@@ -720,16 +720,22 @@ fn a_launch_whose_group_did_not_commit_leaves_no_checkout() {
 
 /// A part that launches brings its checkout as a command does (`served.rs`, A part that decides): once the log has the
 /// launch. Where its group did not commit nothing is taken up, and neither where the job went by the reading, or had a
-/// place by it once, and recorded something that is no launch.
+/// place by it, and recorded something that is no launch. A job that names another reading once it has its place
+/// brings the checkout of the one by which it was placed.
 #[test]
 fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
     for (what, is_launched, cut) in [
         ("launched", true, false),
         ("not kept", true, true),
         ("no launch", false, false),
-        ("refused before", false, false),
+        ("placed", false, false),
+        ("placed, with a start of before", false, false),
+        ("placed by one reading and then by another", true, false),
     ] {
-        let mut daemon = Daemon::over(Homely::new("launch-part"), |home, _| till(home, ""));
+        let mut daemon = Daemon::over(Homely::new("launch-part"), |home, _| {
+            till(home, "");
+            checkout(home, "other", 4, "name = \"other\"\n");
+        });
         let cuts = Arc::new(AtomicBool::new(cut));
         let hub = &mut daemon.hive.played.hubbed.hub;
         let handed = hub.hand_over(|store| {
@@ -737,25 +743,29 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
             Ok((Cuts { store, cuts }, ()))
         });
         handed.expect("the keeper of the test takes the store");
-        let folder = folder_of(&daemon.at("till"));
-        let mut body = LaunchBody::new(project_id(3), "go".to_owned());
-        body.workspace = Some(daemon.leaves(&folder));
+        let [laid, other_laid] = [("till", 3), ("other", 4)].map(|(name, project)| {
+            let folder = folder_of(&daemon.at(name));
+            let mut body = LaunchBody::new(project_id(project), "go".to_owned());
+            body.workspace = Some(daemon.leaves(&folder));
+            let hub = &mut daemon.hive.played.hubbed.hub;
+            let laid = read_here(hub.reads_for_launch(&body).expect("the hub has a router"));
+            assert!(laid.tried().is_some(), "the premise: {name}");
+            laid
+        });
         let hub = &mut daemon.hive.played.hubbed.hub;
-        let laid = read_here(hub.reads_for_launch(&body).expect("the hub has a router"));
-        let asked = |run: u8, opens: bool| ToPlace {
+        let asked = |run: u8| ToPlace {
             project: project_id(3),
             role: None,
             tier: None,
             node: hub.installation.node,
             run: run_id(run),
-            opens,
+            opens: true,
             cap: None,
             knows: None,
-            agent: agent_id(101),
-            session: session_id(101),
+            agent: agent_id(run),
+            session: session_id(run),
         };
-        // The log holds no start of the run that the other one joins.
-        let (launch, other) = (asked(101, true), asked(102, false));
+        let (launch, other) = (asked(101), asked(102));
         let actor = Actor::Person {
             person: PersonId::new(at(0), [7; RANDOM_BYTES]),
         };
@@ -763,12 +773,24 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
             deciding.goes_by(laid);
             if is_launched {
                 let became = deciding.places(&launch)?;
+                if what.ends_with("another") {
+                    deciding.goes_by(other_laid);
+                }
                 return written(deciding, became, (&launch, &actor), None);
             }
-            if what == "refused before" {
-                let placed = [&launch, &other].map(|asked| deciding.places(asked));
-                let placed = placed.map(|became| became.is_ok_and(|one| one.placed.is_ok()));
-                assert_eq!(placed, [true, false], "the premise: {RULES}");
+            if what.ends_with("before") {
+                let launched = session::Launched {
+                    rotation: None,
+                    carry: None,
+                    continues: None,
+                };
+                let of_it = (Some(launch.agent), Some(launch.session));
+                let launched = event_of(&launch, 3, of_it, launched.into());
+                let text = serde_json::to_string(&launched).expect("an event writes");
+                deciding.writer().append(vec![text])?;
+            }
+            if what.starts_with("placed") {
+                assert!(deciding.places(&launch)?.placed.is_ok(), "the premise");
             }
             let started = agent::Started {
                 parent: None,
@@ -797,9 +819,9 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
         let is_recorded = matches!(decided, Ok(Done::Recorded { .. }));
         assert_eq!(is_recorded, !cut, "{what}: {RULES}");
         let is_taken_up = daemon.checkouts.takes().contains(&"taken up");
-        assert_eq!(is_taken_up, what == "launched", "{what}: {RULES}");
-        let folders = daemon.folders(3).len();
-        assert_eq!(folders, usize::from(is_taken_up), "{what}: {RULES}");
+        assert_eq!(is_taken_up, is_launched && !cut, "{what}: {RULES}");
+        let folders = [3, 4].map(|project| daemon.folders(project).len());
+        assert_eq!(folders, [usize::from(is_taken_up), 0], "{what}: {RULES}");
     }
 }
 

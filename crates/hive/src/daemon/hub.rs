@@ -225,7 +225,7 @@ use hive_claude::sessions::Record;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::handle::SecretRef;
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId,
@@ -245,8 +245,8 @@ use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask, Go, Point};
 use hive_rules::list::asker::{ASK_MOST, Asked as RulesAsked};
 use hive_store::contract::{
-    Appended, Blobs, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale, Store,
-    StoreError,
+    Appended, Blobs, Entry, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale,
+    Store, StoreError, Stored,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::places::Resolve;
@@ -1966,11 +1966,10 @@ struct OfALaunch {
 }
 
 impl OfALaunch {
-    /// The job `decided`, by the reading `laid` of its launch. One that is refused, and one that launched nothing,
+    /// The job launched by the reading `laid`. One that is refused, and one that launched nothing, has none, and
     /// leaves the files as they were.
-    fn is_of(&self, decided: &Decided, laid: Option<&Laid>) {
-        let recorded = matches!(decided, Decided::Recorded { .. });
-        *lock(&self.tried) = laid.and_then(Laid::tried).filter(|_| recorded).cloned();
+    fn is_of(&self, laid: Option<&Laid>) {
+        *lock(&self.tried) = laid.and_then(Laid::tried).cloned();
     }
 
     /// The checkout counts from here on, before anybody reads that the launch stands. Where nobody knows whether the
@@ -2005,15 +2004,45 @@ struct Decides<'a, S> {
     switched: Option<&'a Switched>,
     /// The last look of the command at the setting steer, right where it acts.
     last: &'a LastLook,
-    /// Whether the launch that the job asked a place for last has one.
-    is_placed: bool,
+    /// The place that the job was given for its launch.
+    place: Option<Placed>,
 }
 
+/// The place of a launch that a job was given.
+struct Placed {
+    session: SessionId,
+    /// The reading by which it was given. The job can name another one since.
+    laid: Option<Arc<Laid>>,
+    /// How far the log went by then, as the writer sees it.
+    from: Option<Position>,
+}
+
+/// What a second launch of one job is refused with.
+const ONE_LAUNCH: &str = "Hive starts one session with one command, and this one has the place for its session already, so the other one is not started. Start it with a command of its own.";
+
 impl<S: Store> Decides<'_, S> {
-    /// The reading by which the job launches, or `None` where it has no place for a launch: what such a job records is
-    /// something else.
-    fn launches_by(&self) -> Option<&Laid> {
-        self.laid.as_deref().filter(|_| self.is_placed)
+    /// The reading by which the job launched what `decided` says, where that brings a checkout: the one by which its
+    /// place was given. `None` where the job has no place, or recorded no start of the session of that place.
+    fn launches_by(&self, decided: &Decided) -> Option<&Laid> {
+        let place =
+            (self.place.as_ref()).filter(|_| matches!(decided, Decided::Recorded { .. }))?;
+        let laid = place
+            .laid
+            .as_deref()
+            .filter(|laid| laid.tried().is_some())?;
+        let is_a_start = |stored: &Stored| {
+            matches!(&stored.event, ReadEvent::Read(event)
+                if matches!(event.data, Data::SessionLaunched(_) | Data::SessionResumed(_)))
+        };
+        let mut has_started = false;
+        super::served::Writing::view(&self.on, &mut |reader| {
+            let scope = Scope::Session(place.session);
+            // One that does not read leaves the files as they were. The first hook of the session brings the checkout.
+            let page = reader.read(&scope, place.from.as_ref(), VIEWED_PAGE);
+            has_started = page
+                .is_ok_and(|page| (page.entries.iter().filter_map(Entry::event)).any(is_a_start));
+        });
+        has_started.then_some(laid)
     }
 }
 
@@ -2054,6 +2083,11 @@ impl<S: Store> Deciding for Decides<'_, S> {
     }
 
     fn places(&mut self, asked: &ToPlace) -> Result<Became, StoreError> {
+        // The second one would let go of the price that is held for the first, of whose session the tree knows nothing
+        // yet, and a budget with room for one would let both start.
+        if self.place.is_some() {
+            return Ok(Became::refused(NoLaunch::saying(ONE_LAUNCH.to_owned())));
+        }
         let Some(spawned) = self.spawned else {
             let words =
                 "Hive launched nothing, since this daemon has no router that could place it.";
@@ -2065,7 +2099,11 @@ impl<S: Store> Deciding for Decides<'_, S> {
         let laid = self.laid.as_deref();
         let became = spawned.launch(asked, self.rules, laid, views, self.made);
         let mut became = became.map_err(StoreError::new)?;
-        self.is_placed = became.placed.is_ok();
+        self.place = became.placed.is_ok().then(|| Placed {
+            session: asked.session,
+            laid: self.laid.clone(),
+            from: viewed.at,
+        });
         let Some(Switched { sanitizer, .. }) = self.switched else {
             return Ok(became);
         };
@@ -5274,7 +5312,7 @@ where
                         laid,
                         switched: inbox.as_ref(),
                         last: &last,
-                        is_placed: false,
+                        place: None,
                     };
                     let decided = job(&mut decides);
                     // It came to the log after the turn off and was not let to it. The store takes back whatever
@@ -5286,7 +5324,7 @@ where
                         return Err(StoreError::new(WentOff));
                     }
                     let decided = decided?;
-                    brings.is_of(&decided, decides.launches_by());
+                    brings.is_of(decides.launches_by(&decided));
                     // What was held for a launch that a later check refused is given back.
                     if let (Decided::Refused(_), Some(spawned)) = (&decided, &spawned) {
                         spawned.refuses();
@@ -5445,7 +5483,7 @@ where
                 laid: None,
                 switched: inbox.as_ref(),
                 last: &last,
-                is_placed: false,
+                place: None,
             };
             let decided = job(&mut decides);
             // As of a command: the store takes back what the job did there, and nothing of it is left.
@@ -5456,7 +5494,7 @@ where
                 return Err(StoreError::new(WentOff));
             }
             let decided = decided?;
-            brings.is_of(&decided, decides.launches_by());
+            brings.is_of(decides.launches_by(&decided));
             if let (Decided::Refused(_), Some(spawned)) = (&decided, &spawned) {
                 spawned.refuses();
             }

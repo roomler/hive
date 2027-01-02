@@ -2342,6 +2342,55 @@ fn a_part_launches_by_what_was_read_before_its_job() {
     assert_eq!(hive.launched(), [session_id(104)], "{RULES}");
 }
 
+/// A job starts one session. What is held for the first would be let go by the second, of whose start the log has
+/// nothing yet, so once the job has a place the other one is refused. One that was refused took none.
+#[test]
+fn a_job_that_has_a_place_gets_no_other() {
+    let person = PersonId::new(at(0), [7; RANDOM_BYTES]);
+    let body = hive_api::contract::launch::LaunchBody::new(project_id(2), "go".to_owned());
+    for is_refused_first in [false, true] {
+        let mut hive = Hive::over(Homely::new("launch-once"), Some(Level::Enforce));
+        let hub = &mut hive.played.hubbed.hub;
+        let laid = read_here(hub.reads_for_launch(&body).expect("the hub has a router"));
+        let asked = |n: u8, opens: bool| ToPlace {
+            project: project_id(2),
+            role: None,
+            tier: None,
+            node: hub.installation.node,
+            run: run_id(100 + n),
+            opens,
+            cap: None,
+            knows: None,
+            agent: agent_id(100 + n),
+            session: session_id(100 + n),
+        };
+        // The log holds no start of the run that the last one joins.
+        let (one, two, joins) = (asked(1, true), asked(2, true), asked(3, false));
+        let job = move |deciding: &mut dyn Deciding| {
+            deciding.goes_by(laid);
+            if is_refused_first {
+                assert!(deciding.places(&joins)?.placed.is_err(), "the premise");
+            }
+            let became = deciding.places(&one)?;
+            for again in [&two, &one] {
+                let second = deciding.places(again)?;
+                let words = second.placed.err().map(|no| no.words);
+                assert!(
+                    words.is_some_and(|words| words.contains("one session with one command")),
+                    "{RULES}"
+                );
+                assert!(second.events.is_empty(), "{RULES}");
+            }
+            written(deciding, became, (&one, &Actor::Person { person }), None)
+        };
+        let waiting = hub.decide(Box::new(job));
+        let waiting = waiting.unwrap_or_else(|_| panic!("the writer takes the job"));
+        let decided = hub.decided(waiting.kept_now());
+        assert!(matches!(decided, Ok(Done::Recorded { .. })), "{RULES}");
+        assert_eq!((hive.held(), hive.launched().len()), (1, 1), "{RULES}");
+    }
+}
+
 /// What looks at the folder of a launch is asked before its job, with the tier that the person named, and the job
 /// reads what it found. Where nobody was given who looks, the job reads nothing.
 #[test]
