@@ -88,7 +88,7 @@ use super::defined::OfFiles;
 use super::inbox::send::{HeldSessions, Says, ToSession, Told};
 use super::launched;
 use super::launched::acts::Acting;
-use super::launched::commands::LaunchSeams;
+use super::launched::commands::{Commands, LaunchSeams};
 use super::launched::keeper::{ERRORS, REACH, TREE};
 use super::launched::part::{
     Answers, Begins, Given, Intake, KEPT, Keeper, Launched, Lets, NotHeld, SESSIONS, Versions,
@@ -100,6 +100,8 @@ use super::ruled::Launches;
 use super::served::Write;
 use super::sources::SystemEntropy;
 use super::through::LineRead;
+use crate::rotation::join::join;
+use crate::rotation::part::Rotations;
 use crate::sanitizer::HomeSanitizer;
 
 mod first;
@@ -149,6 +151,8 @@ struct Place {
 
 /// The part while it runs.
 struct Held {
+    /// What carries the work from session to session, where it runs (`rotation/part.rs`). It stops first.
+    rotations: Option<Rotations>,
     launched: Launched,
     /// Held for the context and the intake, which reach it only while the part runs.
     _writer: Arc<dyn Write>,
@@ -578,6 +582,7 @@ impl Part for Launching {
             place.held.take()
         };
         if let Some(mut held) = held {
+            drop(held.rotations.take());
             held.launched.stop();
         }
         if let Some(Again {
@@ -760,6 +765,7 @@ impl Launching {
         known.sessions = with.home.join(SESSIONS);
         let (commands, answers) = (launched.commands(), launched.answers());
         let held = Held {
+            rotations: None,
             launched,
             _writer: Arc::clone(with.writer),
         };
@@ -782,9 +788,29 @@ impl Launching {
             let clock = Arc::clone(with.clock);
             (with.writer).looked_at_by(first::looks(files.clone(), clock));
         }
-        with.writer.steered_by(Box::new(commands));
+        self.steers(with, commands);
         (with.writer).answers_into(Arc::new(IntoTheSession(answers)));
         Ok(true)
+    }
+
+    /// Gives the hub what answers the commands of the sessions, with those of a rotation among them where that
+    /// starts. Where it does not, the log says so, and the other commands stand.
+    fn steers(&self, with: &With<'_>, commands: Commands) {
+        let (rotations, steered) = match join(with, commands.clone()) {
+            Ok(joined) => joined,
+            Err(error) => {
+                with.diagnostics.say(format!(
+                    "hive daemon: no agent rotates and no session that ended goes on before the next start: {error}"
+                ));
+                return with.writer.steered_by(Box::new(commands));
+            }
+        };
+        with.writer.steered_by(Box::new(steered));
+        let mut place = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        // Where the daemon stopped meanwhile they stop here.
+        if let Some(held) = place.held.as_mut() {
+            held.rotations = Some(rotations);
+        }
     }
 }
 
