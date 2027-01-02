@@ -3859,6 +3859,13 @@ fn of_two_accounts_with_one_folder_the_first_alone_takes_a_launch() {
     let shared = order(&linked);
     assert_eq!(takes(&shared), [account(PAID)]);
     assert!(shared.is_own(&of(FIRST)) && !shared.is_own(&of(SECOND)));
+    // Whoever lists the accounts says it in the words of the refusal, and of the second alone.
+    let file = accounts::of(&world.snapshot).unwrap_or_else(|| panic!("the file"));
+    let file = OfFile::of(file, &harness(), Some(Path::new(PERSONS)), &linked);
+    let why = "has the folder of the account first-max as its profile, and the login there counts for that one";
+    assert_eq!(file.shares(account(SECOND)).as_deref(), Some(why));
+    assert_eq!(file.shares(account(FIRST)), None);
+    assert_eq!(file.unread(), None);
     let person = Some(Path::new(PERSONS));
     let keys = accounts::keys(&world.snapshot, node(), person, &linked);
     let keys: Vec<AccountRef> = keys.into_iter().map(|(_, of)| of).collect();

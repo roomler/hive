@@ -93,9 +93,14 @@ impl OfFile {
         }
     }
 
+    /// The accounts file where it does not load.
+    pub fn unread(&self) -> Option<&str> {
+        self.unread.as_deref()
+    }
+
     /// Why no session starts while the accounts file does not load, in words for the person.
     pub fn does_not_load(&self) -> Option<String> {
-        self.unread.as_ref().map(|file| {
+        self.unread().map(|file| {
             format!("Hive launches nothing here yet: the accounts file {file} does not load, so nobody knows on which account this session may start. The command hive check says what is wrong with it. Once it is mended you can launch this again.")
         })
     }
@@ -157,6 +162,16 @@ impl OfFile {
         let lacks = |one: &(&AccountId, &String)| !self.profiled.contains(one.0);
         let lacking = self.names.iter().filter(lacks);
         lacking.map(|(_, name)| name.as_str()).collect()
+    }
+
+    /// Why no session starts on `account` where its profile leads to the folder of an account before it in the file, in
+    /// words that follow its name.
+    pub fn shares(&self, account: AccountId) -> Option<String> {
+        let first = self.names.get(self.shares.get(&account)?)?;
+        Some(format!(
+            "has the folder of the account {} as its profile, and the login there counts for that one",
+            first
+        ))
     }
 
     /// Whether accounts are listed and none of them names the default profile ([`UNLISTED`]).
@@ -367,15 +382,10 @@ impl OfOrder {
         let name = self.named(one.account);
         match &one.why {
             Why::NoProfile => {
-                let first = self.file.shares.get(&one.account);
-                match (first, self.cannot.get(&one.account)) {
-                    (Some(first), _) => format!(
-                        "{name} has the folder of {} as its profile, and the login there counts for that one",
-                        self.named(*first)
-                    ),
-                    (None, Some(why)) => format!("{name} {why}"),
-                    (None, None) => format!("{name} has no profile of Claude Code on this node"),
-                }
+                let shares = self.file.shares(one.account);
+                let why = shares.as_ref().or_else(|| self.cannot.get(&one.account));
+                let why = why.map_or("has no profile of Claude Code on this node", String::as_str);
+                format!("{name} {why}")
             }
             Why::NotAllowed => format!("{name} is none that the project may use"),
             Why::Skipped => format!("{name} is skipped, as you said"),
