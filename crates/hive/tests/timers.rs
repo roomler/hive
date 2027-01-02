@@ -173,6 +173,10 @@ impl Seams for Done {
     fn roll_up(&self, _turns: &[hive_core::id::TurnId]) -> Answer {
         Answer::Done(1)
     }
+
+    fn propose(&self) -> Answer {
+        Answer::Done(1)
+    }
 }
 
 #[test]

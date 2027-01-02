@@ -899,9 +899,16 @@ fn no_rule_takes_anything_while_an_event_of_the_log_is_lost() {
         let installation: Value = serde_json::from_slice(&answer.body).expect("JSON");
         installation.get("unknown_events").and_then(Value::as_u64)
     };
-    assert_eq!(unknown(&mut hubbed), Some(1));
+    // A part is told the same number (`served.rs`, `Write::unknown_events`).
+    let told = |hubbed: &Hubbed| {
+        hubbed
+            .hub
+            .unknown_events()
+            .map(|many| u64::from(many.get()))
+    };
+    assert_eq!((unknown(&mut hubbed), told(&hubbed)), (Some(1), Some(1)));
     many.store(0, Ordering::SeqCst);
-    assert_eq!(unknown(&mut hubbed), None);
+    assert_eq!((unknown(&mut hubbed), told(&hubbed)), (None, None));
     ticks(&mut hubbed);
     assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
 }
@@ -3044,6 +3051,60 @@ fn a_session_confirms_no_rules_of_its_own_with_the_credential_of_a_page() {
         None,
         "the way that it names"
     );
+}
+
+/// An agent runs as the person's user and can read the token of `api.json`. With it a process of a session
+/// rotates no agent and goes on with no session, its own or another, since both can give the next session a
+/// prompt. The person does both, but where the watch knows no process of the session that the rotation ends:
+/// then nothing tells that session from the person.
+#[test]
+fn a_process_of_a_session_rotates_no_agent_and_goes_on_with_no_session() {
+    use crate::daemon::holder::Whose;
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, _) = hubbed(true, None);
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    (hubbed.hub).watch_with(harness as Arc<dyn Processes>);
+    asks_by(&mut hubbed, Some("41"));
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let id = |of: &str| raised[0][of].as_str().expect("an id").to_owned();
+    let host = format!("127.0.0.1:{}", super::testing::PORT);
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", hubbed.token.as_str()),
+        ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+    ];
+    let rotates = format!("/v1/agents/{}/rotate", id("agent"));
+    let continues = format!("/v1/sessions/{}/continue", id("session"));
+    let asked = |path| Asked {
+        method: "POST",
+        path,
+        headers: &headers,
+    };
+    let (session, _) = hubbed.hub.watched().harnesses()[0];
+    for path in [&rotates, &continues] {
+        let asks = hubbed.hub.asks_whose(&asked(path), b"{}");
+        assert!(asks.is_some(), "{path}: the system is asked whose it is");
+        let refused = (hubbed.hub)
+            .not_the_persons(&asked(path), b"{}", Whose::Session(session, 41))
+            .expect("a session is refused");
+        let words = String::from_utf8_lossy(&refused.body).into_owned();
+        assert_eq!(refused.status, 422, "{path}: {words}");
+        let named = format!("the process 41, which runs the session {session}");
+        assert!(words.contains(&named), "{path}: {words}");
+        let persons = (hubbed.hub).not_the_persons(&asked(path), b"{}", Whose::NoSession);
+        assert!(persons.is_none(), "{path}: the person is refused");
+    }
+    hubbed.hub.watched().let_go(session);
+    for path in [&rotates, &continues] {
+        let refused = (hubbed.hub).not_the_persons(&asked(path), b"{}", Whose::NoSession);
+        let refused = refused.expect("nothing tells the session from the person");
+        let words = String::from_utf8_lossy(&refused.body).into_owned();
+        assert!(
+            words.contains("does not know which process"),
+            "{path}: {words}"
+        );
+    }
 }
 
 /// The processes of a session that the person takes up again: the harness of the process 41 runs until

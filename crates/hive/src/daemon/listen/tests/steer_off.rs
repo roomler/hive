@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU16, AtomicUsize};
 
+use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
 use hive_core::event::session::Launched;
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::{AgentId, WorkspaceId};
+use hive_core::id::{AgentId, NodeId, WorkspaceId};
 use hive_core::name::RunName;
 use hive_core::place::Folder;
 use hive_store::contract::{Appended, Claim};
@@ -22,7 +23,7 @@ use crate::daemon::parts::Serve;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
 use crate::daemon::placing::laid::LAUNCHES;
 use crate::daemon::placing::launch::ToPlace;
-use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Through};
+use crate::daemon::served::{Command, Decided, Deciding, Job, Reply, Serving, Through};
 use crate::daemon::steered::OFF_NOT_WRITTEN;
 
 /// Where the rules are stated.
@@ -69,8 +70,9 @@ impl Gate {
 
 /// The commands of the sessions: a launch asks for its place and is recorded, where many come also if the router has
 /// none, and any other command is recorded as one.
+#[derive(Clone)]
 struct Launches {
-    drawn: AtomicU16,
+    drawn: Arc<AtomicU16>,
     gate: Arc<Gate>,
 }
 
@@ -81,6 +83,15 @@ impl Serve for Launches {
 
     fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
         let places = asking.passed.path() == LAUNCHES.1;
+        let conflict = server::refuse(ErrorCode::CommandConflict);
+        let job = self.job(places, serving.state.installation.node);
+        Reply::Command(Command::deciding(job, conflict))
+    }
+}
+
+impl Launches {
+    /// The job of a command on the node `node`, which is a launch where it `places` one.
+    fn job(&self, places: bool, node: NodeId) -> Job {
         let [high, low] = self.drawn.fetch_add(1, Ordering::SeqCst).to_be_bytes();
         let at = Timestamp::from_unix_millis(FIRED).expect("a time");
         let mut random = [0x40; RANDOM_BYTES];
@@ -89,7 +100,7 @@ impl Serve for Launches {
             project: TILL.parse().expect("a project"),
             role: None,
             tier: None,
-            node: serving.state.installation.node,
+            node,
             run: RunId::new(at, random),
             opens: true,
             cap: None,
@@ -97,12 +108,11 @@ impl Serve for Launches {
             agent: AgentId::new(at, random),
             session: SessionId::new(at, random),
         };
-        let conflict = server::refuse(ErrorCode::CommandConflict);
         let gate = Arc::clone(&self.gate);
         // Where a launch waits with its place, the next one asks for the same name.
         let nth = if gate.at == At::Placed { 0 } else { low };
         let name: RunName = format!("till-{high}-{nth}").parse().expect("a name");
-        let job = move |deciding: &mut dyn Deciding| {
+        Box::new(move |deciding: &mut dyn Deciding| {
             gate.passes(At::Starts);
             if places {
                 let placed = deciding.places(&asked)?.placed;
@@ -146,8 +156,7 @@ impl Serve for Launches {
                 }),
                 other => panic!("the text was not new: {other:?}"),
             }
-        };
-        Reply::Command(Command::deciding(job, conflict))
+        })
     }
 }
 
@@ -161,6 +170,7 @@ struct Asker {
     token: Token,
     /// The checkout of the launches.
     workspace: WorkspaceId,
+    node: NodeId,
 }
 
 impl Asker {
@@ -213,6 +223,7 @@ impl Asker {
 struct Steered {
     over: OverHttp,
     asker: Asker,
+    launches: Launches,
     came: mpsc::Receiver<()>,
     goes: mpsc::Sender<()>,
     tells: mpsc::Sender<(&'static str, Said)>,
@@ -254,24 +265,30 @@ impl Steered {
         let till = Folder::new(till.display().to_string()).expect("a folder");
         let till = Disk.resolve(&till).resolved.expect("the folder stands");
         let ids = read_ids(over.home.folder()).expect("the ids read");
+        let node = ids.expect("the home has ids").node;
         let asker = Asker {
             port: over.port,
             token: over.token.clone(),
-            workspace: till.workspace(ids.expect("the home has ids").node),
+            workspace: till.workspace(node),
+            node,
         };
         // The log says that steer is on, and so does this daemon, as after the start that follows.
         let on = asker.asks(("POST", STEER_ON), "", "");
         assert_eq!(on.0, 200, "the premise: {on:?}");
+        let launches = Launches {
+            drawn: Arc::default(),
+            gate,
+        };
         {
             let mut hub = lock(&over.hub);
             hub.steers();
             hub.looked_at_by(Arc::new(Left(till)));
-            let drawn = AtomicU16::default();
-            hub.steered_by(Box::new(Launches { drawn, gate }));
+            hub.steered_by(Box::new(launches.clone()));
         }
         Self {
             over,
             asker,
+            launches,
             came: comes,
             goes,
             tells,
@@ -285,9 +302,38 @@ impl Steered {
         thread::spawn(move || tells.send((name, what(asker))));
     }
 
-    /// Launches a session, and waits until its job is at the point of the gate.
+    /// Launches a session by a command, and waits until its job is at the point of the gate.
     fn launches(&self, n: usize) {
         self.goes_on("launch", move |asker| asker.launches(n));
+        self.is_at_the_gate();
+    }
+
+    /// The same by a part of the daemon (`served.rs`, A part that decides), which is told what a command is answered.
+    fn launches_by_a_part(&self) {
+        let (hub, launches) = (Arc::clone(&self.over.hub), self.launches.clone());
+        self.goes_on("launch", move |asker| {
+            let part = Through(hub);
+            let mut body = LaunchBody::new(TILL.parse().expect("a project"), "go".to_owned());
+            body.workspace = Some(asker.workspace);
+            let laid = part.reads_for_launch(&body).expect("the hub has a router");
+            let job = launches.job(true, asker.node);
+            let decided = part.decide(Box::new(move |deciding| {
+                deciding.goes_by(laid);
+                job(deciding)
+            }));
+            match decided {
+                Ok(Decided::Recorded { .. }) => (202, String::new()),
+                Ok(Decided::Refused(answer)) => (
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body).into_owned(),
+                ),
+                Err(_) => (500, "the job is not kept".to_owned()),
+            }
+        });
+        self.is_at_the_gate();
+    }
+
+    fn is_at_the_gate(&self) {
         self.came
             .recv_timeout(WAIT)
             .expect("the job of the launch runs");
@@ -343,9 +389,14 @@ fn went_off(said: &Said) -> bool {
 /// good, and the daemon with it.
 #[test]
 fn a_turn_off_beside_the_job_of_a_launch_ends_and_so_does_the_launch() {
-    for at in [At::Starts, At::Placed, At::Acted] {
+    let points = [At::Starts, At::Placed, At::Acted].into_iter();
+    for (at, by_a_part) in points.flat_map(|at| [(at, false), (at, true)]) {
         let steered = Steered::holding("http-off-beside", at);
-        steered.launches(1);
+        if by_a_part {
+            steered.launches_by_a_part();
+        } else {
+            steered.launches(1);
+        }
         steered.turns_off_beside();
         steered.goes.send(()).expect("the job goes on");
         let said = steered.all(2);
@@ -380,9 +431,18 @@ fn a_turn_off_beside_the_job_of_a_launch_ends_and_so_does_the_launch() {
 /// has the turn then.
 #[test]
 fn a_launch_that_hangs_keeps_nobody_waiting_and_does_nothing_once_steer_is_off() {
-    for at in [At::Starts, At::Placed] {
+    for (at, by_a_part) in [
+        (At::Starts, false),
+        (At::Placed, false),
+        (At::Starts, true),
+        (At::Placed, true),
+    ] {
         let steered = Steered::within("http-off-hangs", at, SOON);
-        steered.launches(1);
+        if by_a_part {
+            steered.launches_by_a_part();
+        } else {
+            steered.launches(1);
+        }
         steered.goes_on("launch behind", |asker| asker.launches(2));
         let jobs = lock(&steered.over.hub).flight().watch();
         assert!(

@@ -97,8 +97,10 @@
 //! - The work ends by itself within a bound, as nothing ends a thread from outside. Until then its place
 //!   and its id are held. The daemon says work that does not come back.
 //! - What the work did outside may stand with no event, as after a kill of the daemon in between or
-//!   where it outlasts the grace of a stop, so a later command finds it done and records it. The ledger that judges the id is that of the memory: the
-//!   file of the home (`once.rs`) holds no command with work before it.
+//!   where it outlasts the grace of a stop, so a later command finds it done and records it. The ledger that judges
+//!   the id before the work is that of the memory. The file of the home (`once.rs`) is asked before the job, and
+//!   before what the work refused is answered: so the work of a command that stands in that file does nothing outside,
+//!   since after a restart it runs once more for a command that was done.
 //!
 //! # A read of bodies
 //!
@@ -120,6 +122,22 @@
 //!
 //! The job reaches the bodies of the store as well ([`Writing::bodies`]), for an event that names one. A
 //! body whose job then fails goes with what else the job wrote, at the end of its group.
+//!
+//! # A part that decides
+//!
+//! A part that does what a command does, as the one that carries the work of a session on once its agent wrote
+//! the handoff, hands the job of a command ([`Write::decide`]) and is given what it decided. Nothing but the
+//! part itself keeps such a job from running twice, since it has no id. Where it starts a session, the
+//! folder and the profiles are read before it, on the thread of the part and with no lock held
+//! ([`Write::reads_for_launch`]), as the socket has them read before a launch. The job says by which reading it
+//! goes ([`Deciding::goes_by`]), and so does that of a command that starts a session after work of its own. What
+//! the daemon shows a part is given under the lock of the hub ([`Write::shows`]).
+//!
+//! **Nothing here looks at whose an event of such a job is**, as with [`Write::write`], so the part answers for the
+//! actor that it names: a rule or the schedule where it decides by itself, and the person only for what the person
+//! asked for, with the tier and the number of unknown events that they gave. A part never makes a yes of the person
+//! out of what it read. A job that failed may stand in the log all the same, so the part looks there before it hands
+//! one again.
 //!
 //! # A part that hands an input
 //!
@@ -177,6 +195,7 @@
 //! transcripts gives way so before each part of lines (`import.rs`, The pace), and the socket
 //! before each part of a body of telemetry. Neither gives way to the other, as neither is counted.
 
+use core::num::NonZeroU32;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -185,6 +204,8 @@ use hive_adapter::{Cx, Observed, Resume};
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::error::ErrorCode;
+use hive_api::contract::launch::LaunchBody;
+use hive_api::server::read::Views;
 use hive_api::server::{Answer, State, refuse};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
@@ -194,6 +215,7 @@ use hive_core::id::{AgentId, SessionId};
 use hive_core::name::HarnessName;
 use hive_core::place::Folder;
 use hive_core::time::Timestamp;
+use hive_orch::inbox::facts::StoreFacts;
 use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{
     Blobs, Position, Projection, Reader, Store, StoreError, Writer, catch_up,
@@ -205,7 +227,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::defined::moves::Moves;
-use super::hub::{Hub, NotWritten, with_the_log_followed, with_the_turn};
+use super::hub::{Hub, NotWritten, Ready, with_the_log_followed, with_the_turn};
 use super::inbox::send::HeldSessions;
 use super::inbox::sender::Sender;
 use super::inbox::serve::Shown;
@@ -215,7 +237,7 @@ use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
 use super::placing::accepted::Losses;
-use super::placing::laid::{Looked, Looks};
+use super::placing::laid::{self, Laid, Looked, Looks};
 use super::placing::launch::{Became, ToPlace};
 use super::placing::runs::Runs;
 use super::placing::setting;
@@ -224,6 +246,7 @@ use super::ruled::Launches;
 use super::sources::Deadline;
 use super::through::{Appends, JobDoor, LineRead};
 use crate::enforce::launch::NoLaunch;
+use crate::scheduler::Seams;
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
@@ -434,6 +457,12 @@ pub trait Deciding: Writing {
     /// `None` where nobody looked, or not in time.
     fn looked(&self) -> Option<&Looked> {
         None
+    }
+
+    /// Has [`Self::places`] and [`Self::looked`] go by `laid` from here on, which the work before the job read for
+    /// its launch (the module doc, A part that decides). A job of no hub places nothing.
+    fn goes_by(&mut self, laid: Arc<Laid>) {
+        let _ = laid;
     }
 }
 
@@ -901,6 +930,13 @@ impl Ledger {
     }
 }
 
+/// What looks at what the daemon shows, for [`Write::shows`]: at the views, and at the facts and the inbox
+/// beside them.
+pub type Sees<'l> = dyn FnMut(&dyn Views, &StoreFacts<'_>, &Inbox) + 'l;
+
+/// What puts the seams of a part over those of the jobs, for [`Write::jobs_ask`].
+pub type OverSeams<'l> = dyn FnMut(Arc<dyn Seams>) -> Arc<dyn Seams> + 'l;
+
 /// The job of a part on the writer of the store.
 pub type PartJob = Box<dyn FnOnce(&mut dyn Writing) -> Result<(), StoreError> + Send>;
 
@@ -915,6 +951,51 @@ pub trait Write: Send + Sync {
     /// Why what it wrote is not kept: the error of the job or of the store, a keeper that takes no
     /// job, or a job that panicked.
     fn write(&self, job: PartJob) -> Result<(), NotWritten>;
+
+    /// Runs `job` on the writer of the store as the job of a command runs (the module doc, A part that
+    /// decides), and returns what it decided, once what it wrote is kept and the projections of the hub reflect
+    /// it. Where steer is off by then it does not run, and the answer says so. A writer that serves no hub runs
+    /// nothing and says so.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept: the error of the job or of the store, a keeper that takes no
+    /// job, or a job that panicked.
+    fn decide(&self, job: Job) -> Result<Decided, NotWritten> {
+        let _ = job;
+        Err(NotWritten::Lost)
+    }
+
+    /// Reads for the launch that `launch` asks for what its job goes by ([`Deciding::goes_by`]), and waits for it
+    /// no longer than the socket does (`placing/laid.rs`). `None` where the hub has no router, and from a writer
+    /// that serves no hub.
+    fn reads_for_launch(&self, launch: &LaunchBody) -> Option<Arc<Laid>> {
+        let _ = launch;
+        None
+    }
+
+    /// How many events of the log are lost that something waits for, as the installation says it. `None` from a
+    /// writer that serves no hub. It is there for what the part says and for what it leaves alone. The number in a
+    /// launch is the yes of the person, so it is the one that they gave and never this one.
+    fn unknown_events(&self) -> Option<NonZeroU32> {
+        None
+    }
+
+    /// Runs `look` with what the daemon shows now, as a route is given it. It holds the lock of the hub meanwhile,
+    /// so `look` copies what it needs and does nothing else. Where it asks for what is folded, that is read with the
+    /// hub free and `look` runs again (`hub/fold/ready.rs`): what the last run copied stands, and no run adds to
+    /// what one before it left. It runs nine times at most, and comes to more than two or three only where the log
+    /// grows under each look. What is still missing in the last run is read by that run itself, so the lock of the hub
+    /// waits for the store then. A writer that serves no hub does not run it.
+    fn shows(&self, look: &mut Sees<'_>) {
+        let _ = look;
+    }
+
+    /// Has the asks of the jobs go to what `over` makes of the seams that they go to now, from the next look of the
+    /// scheduler on. It is called with the lock of the hub held. A writer that serves no hub has no scheduler.
+    fn jobs_ask(&self, over: &mut OverSeams<'_>) {
+        let _ = over;
+    }
 
     /// Hands `handing` to the adapter of its harness on the writer of the store, as the job of a
     /// hook hands its input (the module doc, A part that hands an input), and returns what the
@@ -1305,6 +1386,31 @@ where
     fn write(&self, job: PartJob) -> Result<(), NotWritten> {
         let waiting = with_the_turn(&self.0, |_| false, |hub| hub.write(job))?;
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn decide(&self, job: Job) -> Result<Decided, NotWritten> {
+        let waiting = with_the_turn(&self.0, |_| false, |hub| hub.decide(job))?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::decided)
+    }
+
+    fn reads_for_launch(&self, launch: &LaunchBody) -> Option<Arc<Laid>> {
+        let ahead = with_the_turn(&self.0, |_| true, |hub| hub.reads_for_launch(launch))?;
+        Some(laid::read_here(ahead))
+    }
+
+    fn unknown_events(&self) -> Option<NonZeroU32> {
+        with_the_turn(&self.0, |_| false, |hub| hub.unknown_events())
+    }
+
+    fn shows(&self, look: &mut Sees<'_>) {
+        let mut ready = Ready::default();
+        while let Err(wanted) = with_the_turn(&self.0, |_| true, |hub| hub.shows(ready, look)) {
+            ready = wanted.read();
+        }
+    }
+
+    fn jobs_ask(&self, over: &mut OverSeams<'_>) {
+        with_the_turn(&self.0, |_| false, |hub| hub.jobs_ask(over));
     }
 
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {

@@ -37,11 +37,6 @@ const THE_PERSONS: &[(&str, &str)] = &[
 /// the contract: an agent reads the words of a task of its own run.
 const JUDGED_BY_THEMSELVES: &[&str] = &["kept-tasks.words"];
 
-/// The reads that are judged and that the contract does not hold yet: what a rotation would do joins it with the
-/// commands of a rotation (#1531). The change after that one takes the name out again. Each test that looks a name of
-/// [`TOLD_TO_A_SESSION`] up among the routes lets these through and no other.
-pub(super) const TO_COME: &[&str] = &["rotations.get"];
-
 /// A served resource of a test: that of the tasks that Hive keeps where it `asks` or not who sent a request,
 /// or none at all.
 struct Keeps(Option<bool>);
@@ -89,8 +84,7 @@ fn every_read_of_the_contract_was_judged() {
     }
     let persons = THE_PERSONS.iter().map(|(id, _)| id);
     for id in persons.chain(TOLD_TO_A_SESSION).chain(JUDGED_BY_THEMSELVES) {
-        let is_read = reads().any(|route| route.id == *id);
-        assert!(is_read || TO_COME.contains(id), "{id} is no read");
+        assert!(reads().any(|route| route.id == *id), "{id} is no read");
     }
 }
 

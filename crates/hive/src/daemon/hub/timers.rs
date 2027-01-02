@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use hive_core::clock::{Clock as _, SimulatedClock};
 use hive_core::event::timer::LateCause;
+use hive_core::id::{RANDOM_BYTES, SessionId, TurnId};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::jobs::limits;
 use hive_orch::jobs::settings::FILE;
 use hive_orch::timers::book::Book;
+use hive_orch::timers::drive::{Answer, Ask};
 use hive_orch::timers::plan::LOOK_EVERY;
 use hive_orch::timers::record::JobName;
 use hive_store::contract::StoreError;
@@ -19,7 +21,7 @@ use hive_testkit::runner::home::Home;
 
 use super::testing::hub_with;
 use super::{Hub, Kept, LEAST_WAIT, NotWritten, lock};
-use crate::scheduler::{self, NotJoined, started};
+use crate::scheduler::{self, NotJoined, Seams, started};
 use hive_store::contract::MemoryStore;
 
 /// A hub of a home whose `limits` job asks every minute, on a clock that the test moves, and the
@@ -102,6 +104,89 @@ fn the_hub_does_not_look_while_its_projections_do_not_follow_the_log() {
         (2, 1),
         "one timer fired, and the next is set"
     );
+}
+
+/// The seams of the blocks that joined before, each with an answer of its own.
+struct Others;
+
+impl Seams for Others {
+    fn limits(&self) -> Answer {
+        Answer::Done(2)
+    }
+
+    fn keep_warm(&self, _: SessionId) -> Answer {
+        Answer::Done(3)
+    }
+
+    fn handoff(&self, _: SessionId) -> Answer {
+        Answer::Done(4)
+    }
+
+    fn analyse(&self) -> Answer {
+        Answer::Done(5)
+    }
+
+    fn roll_up(&self, _: &[TurnId]) -> Answer {
+        Answer::Done(6)
+    }
+
+    fn propose(&self) -> Answer {
+        Answer::Done(7)
+    }
+}
+
+/// The seams of a part, over those that were there.
+struct Joined(Arc<dyn Seams>);
+
+impl Seams for Joined {
+    fn limits(&self) -> Answer {
+        Answer::Done(1)
+    }
+
+    fn keep_warm(&self, session: SessionId) -> Answer {
+        self.0.keep_warm(session)
+    }
+
+    fn handoff(&self, session: SessionId) -> Answer {
+        self.0.handoff(session)
+    }
+
+    fn analyse(&self) -> Answer {
+        self.0.analyse()
+    }
+
+    fn roll_up(&self, turns: &[TurnId]) -> Answer {
+        self.0.roll_up(turns)
+    }
+
+    fn propose(&self) -> Answer {
+        self.0.propose()
+    }
+}
+
+/// A part that joins after the scheduler opened puts its seams over those of the others, which answer the asks that
+/// it hands on, each of them.
+#[test]
+fn a_part_that_joins_answers_the_jobs_from_the_next_look_on() {
+    let home = Home::new("hub-timers-joined").unwrap_or_else(|error| panic!("{error}"));
+    let (mut hub, _clock, _queue) = scheduled(&home);
+    let asked = |hub: &mut Hub<MemoryStore>| hub.look_on_the_clock().seams.limits();
+    assert_eq!(asked(&mut hub), Answer::NotBuilt);
+    hub.jobs_ask(&mut |_| Arc::new(Others));
+    hub.jobs_ask(&mut |others| Arc::new(Joined(others)));
+    let looking = hub.look_on_the_clock();
+    let session = SessionId::new(Timestamp::MIN, [4; RANDOM_BYTES]);
+    for (ask, done) in [
+        (Ask::Limits, 1),
+        (Ask::KeepWarm(session), 3),
+        (Ask::Handoff(session), 4),
+        (Ask::Analyse, 5),
+        (Ask::RollUp(Vec::new()), 6),
+        (Ask::Propose, 7),
+    ] {
+        let answered = scheduler::answer(&ask, looking.seams.as_ref());
+        assert_eq!(answered, Answer::Done(done), "{ask:?}");
+    }
 }
 
 #[test]

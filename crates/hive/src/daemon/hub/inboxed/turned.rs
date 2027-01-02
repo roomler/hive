@@ -28,7 +28,7 @@ use crate::daemon::keep::{Busy, Keeper};
 use crate::daemon::parts::Serve;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
 use crate::daemon::ruled::Launches;
-use crate::daemon::served::{Command, Reply, Serving};
+use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving};
 use crate::daemon::steered::Withdrawn;
 
 /// The refusal of `POST path` from a sender that is `whose`.
@@ -746,6 +746,52 @@ fn after_a_turn_off_no_job_that_waits_answers_anything() {
                 "{case}: {words}"
             );
         }
+    }
+}
+
+/// The job of a part that decides is undone by a turn off as that of a command is. One that waits runs nothing, and
+/// one that runs is not let to the log, whatever it makes of that.
+#[test]
+fn a_turn_off_undoes_the_job_of_a_part_that_did_not_act() {
+    for turns in [Turns::Never, Turns::Before, Turns::Within] {
+        let (mut hubbed, queue, _, _home) = turned_on("steer-off-part");
+        let (ran, steer) = (
+            Arc::new(AtomicBool::new(false)),
+            hubbed.hub.withdrawn.clone(),
+        );
+        let runs = Arc::clone(&ran);
+        let mut another = of_kind(&hubbed, "needs_you.raised").pop().expect("an item");
+        another["id"] = json!(EventId::new(Timestamp::MIN, [0x55; RANDOM_BYTES]));
+        another["data"]["id"] = json!(NeedsYouId::new(Timestamp::MIN, [0x55; RANDOM_BYTES]));
+        let job = move |deciding: &mut dyn Deciding| {
+            runs.store(true, Ordering::SeqCst);
+            if turns == Turns::Within {
+                steer.says();
+            }
+            let _ = deciding.writer().append(vec![another.to_string()]);
+            Ok(Decided::Refused(hive_api::server::json(422, &json!({}))))
+        };
+        let waiting = hubbed.hub.decide(Box::new(job));
+        let waiting = waiting.unwrap_or_else(|_| panic!("the writer takes the job"));
+        if turns == Turns::Before {
+            posts(&mut hubbed, STEER_OFF, 0).expect("a turn waits");
+        }
+        queue.run();
+        let decided = hubbed.hub.decided(waiting.kept_now());
+        let decided = decided.unwrap_or_else(|_| panic!("{turns:?}: the part is answered"));
+        let Decided::Refused(answer) = decided else {
+            panic!("the job refuses");
+        };
+        let words = String::from_utf8_lossy(&answer.body).into_owned();
+        let is_off = words.contains("Steer was turned off");
+        assert_eq!(is_off, turns != Turns::Never, "{turns:?}: {words}");
+        let raised = of_kind(&hubbed, "needs_you.raised").len();
+        assert_eq!(raised, if is_off { 1 } else { 2 }, "{turns:?}");
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            turns != Turns::Before,
+            "{turns:?}"
+        );
     }
 }
 

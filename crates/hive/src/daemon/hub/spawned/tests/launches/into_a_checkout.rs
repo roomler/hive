@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+use hive_api::contract::launch::LaunchBody;
+
 use super::*;
 use crate::daemon::defined::{Tried, Watching};
 use crate::daemon::hub::Checkouts as Repositories;
@@ -714,6 +716,91 @@ fn a_launch_whose_group_did_not_commit_leaves_no_checkout() {
     assert_eq!(launched.status, 202, "{RULES}: {}", launched.text);
     let steps = daemon.checkouts.does();
     assert_eq!(steps, ["tried", "recorded", "taken up"], "{RULES}");
+}
+
+/// A part that launches brings its checkout as a command does (`served.rs`, A part that decides): once the log has the
+/// launch. Where its group did not commit nothing is taken up, and neither where the job went by the reading, or had a
+/// place by it once, and recorded something that is no launch.
+#[test]
+fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
+    for (what, is_launched, cut) in [
+        ("launched", true, false),
+        ("not kept", true, true),
+        ("no launch", false, false),
+        ("refused before", false, false),
+    ] {
+        let mut daemon = Daemon::over(Homely::new("launch-part"), |home, _| till(home, ""));
+        let cuts = Arc::new(AtomicBool::new(cut));
+        let hub = &mut daemon.hive.played.hubbed.hub;
+        let handed = hub.hand_over(|store| {
+            let store = Arc::new(Mutex::new(store));
+            Ok((Cuts { store, cuts }, ()))
+        });
+        handed.expect("the keeper of the test takes the store");
+        let folder = folder_of(&daemon.at("till"));
+        let mut body = LaunchBody::new(project_id(3), "go".to_owned());
+        body.workspace = Some(daemon.leaves(&folder));
+        let hub = &mut daemon.hive.played.hubbed.hub;
+        let laid = read_here(hub.reads_for_launch(&body).expect("the hub has a router"));
+        let asked = |run: u8, opens: bool| ToPlace {
+            project: project_id(3),
+            role: None,
+            tier: None,
+            node: hub.installation.node,
+            run: run_id(run),
+            opens,
+            cap: None,
+            knows: None,
+            agent: agent_id(101),
+            session: session_id(101),
+        };
+        // The log holds no start of the run that the other one joins.
+        let (launch, other) = (asked(101, true), asked(102, false));
+        let actor = Actor::Person {
+            person: PersonId::new(at(0), [7; RANDOM_BYTES]),
+        };
+        let job = move |deciding: &mut dyn Deciding| {
+            deciding.goes_by(laid);
+            if is_launched {
+                let became = deciding.places(&launch)?;
+                return written(deciding, became, (&launch, &actor), None);
+            }
+            if what == "refused before" {
+                let placed = [&launch, &other].map(|asked| deciding.places(asked));
+                let placed = placed.map(|became| became.is_ok_and(|one| one.placed.is_ok()));
+                assert_eq!(placed, [true, false], "the premise: {RULES}");
+            }
+            let started = agent::Started {
+                parent: None,
+                step: None,
+                template: None,
+                name: "another".parse().expect("a name"),
+                role: None,
+                hosting: Hosting::OwnSession,
+                brief: None,
+                worker: None,
+            };
+            let another = event_of(&other, 4, (Some(other.agent), None), started.into());
+            let text = serde_json::to_string(&another).expect("an event writes");
+            let appended = deciding.writer().append(vec![text])?;
+            let Some(Appended::New(place)) = appended.first() else {
+                panic!("the store keeps an event: {appended:?}");
+            };
+            Ok(Done::Recorded {
+                event: another.id,
+                at: *place,
+            })
+        };
+        let waiting = hub.decide(Box::new(job));
+        let waiting = waiting.unwrap_or_else(|_| panic!("the writer takes the job"));
+        let decided = hub.decided(waiting.kept_now());
+        let is_recorded = matches!(decided, Ok(Done::Recorded { .. }));
+        assert_eq!(is_recorded, !cut, "{what}: {RULES}");
+        let is_taken_up = daemon.checkouts.takes().contains(&"taken up");
+        assert_eq!(is_taken_up, what == "launched", "{what}: {RULES}");
+        let folders = daemon.folders(3).len();
+        assert_eq!(folders, usize::from(is_taken_up), "{what}: {RULES}");
+    }
 }
 
 /// A file names a folder that is not there, or one that nobody may ask for on its word. The look before a launch does

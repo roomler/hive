@@ -23,7 +23,7 @@ use super::*;
 use crate::daemon::once::{self, Acted, Once};
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::door::testing::by_the_places;
-use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles, Said};
+use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles, Said, read_here};
 use crate::daemon::placing::lost::Lost;
 use crate::daemon::placing::world::{
     UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
@@ -2258,6 +2258,88 @@ fn the_files_are_read_for_a_launch_that_the_door_lets_in_and_for_no_other_reques
         hive_api::contract::launch::COMMANDS.contains(&LAUNCHES.2),
         "the route is one of the commands of a session"
     );
+}
+
+/// A part of the daemon that launches is held to what holds the person (`served.rs`, A part that decides): its job is
+/// placed by what was read for it, and is refused where nothing was. Where steer went off before the job, nothing of it
+/// runs, and what a refused one held is given back, also where steer went off while it ran.
+#[test]
+fn a_part_launches_by_what_was_read_before_its_job() {
+    let mut hive = Hive::over(Homely::new("launch-by-a-part"), Some(Level::Enforce));
+    let person = PersonId::new(at(0), [7; RANDOM_BYTES]);
+    let body = hive_api::contract::launch::LaunchBody::new(project_id(2), "go".to_owned());
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Off {
+        Never,
+        Before,
+        Within,
+    }
+    let mut decides = |n: u8, is_read: bool, later: Option<&'static str>, off: Off| {
+        let hub = &mut hive.played.hubbed.hub;
+        let laid = is_read.then(|| {
+            let ahead = hub.reads_for_launch(&body).expect("the hub has a router");
+            read_here(ahead)
+        });
+        let asked = ToPlace {
+            project: project_id(2),
+            role: None,
+            tier: None,
+            node: hub.installation.node,
+            run: run_id(100 + n),
+            opens: true,
+            cap: None,
+            knows: None,
+            agent: agent_id(100 + n),
+            session: session_id(100 + n),
+        };
+        let ran = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::clone(&ran);
+        hub.withdrawn = Withdrawn::default();
+        let steer = hub.withdrawn.clone();
+        let job = move |deciding: &mut dyn Deciding| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            assert!(deciding.looked().is_none(), "nothing was read before");
+            if let Some(laid) = laid {
+                deciding.goes_by(laid);
+            }
+            let became = deciding.places(&asked)?;
+            if off == Off::Within {
+                steer.says();
+            }
+            written(deciding, became, (&asked, &Actor::Person { person }), later)
+        };
+        if off == Off::Before {
+            hub.withdrawn.says();
+        }
+        hub.shadow_due = false;
+        let waiting = hub.decide(Box::new(job));
+        let waiting = waiting.unwrap_or_else(|_| panic!("the writer takes the job"));
+        let decided = hub.decided(waiting.kept_now());
+        let words = match decided.unwrap_or_else(|_| panic!("the job is kept")) {
+            Done::Recorded { .. } => None,
+            Done::Refused(answer) => Some(String::from_utf8(answer.body).expect("a text")),
+        };
+        (words, ran.load(Ordering::SeqCst), hive.held())
+    };
+    let (words, ran, held) = decides(1, false, None, Off::Never);
+    let words = words.expect("nothing was read for it");
+    assert!(words.contains("were not read in time"), "{RULES}: {words}");
+    assert_eq!((ran, held), (1, 0), "{RULES}");
+    for (n, off, runs) in [(2, Off::Before, 0), (5, Off::Within, 1)] {
+        let (words, ran, held) = decides(n, true, None, off);
+        let words = words.expect("steer is off");
+        assert!(words.contains("Steer was turned off"), "{RULES}: {words}");
+        assert_eq!((ran, held), (runs, 0), "{RULES}");
+    }
+    let (words, _, held) = decides(3, true, Some("no profile"), Off::Never);
+    assert!(words.is_some_and(|words| words.contains("no profile")));
+    assert_eq!(held, 0, "what it held is given back: {RULES}");
+    assert_eq!(decides(4, true, None, Off::Never), (None, 1, 1), "{RULES}");
+    assert!(
+        hive.played.hubbed.hub.shadow_due,
+        "a pass decides it: {RULES}"
+    );
+    assert_eq!(hive.launched(), [session_id(104)], "{RULES}");
 }
 
 /// What looks at the folder of a launch is asked before its job, with the tier that the person named, and the job

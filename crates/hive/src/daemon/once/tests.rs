@@ -435,12 +435,17 @@ fn a_file_that_is_gone_at_a_start_lets_no_command_of_before_run() {
     }
 }
 
-/// A reader of an empty log that fails each read of one kind.
-struct Fails(MemoryReader, KindName);
+/// A reader of a log that fails each read of one kind, or each but that of its first page.
+struct Fails {
+    of: MemoryReader,
+    kind: KindName,
+    /// Whether the first page reads.
+    begins: bool,
+}
 
 impl Reader for Fails {
     fn store(&self) -> StoreId {
-        self.0.store()
+        self.of.store()
     }
 
     fn read(
@@ -449,7 +454,7 @@ impl Reader for Fails {
         after: Option<&Position>,
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
-        self.0.read(scope, after, limit)
+        self.of.read(scope, after, limit)
     }
 
     fn of_kind(
@@ -458,42 +463,62 @@ impl Reader for Fails {
         after: Option<&Position>,
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
-        if *kind == self.1 {
+        if *kind == self.kind && !(self.begins && after.is_none()) {
             return Err(ReadError::Store(StoreError::new("the test fails the read")));
         }
-        self.0.of_kind(kind, after, limit)
+        self.of.of_kind(kind, after, limit)
     }
 
     fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
-        self.0.get(id)
+        self.of.get(id)
     }
 
     fn counts(&self) -> Result<Counts, StoreError> {
-        self.0.counts()
+        self.of.counts()
     }
 
     fn difference(&self, id: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
-        self.0.difference(id)
+        self.of.difference(id)
     }
 
     fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
-        self.0.run_named(project, name)
+        self.of.run_named(project, name)
     }
 }
 
 /// A log that does not read may hold a session that Hive launched or went on with, so a file that is lost beside it
-/// is taken for one that named commands. A log that reads and holds none had none to lose.
+/// is taken for one that named commands, also where only a later page does not read. A log that reads and holds none
+/// had none to lose.
 #[test]
 fn a_log_that_does_not_read_is_not_taken_for_one_without_a_command() {
-    for (fails, acted) in [
-        (KindName::of::<Ended>(), Acted::Never),
-        (KindName::of::<Launched>(), Acted::Last(None)),
-        (KindName::of::<Resumed>(), Acted::Last(None)),
+    let page = u64::try_from(PAGE.get()).expect("a page");
+    for (kind, resumes, begins, acted) in [
+        (KindName::of::<Ended>(), 0, false, Acted::Never),
+        (KindName::of::<Launched>(), 0, false, Acted::Last(None)),
+        (KindName::of::<Resumed>(), 0, false, Acted::Last(None)),
+        (KindName::of::<Resumed>(), page, true, Acted::Never),
+        (KindName::of::<Resumed>(), page + 1, true, Acted::Last(None)),
     ] {
-        let store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
-        let reader = Fails(store.reader(), fails);
-        assert_eq!(last_act(&reader), acted, "no read of {}", reader.1);
+        let mut store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
+        let of_a_harness = (0..resumes).map(|n| recorded(n, Source::Hook, AT, resumed()));
+        store.append(of_a_harness.collect()).expect("the log grows");
+        let reader = Fails {
+            of: store.reader(),
+            kind,
+            begins,
+        };
+        let read = last_act(&reader);
+        assert_eq!(read, acted, "{}, {resumes} resumes", reader.kind);
     }
+}
+
+/// That a session goes on, as no rotation and no placement brought it about.
+fn resumed() -> Data {
+    Resumed {
+        rotation: None,
+        placement: None,
+    }
+    .into()
 }
 
 /// The text of an event by which Hive records that it launched a session or went on with one, or of the same kind
@@ -516,16 +541,11 @@ fn recorded(n: u64, source: Source, millis: i64, data: Data) -> String {
 
 /// A session of the person that Hive went on with by a command has no launch in the log, and that Hive wrote of
 /// it that it goes on is the sign of the command. What a harness says of a resume is none, and one that does not
-/// say who wrote it may be one. Beside a launch the newest of the two counts, whichever it is.
+/// say who wrote it may be one. Beside a launch the newest of the two counts, whichever it is, but never the time
+/// that a harness states: one far ahead would hold every new command back.
 #[test]
 fn a_session_that_hive_went_on_with_is_the_sign_of_a_command() {
-    let resumed = |source, millis| {
-        let resumed = Resumed {
-            rotation: None,
-            placement: None,
-        };
-        recorded(1, source, millis, resumed.into())
-    };
+    let resumed = |source, millis| recorded(1, source, millis, resumed());
     let launched = |millis| {
         let launched = Launched {
             rotation: None,
@@ -557,6 +577,11 @@ fn a_session_that_hive_went_on_with_is_the_sign_of_a_command() {
             "before a launch",
             vec![resumed(Source::Hive, AT), launched(later)],
             Acted::Last(Some(at(later))),
+        ),
+        (
+            "of a harness after a launch",
+            vec![launched(AT), resumed(Source::Hook, later)],
+            Acted::Last(Some(at(AT))),
         ),
     ] {
         let mut store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));

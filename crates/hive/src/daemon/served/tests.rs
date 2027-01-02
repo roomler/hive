@@ -12,12 +12,13 @@ use hive_adapter::{Adapter as _, Input};
 use hive_api::contract::command::Accepted;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::resource::Resource;
+use hive_api::server::read::Keep;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::{EventId, Source};
-use hive_core::id::{ExternalId, RANDOM_BYTES, SessionId};
+use hive_core::id::{AgentId, ExternalId, RANDOM_BYTES, SessionId};
 use hive_core::place::System;
 use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
@@ -35,7 +36,7 @@ use super::{
     Serving, Through, Underway, Write, Writing, step,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
-use crate::daemon::hub::{Hub, Request, Served};
+use crate::daemon::hub::{Hub, NotWritten, Request, Served};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::parts::Serve;
 use crate::daemon::sources::Deadline;
@@ -525,6 +526,114 @@ fn a_part_writes_through_the_hub_and_the_projections_follow() {
     assert!(lock(&hub).knows(&at));
     let failed = writer.write(Box::new(|_| Err(StoreError::new("the part fails"))));
     assert!(failed.is_err());
+}
+
+/// A part is given what its job decided, once that is kept and the projections reflect it. A job that fails
+/// gives its error, one that refuses writes nothing, and none runs while steer is off.
+#[test]
+fn a_part_decides_through_the_hub_and_is_given_what_it_decided() {
+    let texts = golden();
+    let hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let off = writer.decide(Box::new(|_| panic!("steer is off")));
+    assert!(matches!(off, Ok(Decided::Refused(answer)) if answer.status == 422));
+    lock(&hub).steers();
+    let text = texts[0].clone();
+    let decided = writer.decide(Box::new(move |deciding| {
+        // The writer's own copy of the inbox and the bodies are those of a command.
+        deciding.inbox(&mut |_| ())?;
+        let _ = deciding.blobs();
+        record(deciding, text)
+    }));
+    let Ok(Decided::Recorded { event, at }) = decided else {
+        panic!("the job is kept");
+    };
+    assert_eq!(event, event_of(&texts[0]));
+    assert!(lock(&hub).knows(&at));
+    let refused = writer.decide(Box::new(|_| Ok(Decided::Refused(answer(422)))));
+    assert!(matches!(refused, Ok(Decided::Refused(answer)) if answer.status == 422));
+    let failed = writer.decide(Box::new(|_| Err(StoreError::new("the part fails"))));
+    assert!(matches!(failed, Err(NotWritten::Store(_))));
+}
+
+/// A part sees what the API shows, once the hub reflects what the part wrote. The hub may have handed its store over,
+/// as that of a daemon has: then a call has to wait for its turn at the projections, which the debug build asserts.
+#[test]
+fn a_part_sees_what_the_daemon_shows() {
+    for is_handed_over in [false, true] {
+        sees_what_the_daemon_shows(is_handed_over);
+    }
+}
+
+fn sees_what_the_daemon_shows(is_handed_over: bool) {
+    let texts = golden();
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let running = is_handed_over.then(|| {
+        let running = (hubbed.hub).hand_over(|store| InMemory::start(store, QUEUE_OF_JOBS));
+        running.expect("the writer starts")
+    });
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let runs = || {
+        let mut runs = Vec::new();
+        writer.shows(&mut |views, facts, inbox| {
+            let (page, _) = views
+                .runs(&Keep::default(), None, 10)
+                .expect("the views read");
+            // What no view says is of the same moment.
+            assert_eq!(facts.tree.runs().len(), page.len());
+            assert!(inbox.entries().is_empty());
+            runs.push(page.len());
+        });
+        runs
+    };
+    assert_eq!(runs(), [0]);
+    let starts = |text: &&String| text.contains("\"kind\":\"run.started\"");
+    let text = texts.iter().find(starts).expect("a run starts").clone();
+    let kept = writer.write(Box::new(move |writing| record(writing, text).map(|_| ())));
+    assert!(kept.is_ok());
+    assert_eq!(runs(), [1], "a part sees another state than the API");
+    if let Some(running) = running {
+        running.stop().expect("the keeper ends");
+    }
+}
+
+/// What answers the commands of the sessions also answers for a resource that it names and that the server does
+/// not serve, while steer is on, and the installation names it then.
+#[test]
+fn the_part_of_the_sessions_answers_for_a_resource_of_its_own_while_it_stands() {
+    struct Rotates;
+    impl Serve for Rotates {
+        fn resources(&self) -> &'static [Resource] {
+            &[Resource::Rotations]
+        }
+
+        fn stands(&self, steer: bool) -> bool {
+            steer
+        }
+
+        fn answer(&self, _: Asking<'_>, _: &Serving<'_>) -> Reply {
+            Reply::Whole(answer(200))
+        }
+    }
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    hubbed.hub.steered_by(Box::new(Rotates));
+    let token = hubbed.token.clone();
+    for is_on in [false, true] {
+        if is_on {
+            hubbed.hub.steers();
+        }
+        let path = format!(
+            "/v1/rotations/{}",
+            AgentId::new(Timestamp::MIN, [4; RANDOM_BYTES])
+        );
+        let read = hubbed.ask("GET", &path, &token, &[], b"");
+        assert_eq!(read.status, if is_on { 200 } else { 501 }, "steer: {is_on}");
+        let installation = hubbed.ask("GET", "/v1/installation", &token, &[], b"");
+        let said = String::from_utf8_lossy(&installation.body).contains("\"rotations\"");
+        assert_eq!(said, is_on, "steer: {is_on}");
+    }
 }
 
 /// The folder that a line of the stream reports is asked of the file system as that of a hook is: as it
