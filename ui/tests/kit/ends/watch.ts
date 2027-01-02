@@ -26,8 +26,8 @@ export interface Watched {
   hears: number;
 }
 
-/** What the watch is told: where the flows are, or why one of them was red. */
-export type News = { flow: string; step: string } | { red: string };
+/** What the watch is told: where the flows are, why one of them was red, or its bound from now on. */
+export type News = { flow: string; step: string } | { red: string } | { still: number };
 
 /** What the watch needs of its thread. */
 export interface Hands {
@@ -43,7 +43,7 @@ export interface Hands {
 
 /** What the watch decides. */
 export class Watch {
-  readonly #ms: number;
+  #ms: number;
   readonly #hears: number;
   readonly #hands: Hands;
   readonly #reds: string[] = [];
@@ -61,7 +61,10 @@ export class Watch {
 
   told(news: News): void {
     if ("red" in news) this.#reds.push(news.red);
-    else ({ flow: this.#flow, step: this.#step } = news);
+    else if ("still" in news) {
+      this.#ms = news.still;
+      this.#quiet = 0;
+    } else ({ flow: this.#flow, step: this.#step } = news);
   }
 
   /** Looks at the number of the turns, and gives whether that was the last look, since the run ends. The

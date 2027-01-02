@@ -85,6 +85,7 @@ const CHANGES: [string, string[] | null, (rows: Shelf[], one: Shelf, file: File)
   // What the contract may gain.
   ["an optional field in one row", ["Shelf.lit"], (rows) => (rows[0]!.lit = true)],
   ["the same field at several places is named once", ["Shelf.lit"], (rows, one) => [...rows, one].forEach((shelf) => (shelf.lit = true))],
+  ["an optional field that the row before it holds already", ["Shelf.size"], (rows) => (rows[1]!.size = { width: 1, unit: "m" })],
   ["an optional field that stands before the others", ["Shelf.lit"], (rows) => (rows[1] = { lit: false, ...rows[1] })],
   ["an optional field behind anyOf", ["Book.pages"], (rows) => ((rows[0]!.first as Shelf).pages = 7)],
   ["an optional field of the alternative that the value is", ["Owner.desk"], (rows) => ((rows[0]!.owner as Shelf).desk = "4")],
@@ -151,6 +152,25 @@ test("a field that the document requires is a fault where the recording lacks it
 test("an answer of a target that the document does not know gains nothing", () => {
   const rooms = (answer: Shelf): File => ({ ...recorded(), answers: [{ asked: "/v1/rooms/a", answer }] });
   assert.equal(checked(text(rooms({ name: "A" })), rooms({ name: "A", lit: true }), LIBRARY), null);
+});
+
+test("a schema that cannot be read is an error that names it", () => {
+  const library = (schema: Schema, more: Record<string, Schema> = {}): Document => ({ ...LIBRARY, components: { schemas: { ...LIBRARY.components.schemas, ...more, Mark: schema } } });
+  const now = recorded();
+  (((now.answers[1]!.answer as Shelf).marks as Record<string, Shelf>).old as Shelf).by = "Ada";
+  const mark = LIBRARY.components.schemas.Mark!;
+  for (const [document, said] of [
+    [library(ref("Mark")), /^the schema Mark refers to itself before it says anything, by Mark, Mark$/],
+    [library({ anyOf: [mark, ref("Sign")] }, { Sign: { allOf: [ref("Mark")] } }), /^the schema Mark refers to itself before it says anything, by Mark, Sign, Mark$/],
+    [library({ anyOf: [mark, ref("Gone")] }), /^the schema Mark refers to #\/components\/schemas\/Gone, which is no schema of the document$/],
+    [library({ anyOf: [mark, { description: "a mark" }] }), /^the schema Mark has none of .* and type: \{"description":"a mark"\}$/],
+    [library({ oneOf: [mark, null as unknown as Schema] }), /^the schema Mark is null, where an object of keywords is read$/],
+  ] as const) {
+    assert.throws(() => checked(text(recorded()), now, document), { name: "Refusal", message: said });
+  }
+  // A schema that holds itself in a field is none of these, and nor is an alternative that is a word.
+  const nested = object({ colour: word, by: word, under: ref("Mark") }, ["colour"]);
+  assert.deepEqual(checked(text(recorded()), now, library({ anyOf: [{ const: "none" }, { enum: ["some"] }, nested] })), ["Mark.by"]);
 });
 
 test("a fixture that is no JSON, or no recording, is a fault", () => {

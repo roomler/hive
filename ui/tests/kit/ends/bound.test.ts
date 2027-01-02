@@ -241,6 +241,16 @@ test("the watch ends a run after so many looks without a turn, and says first wh
   assert.deepEqual(did.slice(said.length), ["It is in no script, but in a call that did not come back.", "kills"]);
 });
 
+test("a bound that the watch is told holds from there on, and no look before it counts", () => {
+  const { watch, did } = watches();
+  watch.told({ flow: "a flow", step: 'tab.run("a loop")' });
+  for (let look = 1; look < LOOKS; look += 1) assert.equal(watch.looks(0), false);
+  watch.told({ still: 500 });
+  for (let look = 1; look < LOOKS; look += 1) assert.equal(watch.looks(0), false, "the whole of the new bound is left");
+  assert.equal(watch.looks(0), true);
+  assert.deepEqual(did, [STANDS.replace("165 s", "0.5 s"), "stops"]);
+});
+
 test("a watch that cannot stop the script, or cannot say so, ends the process all the same", () => {
   const { watch, hand, did } = watches(() => {
     throw new Error("no debugger");
@@ -260,12 +270,14 @@ test("a watch that cannot stop the script, or cannot say so, ends the process al
 });
 
 // The one test here that waits for real time (docs/testing.md): the watch is a second thread, and what it
-// stops the first one with is the debugger of Node, and neither has a clock that a test could move. Half a
-// second is what a slow machine may need for the turns before the flow stands. A script has the whole time
-// to hear the debugger, which the test does not wait for, and a call of the system, which never hears it, none.
+// stops the first one with is the debugger of Node, and neither has a clock that a test could move. The flow
+// gives the watch its half second (`still`) once it has begun the step that never answers. So no step before
+// that one is held to it, however slow the machine is: in `loops` the start of the stand-in alone gives the
+// process no turn for a whole second. A script has the whole time to hear the debugger, which the test does
+// not wait for, and a call of the system, which never hears it, none.
 test("a flow that gives its process no turn is ended by the watch, with its name, its last step and where it is", () => {
   const STILL = /^The flow "a flow gives no turn" gave its process no turn for 0\.5 s, so nothing else could end it\. The last step that it began was server\.tell\("a line without an answer"\)\. The run ends here\.$/m;
-  const loops = flows("loops", { HIVE_STILL_MS: "500", HIVE_HEARS_MS: "30000" });
+  const loops = flows("loops", { HIVE_HEARS_MS: "30000" });
   assert.equal(loops.status, 1, loops.said);
   assert.match(loops.said, RED);
   assert.match(loops.said, STILL);
@@ -274,7 +286,7 @@ test("a flow that gives its process no turn is ended by the watch, with its name
   // The mock reads nothing and the program never ends. Both hold the output of errors, so this comes once
   // they were ended too. Windows ends them with the process, also where it has no `taskkill`.
   for (const more of process.platform === "win32" ? [{}, { PATH: dirname(STOOD) }] : [{}]) {
-    const blocks = flows("blocks", { HIVE_STILL_MS: "500", HIVE_HEARS_MS: "0", ...more });
+    const blocks = flows("blocks", { HIVE_HEARS_MS: "0", ...more });
     assert.deepEqual([blocks.status, blocks.signal], process.platform === "win32" ? [1, null] : [null, "SIGKILL"], blocks.said);
     assert.match(blocks.said, RED);
     assert.match(blocks.said, STILL);

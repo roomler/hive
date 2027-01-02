@@ -8,7 +8,8 @@
 // items of a list and the values of a map, beside the recorded answer. Of the alternatives of a
 // place those count whose constants the answer holds and whose required fields it has, and where
 // several count, each has to let the field be left out. A place that the document does not describe
-// gains nothing.
+// gains nothing. A schema whose form is not read here, or that refers to itself before it says anything,
+// is an error that names it.
 //
 // This takes fields out and judges nothing else: what is left is compared as a text, so a value, a
 // row, an order or a field that is gone stays a fault. Nor is the value of a new field held to its
@@ -18,7 +19,7 @@ import { readFileSync } from "node:fs";
 
 import type { Document } from "../../src/api/generate/document.ts";
 import { DOCUMENT } from "../../src/api/generate/paths.ts";
-import { isObject, SCHEMAS } from "../../src/api/generate/schema.ts";
+import { isObject, Refusal, SCHEMAS } from "../../src/api/generate/schema.ts";
 
 /** A schema of the document, with the name of its place: the nearest schema with a name of its own,
  * and the fields from there. */
@@ -56,8 +57,9 @@ export function same<F extends Recording>(written: string, answered: F, text: (f
   const contract = document ?? (JSON.parse(readFileSync(DOCUMENT, "utf8")) as Document);
   const found = new Set<string>();
   const answers = answered.answers.map(({ asked, answer }, index) => {
-    const place = { at: asked, schema: answerOf(contract, asked) };
-    return { asked, answer: without(contract, [place], recorded?.answers?.[index]?.answer, answer, found) };
+    const schema = answerOf(contract, asked);
+    const places = schema === undefined ? [] : [{ at: asked, schema }];
+    return { asked, answer: without(contract, places, recorded?.answers?.[index]?.answer, answer, found) };
   });
   if (written !== text({ ...answered, answers })) return false;
   for (const name of found) gained.add(name);
@@ -97,21 +99,27 @@ function without(document: Document, places: Place[], held: unknown, now: unknow
   );
 }
 
-/** The alternatives of a place that `value`, an object or a list, can be of. */
-function forms(document: Document, { at, schema }: Place, value: Record<string, unknown> | unknown[]): Form[] {
-  if (!isObject(schema)) return [];
+/** The alternatives of a place that `value`, an object or a list, can be of. `through` are the schemas whose
+ * references led here from the place. */
+function forms(document: Document, { at, schema }: Place, value: Record<string, unknown> | unknown[], through: readonly string[] = []): Form[] {
+  if (!isObject(schema)) throw new Refusal(`the schema ${at} is ${JSON.stringify(schema) ?? "nothing"}, where an object of keywords is read`);
   if (typeof schema.$ref === "string") {
     const name = schema.$ref.slice(SCHEMAS.length);
-    return forms(document, { at: name, schema: document.components.schemas[name] }, value);
+    if (!Object.hasOwn(document.components.schemas, name)) throw new Refusal(`the schema ${at} refers to ${schema.$ref}, which is no schema of the document`);
+    if (through.includes(name)) throw new Refusal(`the schema ${name} refers to itself before it says anything, by ${[...through, name].join(", ")}`);
+    return forms(document, { at: name, schema: document.components.schemas[name] }, value, [...through, name]);
   }
   const either = schema.oneOf ?? schema.anyOf;
-  if (Array.isArray(either)) return either.flatMap((one) => forms(document, { at, schema: one }, value));
+  if (Array.isArray(either)) return either.flatMap((one) => forms(document, { at, schema: one }, value, through));
   if (Array.isArray(schema.allOf)) {
     const none: Form = { fields: new Map(), required: new Set() };
     return schema.allOf.reduce<Form[]>(
-      (whole, part) => whole.flatMap((one) => forms(document, { at, schema: part }, value).map((other) => both(one, other))),
+      (whole, part) => whole.flatMap((one) => forms(document, { at, schema: part }, value, through).map((other) => both(one, other))),
       [none],
     );
+  }
+  if (schema.type === undefined && !Object.hasOwn(schema, "const") && !Object.hasOwn(schema, "enum")) {
+    throw new Refusal(`the schema ${at} has none of $ref, oneOf, anyOf, allOf, const, enum and type: ${JSON.stringify(schema)}`);
   }
   if (![schema.type].flat().includes(Array.isArray(value) ? "array" : "object")) return [];
   if (Array.isArray(value)) return [{ fields: new Map(), required: new Set(), items: { at: `${at}[]`, schema: schema.items } }];

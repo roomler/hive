@@ -53,8 +53,8 @@ export const START_MS = 30_000;
 export const CUTS = 3;
 
 /** How long the flows may give their process no turn, in milliseconds: until a flow that does give it
- * would have been cut, and the process ended. `HIVE_STILL_MS` sets it for the test of the watch. */
-const STILL_MS = Number(process.env.HIVE_STILL_MS ?? FLOW_MS + CUT_MS);
+ * would have been cut, and the process ended. */
+const STILL_MS = FLOW_MS + CUT_MS;
 
 /** What the bound needs of the process. */
 export interface Machine {
@@ -92,6 +92,11 @@ const OWN: Machine = {
   say: (what) => void writeSync(2, `\n${what}\n`),
   end: () => process.exit(1),
 };
+
+/** Gives the watch another bound from here on, for its own test: a flow that stands on purpose asks for a
+ * short one right before it stands, so that no step before is held to it. It is for such a flow alone,
+ * since the turns of this thread are still counted in the pace of the bound before. */
+export const still = (ms: number): void => OWN.tells({ still: ms });
 
 /** A step that is under way. */
 interface Step {

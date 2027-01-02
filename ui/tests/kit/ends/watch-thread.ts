@@ -28,10 +28,20 @@ const watch = new Watch(ms, hears, {
   stops,
   kills,
 });
-parentPort!.on("message", (news: News) => watch.told(news));
-const looks = setInterval(() => {
-  if (watch.looks(Atomics.load(turns, 0))) clearInterval(looks);
-}, ms / LOOKS);
+/** Looks as often as a bound of `ms` milliseconds asks. */
+function looks(ms: number): NodeJS.Timeout {
+  const each = setInterval(() => {
+    if (watch.looks(Atomics.load(turns, 0))) clearInterval(each);
+  }, ms / LOOKS);
+  return each;
+}
+let looking = looks(ms);
+parentPort!.on("message", (news: News) => {
+  watch.told(news);
+  if (!("still" in news)) return;
+  clearInterval(looking);
+  looking = looks(news.still);
+});
 
 function stops(): void {
   const session = new Session();
