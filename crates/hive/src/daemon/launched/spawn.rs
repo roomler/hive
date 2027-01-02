@@ -10,7 +10,7 @@
 //!   within [`ANSWER_WAIT`] of real time, so it waits for no file, and follows the session's stream from its
 //!   first byte. What reaches the session again is its own folder, where the keeper writes its
 //!   reach and its stream, so a folder that is no text is refused before anything starts. A keeper
-//!   that tells no reach within the wait is killed; a start whose first follow fails asks the keeper
+//!   that tells no reach within the wait is killed, and its start is called off ([`super::claim`]); a start whose first follow fails asks the keeper
 //!   to end the session, and kills it then, whatever it answered. A start that ended its
 //!   keeper so gives its error only once that keeper is gone and what it left of the tree is ended,
 //!   which it can tell since no harness runs before it is recorded ([`TREE`]), and removes the reach
@@ -78,9 +78,11 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use hive_claude::launch::env::EnvPlan;
 use hive_claude::launch::spawn::{Lines, Plan, Spawn, Untold, WrittenBefore};
 use hive_core::clock::Clock;
+use hive_core::event::EventId;
 use hive_core::time::Duration;
 
 use super::acts::act;
+use super::claim;
 use super::keeper::{self, Ask, KeepSpec, REACH, Reach, STREAM, TREE, Tell, read_tell};
 use super::part::{SESSIONS, end_left_tree, keeper_is_gone, recorded};
 use crate::daemon::diagnostics::Diagnostics;
@@ -159,6 +161,10 @@ pub struct KeeperSpawn {
     codes: Arc<Mutex<BTreeMap<String, Option<i32>>>>,
     /// The byte after the last line that was given of each stream, by the folder of its session.
     read: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// What each follower of a stream holds until its thread ends, by the folder of its session.
+    follows: Arc<Mutex<BTreeMap<String, Arc<()>>>>,
+    /// The name of the next start of each session, by its folder, until its keeper is handed it ([`claim`]).
+    starts: Arc<Mutex<BTreeMap<String, EventId>>>,
     /// Who is told of each session that ended while a follower gave its stream, if anybody.
     ends: Option<Ends>,
     /// Who is told of the process of each keeper, if anybody.
@@ -196,6 +202,8 @@ impl KeeperSpawn {
             given: Arc::default(),
             codes: Arc::default(),
             read: Arc::default(),
+            follows: Arc::default(),
+            starts: Arc::default(),
             ends: None,
             keeps: None,
         }
@@ -310,6 +318,32 @@ impl KeeperSpawn {
             .unwrap_or_default()
     }
 
+    /// Whether a follower of the stream of the session in the folder `process` is left. It may tell of the end of the session
+    /// yet, also once another one gave that stream whole.
+    pub fn is_followed(&self, process: &str) -> bool {
+        let follows = self.follows.lock().unwrap_or_else(PoisonError::into_inner);
+        (follows.get(process)).is_some_and(|held| Arc::strong_count(held) > 1)
+    }
+
+    /// What a follower of the session in the folder `process` holds until its thread ends.
+    pub(super) fn followed(&self, process: &str) -> Arc<()> {
+        let mut follows = self.follows.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(follows.entry(process.to_owned()).or_default())
+    }
+
+    /// Forgets what the follower of the session in the folder `process` was given, and how its harness ended, before
+    /// another process goes on with the session.
+    pub fn forgets(&self, process: &str) {
+        fn forgets<T>(kept: &Mutex<BTreeMap<String, T>>, process: &str) {
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.remove(process);
+        }
+        forgets(&self.given, process);
+        forgets(&self.codes, process);
+        forgets(&self.read, process);
+        forgets(&self.follows, process);
+    }
+
     /// Keeps that the reader took the stream of `process` up to the byte `next`.
     fn took(&self, process: &str, next: u64) {
         self.read
@@ -320,7 +354,7 @@ impl KeeperSpawn {
 
     /// Keeps that the stream of `process`, given from byte `from`, was given so far. A stream once
     /// given whole stays so, whatever a later follower of it does.
-    fn gave(&self, process: &str, from: u64, given: Given) {
+    pub(super) fn gave(&self, process: &str, from: u64, given: Given) {
         if from != 0 {
             return;
         }
@@ -328,6 +362,12 @@ impl KeeperSpawn {
         if all.get(process) != Some(&Given::Whole) {
             all.insert(process.to_owned(), given);
         }
+    }
+
+    /// The next start of the session in the folder `process` is the one that the event `start` records ([`claim`]).
+    pub(super) fn names(&self, process: &str, start: EventId) {
+        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        starts.insert(process.to_owned(), start);
     }
 
     /// Its followers ask again a keeper that closes their asks unanswered for `millis` by the
@@ -353,11 +393,12 @@ impl KeeperSpawn {
         self
     }
 
-    /// Starts a keeper for `spec`, and gives its reach, once it told it within its answer wait,
-    /// with its process. A keeper that cannot be handed its spec, or tells no reach within the
+    /// Starts a keeper for `spec`, whose start has the name `start`, and gives its reach, once it
+    /// told it within its answer wait, with its process. A keeper that cannot be handed its spec, or tells no reach within the
     /// wait, is killed. It starts the harness once it told its reach, so one that ended by itself
-    /// before that started none, and one that is late may have started it as it is killed.
-    fn keeper(&self, spec: &KeepSpec) -> io::Result<(Reach, Child)> {
+    /// before that started none, and one that is late may have started it as it is killed. One that did
+    /// not take its start yet does so no more, also where the system does not end it.
+    fn keeper(&self, start: Option<EventId>, spec: &KeepSpec) -> io::Result<(Reach, Child)> {
         let mut command = Command::new(&self.program);
         command
             .args(&self.words)
@@ -369,13 +410,19 @@ impl KeeperSpawn {
         if let Some(keeps) = &self.keeps {
             keeps(&spec.folder, child.id());
         }
-        let told = handed(&mut child, spec).and_then(|()| {
+        let told = handed(&mut child, start, spec).and_then(|()| {
             child
                 .stdout
                 .take()
                 .ok_or_else(|| io::Error::other("the keeper's output could not be read"))
                 .and_then(|output| reach_told(output, self.answer_wait))
         });
+        if told.is_err()
+            && let Some(start) = start
+        {
+            // First, so that a keeper that the system does not end takes it no more.
+            let _ = claim::calls_off(&spec.folder, start);
+        }
         match told {
             Ok(reach) => Ok((reach, child)),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
@@ -384,7 +431,12 @@ impl KeeperSpawn {
             }
             Err(error) => {
                 let _ = child.kill();
-                reaped(child);
+                let folder = spec.folder.clone();
+                reaped(child, move || {
+                    if let Some(start) = start {
+                        claim::ended(&folder, start);
+                    }
+                });
                 Err(error)
             }
         }
@@ -397,7 +449,7 @@ impl KeeperSpawn {
     fn undone(&self, mut keeper: Child, folder: &Path) {
         let still_ran = matches!(keeper.try_wait(), Ok(None));
         let _ = keeper.kill();
-        let _ = reaped(keeper).recv_timeout(self.answer_wait);
+        let _ = reaped(keeper, || {}).recv_timeout(self.answer_wait);
         // The process that the reach names holds the tree, and where that is another one and runs, the tree is left to it.
         if !keeper_is_gone(folder) {
             return;
@@ -461,25 +513,28 @@ fn detached(command: &mut Command) -> io::Result<Child> {
 }
 
 /// Waits for a keeper's process on a thread of its own: a keeper that ended stays a process that
-/// waits to be reaped, on Linux and macOS, for as long as the daemon runs. What it gives tells once it ended.
-fn reaped(mut child: Child) -> mpsc::Receiver<()> {
+/// waits to be reaped, on Linux and macOS, for as long as the daemon runs. Once it ended it does `then`, and what it gives
+/// tells it.
+fn reaped(mut child: Child, then: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
     let (tell, ended) = mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let _ = child.wait();
+        if child.wait().is_ok() {
+            then();
+        }
         let _ = tell.send(());
     });
     ended
 }
 
-/// Hands `spec` to the keeper on its standard input, closes it, and wipes the bytes handed, which
-/// are written into room of the size in which the keeper reads them, so that no move leaves a copy.
-fn handed(child: &mut Child, spec: &KeepSpec) -> io::Result<()> {
+/// Hands the name of the start and `spec` to the keeper on its standard input ([`keeper::hands`]),
+/// closes it, and wipes the bytes handed, which are written into room of the size in which the keeper reads them, so that no move leaves a copy.
+fn handed(child: &mut Child, start: Option<EventId>, spec: &KeepSpec) -> io::Result<()> {
     let mut input = child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("the keeper's input could not be written"))?;
     let mut text = keeper::Wiped::default();
-    serde_json::to_writer(&mut text, spec).map_err(io::Error::other)?;
+    keeper::hands(&mut text, start, spec).map_err(io::Error::other)?;
     // The keeper starts the harness once it has the spec to its end, which is where the input closes.
     act(|| {
         input.write_all(text.bytes())?;
@@ -621,9 +676,17 @@ pub fn seek(folder: &Path, sanitizer: &HomeSanitizer) -> io::Result<bool> {
 }
 
 /// The reach of the session whose folder is `process`, as its keeper wrote it, its bytes wiped once
-/// read.
+/// read. A keeper that is on its way ([`claim`]) has none yet and is not gone, so the error is none of [`gone`].
 fn reach_of(process: &str) -> io::Result<Reach> {
-    let mut bytes = fs::read(Path::new(process).join(REACH))?;
+    let folder = Path::new(process);
+    let comes = claim::is_on_its_way(folder);
+    let mut bytes = fs::read(folder.join(REACH)).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound if comes => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "the keeper has only begun, and does not say yet where it is reached",
+        ),
+        _ => error,
+    })?;
     let reach = serde_json::from_slice(&bytes).map_err(|error| super::unread_error(&error));
     bytes.fill(0);
     std::hint::black_box(&bytes);
@@ -654,7 +717,10 @@ fn follow(
     let process = process.to_owned();
     kept.gave(folder, from, Given::Following);
     kept.took(folder, from);
+    let follows = kept.followed(folder);
     std::thread::Builder::new().spawn(move || {
+        // Dropped once it told all that it tells.
+        let _follows = follows;
         let gave_up = |why: String| {
             // First, since whoever sees that the follow broke may take the session up again at once.
             lines.left();
@@ -1141,6 +1207,8 @@ impl Spawn for KeeperSpawn {
         let sanitizer = self.sanitizer_for(&plan.folder)?;
         let sought = sought_of(&sanitizer)?;
         let given = sought.clone();
+        let named = self.starts.lock();
+        let start = (named.unwrap_or_else(PoisonError::into_inner)).remove(&process);
         let (remove, set) = plan.env.handed()?;
         if !plan.env.left_out.is_empty() {
             self.diagnostics.say(format!(
@@ -1160,7 +1228,7 @@ impl Spawn for KeeperSpawn {
             folder: plan.folder.clone(),
             sought,
         };
-        let started = self.keeper(&spec);
+        let started = self.keeper(start, &spec);
         // Each value is overwritten here.
         drop(spec);
         let (reach, child) = started?;
@@ -1170,7 +1238,7 @@ impl Spawn for KeeperSpawn {
             self.undone(child, &plan.folder);
             return Err(error);
         }
-        reaped(child);
+        reaped(child, || {});
         // Whoever put a value into the vault meanwhile found no keeper to hand it to.
         if !sought_of(&sanitizer).is_ok_and(|now| now == given) {
             self.seeks_again(&plan.folder);
@@ -1233,6 +1301,7 @@ mod tests {
     use std::time::Duration;
 
     use hive_core::clock::{Clock, SimulatedClock};
+    use hive_core::event::EventId;
     use hive_core::time::Timestamp;
     use hive_testkit::fake::orphan::runs;
     use hive_testkit::runner::home::Home;
@@ -1240,7 +1309,9 @@ mod tests {
 
     use super::{Given, KeeperSpawn, STREAM, TAIL, TREE, Untold, answer_of, io, told, whole_lines};
     use crate::daemon::diagnostics::Diagnostics;
-    use crate::daemon::launched::keeper::{Record, Tell, boot, write_tell};
+    use crate::daemon::launched::claim;
+    use crate::daemon::launched::keeper::tests::sought;
+    use crate::daemon::launched::keeper::{KeepSpec, Record, Tell, boot, write_tell};
     use crate::daemon::sources::SystemClock;
 
     /// What a keeper does not take yet is told as what may be tried again, and as nothing that may
@@ -1390,6 +1461,43 @@ mod tests {
             keeper.wait().expect("the helper ends");
         }
         keeper
+    }
+
+    /// A start whose keeper does not tell in time where it is reached is given up by the daemon that runs on, and called
+    /// off as well: a keeper that the system did not end takes it no more.
+    #[test]
+    fn a_start_that_is_given_up_is_called_off() {
+        let home = Home::new("launched-spawn-given-up").expect("a folder");
+        let file = home.folder().join("silent.id");
+        let words = [
+            "daemon::launched::spawn::tests::silent",
+            "--exact",
+            "--ignored",
+        ];
+        let spawn = KeeperSpawn::new(
+            std::env::current_exe().expect("the path of the test executable"),
+            words.map(Into::into).to_vec(),
+            Arc::new(SystemClock),
+            Diagnostics::new().0,
+        );
+        let spawn = spawn.with_answer_wait(Duration::from_millis(1));
+        let spawn = spawn.with_var(SILENT, &file);
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        let start = EventId::new(at, [3; hive_core::id::RANDOM_BYTES]);
+        let spec = KeepSpec {
+            sought: sought(),
+            program: "harness".into(),
+            args: Vec::new(),
+            remove: Vec::new(),
+            set: Vec::new(),
+            dir: home.folder().into(),
+            folder: home.folder().join("one"),
+        };
+        let Err(error) = spawn.keeper(Some(start), &spec) else {
+            panic!("it told a reach");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(claim::takes(&spec.folder, start).is_err());
     }
 
     /// The log says that a keeper was ended only where it still ran as the start failed. It says nothing of one that

@@ -496,6 +496,37 @@ fn a_session_in_which_the_person_works_goes_on_at_a_later_start() {
     }
 }
 
+/// Where a fault ends the thread that settles a launch that was cut, the next start of the part settles it. Until then the
+/// session takes prompts, as where the thread tried for too long.
+#[test]
+fn a_session_takes_prompts_where_a_fault_ended_who_settles_its_launch() {
+    let home = Home::new("launched-part-unsettled").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    daemon.within("the launch is done", || left_launching(home.folder()) == 0);
+    drop(launched);
+    left(&daemon, &folder);
+    let writer = Arc::new(Faulty {
+        memory: Arc::clone(&daemon.memory),
+        faults: AtomicUsize::new(0),
+    });
+    daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    unprompted_and(&folder, move |_| {
+        writer.faults.store(EACH, Ordering::SeqCst);
+    });
+    let mut next = part(every_seam(home.folder()), &kit, &Arc::default());
+    daemon.start(&mut next);
+    daemon.within("the log says that the thread ended", || {
+        faults_said(&daemon) == 1
+    });
+    assert_eq!(left_launching(home.folder()), 1, "the launch is kept");
+    daemon.within("the prompt is taken", || {
+        let asked = daemon.ask(&next, "sessions.prompt", Some(session), &text(COUNT));
+        asked.is_ok()
+    });
+}
+
 /// A session that had its brief goes on, by the file that its own launch kept. So does one whose keeper refuses to say it,
 /// as one of an earlier build does, and the log says so. Of one whose keeper is gone nobody says it either, and it is no
 /// launch that never had its brief. What is kept of a launch is what an earlier build kept, so one that starts in between

@@ -47,7 +47,8 @@
 //! # Where it can be wrong
 //!
 //! - The first start behind the record of Hive counts as the one of its own process, where that one began. Where its hook
-//!   is lost and the first one is that of a terminal, the end stands behind it, until the next event of the terminal.
+//!   is lost and the first one is that of a terminal, the end stands behind it, until the next event of the terminal. The
+//!   rule of the last process (`tree/last.rs`) names Hive's until that terminal is closed.
 //! - The process of Hive goes on by itself once a terminal was closed, as where a command in its background is over, and
 //!   is lost before any sign of it is in the log. Then the end counts as its own, and the session goes on without one
 //!   until the silence ends it.

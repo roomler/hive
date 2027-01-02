@@ -90,8 +90,8 @@ use hive_claude::steer::begins_anew;
 use super::keeper::{REACH, Reach};
 use super::keys::{KeyOf, Records};
 use super::part::{
-    Act, CalledOff, Holding, How, Kept, Launching, Pending, Running, Shared, What, at_holding,
-    each_stored, keep_interrupt, keep_launching, keep_pending,
+    Act, COMES, CalledOff, Holding, How, Kept, Launching, Pending, Running, Shared, What,
+    at_holding, each_stored, keep_interrupt, keep_launching, keep_pending,
 };
 use super::spawn::left_behind;
 use crate::daemon::diagnostics::Diagnostics;
@@ -101,6 +101,7 @@ use crate::daemon::through::Appends;
 use crate::enforce::launch::Left;
 use crate::sanitizer::HomeSanitizer;
 
+pub mod own;
 pub mod rotate;
 
 /// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
@@ -423,6 +424,8 @@ pub struct Recording {
 enum Asks {
     /// A launch, whose place its job asks for.
     Launch(Box<ToLaunch>),
+    /// That Hive goes on with a session of which nothing runs.
+    GoesOn(Box<own::GoesOn>),
     /// The next session of an agent that is there.
     Rotate(Box<rotate::ToCarry>),
     /// The end of a session that rests, whose next one waits for a word.
@@ -824,7 +827,7 @@ impl Recording {
         match &self.asks {
             Asks::Launch(launch) => Some(&launch.harness_id),
             Asks::Rotate(carry) => Some(carry.harness_id()),
-            Asks::Rest(_) | Asks::CallOff(_) | Asks::Other(..) => None,
+            Asks::GoesOn(_) | Asks::Rest(_) | Asks::CallOff(_) | Asks::Other(..) => None,
         }
     }
 
@@ -835,6 +838,7 @@ impl Recording {
             Asks::Other(What::Prompt(_, _, prompt, _), _) => Some(prompt),
             Asks::Other(..)
             | Asks::Launch(_)
+            | Asks::GoesOn(_)
             | Asks::Rotate(_)
             | Asks::Rest(_)
             | Asks::CallOff(_) => None,
@@ -845,7 +849,11 @@ impl Recording {
     fn launch(&self) -> Option<&ToLaunch> {
         match &self.asks {
             Asks::Launch(launch) => Some(launch),
-            Asks::Rotate(_) | Asks::Rest(_) | Asks::CallOff(_) | Asks::Other(..) => None,
+            Asks::GoesOn(_)
+            | Asks::Rotate(_)
+            | Asks::Rest(_)
+            | Asks::CallOff(_)
+            | Asks::Other(..) => None,
         }
     }
 
@@ -887,11 +895,18 @@ impl Recording {
                     Err(refusal) => return Ok(Decided::Refused(refusal)),
                 }
             }
+            Asks::GoesOn(on) => match on.placed(&shared, writing, &mut fields, &folder)? {
+                Ok((what, launching, texts)) => (what, Some(launching), texts),
+                Err(refusal) => return Ok(Decided::Refused(refusal)),
+            },
             Asks::Rotate(carry) => return carry.record(&shared, writing, &folder),
             Asks::Rest(rest) => return rest.record(&shared, writing),
             Asks::CallOff(before) => return called_off(&shared, writing, fields, before),
             Asks::Other(what, text) => {
                 if let (Some(text), What::Prompt(session, _, prompt, _)) = (text, &what) {
+                    if shared.unsettled().contains(session) {
+                        return Ok(Decided::Refused(refused(COMES)));
+                    }
                     if let Some(why) = ends(&shared, *session) {
                         return Ok(Decided::Refused(refused(&why)));
                     }

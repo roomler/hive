@@ -11,6 +11,7 @@
 //!   the harness in its tree, keeps the stream, and answers the daemon on the loopback address.
 //! - [`spawn`]: the daemon's spawn of the processes of launched sessions, each in a keeper of its
 //!   own, which the control of Claude Code starts, steers, ends and takes up again.
+//! - [`claim`]: who begins a start, its keeper or the next start of the daemon.
 //! - [`part`]: the part `launched`, which holds the sessions that the daemon launched across its
 //!   restarts, takes each up again at its start, and does what their commands ask.
 //! - [`said`]: the launches that the person said yes to, with the print of what their folder and their profile
@@ -26,6 +27,7 @@
 //!   what the part holds, and the seams through which a launch goes.
 
 pub mod acts;
+mod claim;
 #[cfg(test)]
 pub(crate) mod closed;
 pub mod commands;
