@@ -19,12 +19,14 @@
 //!    that and asks once more, for other digits.
 //! 6. It turns steer on, starts the daemon again and says what that one holds.
 //!
-//! `hive steer off` asks nothing, since it takes a right away. But a session that Hive launched has no
-//! terminal of its own: with steer off nothing reaches it, and a call of it that asks waits. So the
-//! command names those that have no end, and turns steer off beside them with `--yes` alone. Where the
-//! daemon does not say how steer stands, the command turns it off all the same, and names them after it: a
-//! right is taken away without a look first. Where the daemon does not know which of them run, the command says so
-//! ([`Said::unknown`]), and that holds up nothing.
+//! `hive steer off` is the brake. The turn is the first thing that it sends, and it asks nobody anything before it, the
+//! daemon neither: a question takes up to [`WAIT`] where the daemon is slow, and steer is on for as long. What the
+//! person has to know comes after it. A session that Hive launched has no terminal of its own, so with steer off nothing
+//! reaches it, and a call of it that asks waits. The command names those that have no end, and says how they are reached
+//! again or ended by hand. Where the daemon does not know which of them run, or does not say it, the command says that
+//! ([`Said::unknown`], [`RUNS_UNSAID`]), also where the log does not hold the turn yet. `--json` prints the same of
+//! them and of what may still arrive. The word `--yes` let the turn go beside them before. It is taken still, for the
+//! scripts that give it, and changes nothing.
 //!
 //! Where the daemon does not take a turn, as while it starts, or does not say that it did, the command says
 //! beside the daemon's words how steer stands then, on or off, and what to do. Where nobody says it, the person
@@ -105,6 +107,14 @@ pub struct Said {
     /// may run that is not among those. `None` of a daemon of an older build, which may not know it either.
     #[serde(default)]
     pub launched_known: Option<bool>,
+    /// Whether it does not say it since it did not come to it in time, as where a catch up with the log takes long. What
+    /// holds the sessions may run then. `false` of a daemon that does not tell the two apart.
+    #[serde(default)]
+    pub launched_late: bool,
+    /// What may still arrive in a session after a turn off, in the words of the daemon. `None` where nothing may, and
+    /// of a daemon of an older build, which does not say it.
+    #[serde(default)]
+    pub still_out: Option<String>,
 }
 
 impl Said {
@@ -112,6 +122,7 @@ impl Said {
     pub fn unknown(&self) -> Option<&'static str> {
         match self.launched_known {
             Some(true) => None,
+            Some(false) if self.launched_late => Some(RUNS_UNSAID),
             Some(false) => Some(RUNS_UNKNOWN),
             None => Some(OLDER_BUILD),
         }
@@ -119,7 +130,10 @@ impl Said {
 }
 
 /// What the command says where the daemon does not know what it holds.
-pub const RUNS_UNKNOWN: &str = "Hive does not know which of its sessions run: the part of the daemon that holds them does not run, and the daemon's log says why, or the folder that keeps them is away. One whose stop was not carried out yet may run and be named nowhere.";
+pub const RUNS_UNKNOWN: &str = "Hive does not know which of its sessions run: the part of the daemon that holds them does not run, and the daemon's log says why, or the folder that keeps them is away. One whose stop was not carried out yet may run and be named nowhere. The harness of each that runs is a process of this node with --session-id among its words, and can be ended by hand.";
+
+/// What it says where the daemon did not say which of them run, or not in time.
+pub const RUNS_UNSAID: &str = "The daemon did not say which of its sessions run, so one may run that is named nowhere. hive steer stop --all asks again: it names those that the daemon knows, and says how they are ended.";
 
 /// What it says where the daemon does not say whether it knows.
 pub const OLDER_BUILD: &str = "Hive does not know which of its sessions run: the daemon is of an older build and does not say whether it knows. One whose stop was not carried out yet may run and be named nowhere. hive daemon restart starts the daemon of this build.";
@@ -231,7 +245,13 @@ fn not_taken(call: &mut Call<'_, '_>, daemon: &dyn Switch, on: bool, unsaid: &Un
             Some(_) => code,
         };
     }
-    match looked(daemon) {
+    let stands = looked(daemon);
+    match &stands {
+        Some(stands) if !stands.holds => leaves(call, stands),
+        None if unsaid.is_off_now => _ = said(call, code, RUNS_UNSAID),
+        _ => {}
+    }
+    match stands {
         // Its own words said how steer stands, and what to do.
         None if unsaid.is_off_now => code,
         None => said(call, code, NOT_KNOWN),
@@ -246,27 +266,6 @@ fn looked(daemon: &dyn Switch) -> Option<Said> {
     let answered = daemon.ask("GET", STEER).ok()?;
     let body = (answered.status == 200).then_some(answered.body)?;
     serde_json::from_slice(&body).ok()
-}
-
-/// Turns steer off where the daemon did not say how it stands, and names the sessions that this leaves
-/// behind once it is off.
-fn off_unseen(call: &mut Call<'_, '_>, daemon: &dyn Switch) -> Code {
-    match asked(call, daemon, "POST", STEER_OFF) {
-        Err(unsaid) => not_taken(call, daemon, false, &unsaid),
-        Ok(stands) if stands.holds => said(call, Code::Failed, STILL_ON),
-        Ok(stands) => {
-            if !stands.launched.is_empty() {
-                let left = left_behind(&stands);
-                said(
-                    call,
-                    Code::Done,
-                    &format!("{left} Turn steer on again to reach them."),
-                );
-            }
-            says_unknown(call, &stands);
-            shows(call, false, "Steer is off.\n")
-        }
-    }
 }
 
 /// Says `sentence` on the standard error and ends with `code`.
@@ -308,7 +307,8 @@ fn asked(
             is_off_now: false,
         },
         Ok(problem) => {
-            let is_off_now = problem.message == OFF_NOT_WRITTEN;
+            // What may still arrive in a session follows it, where something may.
+            let is_off_now = problem.message.starts_with(OFF_NOT_WRITTEN);
             Unsaid {
                 is_off_now,
                 ..unsaid(call.fault(&refused(answered.status, problem)))
@@ -324,35 +324,26 @@ fn asked(
 
 /// Turns steer `on` or off, in the order of the module.
 pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: bool) -> Code {
-    let mut stands = if on {
-        match asked(call, daemon, "GET", STEER) {
-            Ok(stands) => stands,
-            Err(unsaid) => return unsaid.code,
-        }
+    // Off goes out first, and what it leaves behind is said after it.
+    let (method, path) = if on {
+        ("GET", STEER)
     } else {
-        match looked(daemon) {
-            Some(stands) => stands,
-            None => return off_unseen(call, daemon),
-        }
+        ("POST", STEER_OFF)
     };
-    if stands.holds == on && stands.next == on && (on || turned_off(&stands)) {
-        let word = if on { "on" } else { "off" };
-        if !on {
-            says_unknown(call, &stands);
-        }
-        return shows(call, on, &format!("Steer is {word} already.\n"));
+    let mut stands = match asked(call, daemon, method, path) {
+        Ok(stands) => stands,
+        Err(unsaid) if on => return unsaid.code,
+        Err(unsaid) => return not_taken(call, daemon, on, &unsaid),
+    };
+    if on && stands.holds && stands.next {
+        return shows(call, on, "Steer is on already.\n");
     }
-    if stands.next != on || !(on || turned_off(&stands)) {
-        let asks = if on {
-            would_be_taken(call, daemon).and_then(|()| consents(call, here, &stands))
-        } else {
-            leaves(call, &stands)
-        };
+    if on && !stands.next {
+        let asks = would_be_taken(call, daemon).and_then(|()| consents(call, here, &stands));
         if let Err(code) = asks {
             return code;
         }
-        let path = if on { STEER_ON } else { STEER_OFF };
-        stands = match asked(call, daemon, "POST", path) {
+        stands = match asked(call, daemon, "POST", STEER_ON) {
             Ok(stands) => stands,
             Err(unsaid) => return not_taken(call, daemon, on, &unsaid),
         };
@@ -387,23 +378,34 @@ pub fn turn(call: &mut Call<'_, '_>, daemon: &dyn Switch, here: &Here<'_>, on: b
             }
         }
     }
-    if !on {
-        says_unknown(call, &stands);
+    if on {
+        return shows(call, on, "Steer is on.\n");
     }
-    shows(call, on, &format!("Steer is {word}.\n"))
+    leaves(call, &stands);
+    let raw = serde_json::json!({
+        "on": on,
+        "launched": stands.launched,
+        "launched_known": stands.unknown().is_none(),
+        "still_out": stands.still_out,
+    });
+    call.show(&raw, |_| off_now(&stands))
 }
 
-/// Says where the daemon does not know what it holds. That holds up no turn to off, which is to go through whatever
-/// else fails.
-fn says_unknown(call: &mut Call<'_, '_>, stands: &Said) {
+/// That steer is off, and what may still arrive in a session though it is.
+fn off_now(stands: &Said) -> String {
+    match &stands.still_out {
+        Some(out) => format!("Steer is off. {out}\n"),
+        None => "Steer is off.\n".to_owned(),
+    }
+}
+
+/// Says what steer off leaves behind: the launched sessions that may run, and that the daemon does not know what it
+/// holds, where that is so. That holds up no turn to off, which is to go through whatever else fails.
+fn leaves(call: &mut Call<'_, '_>, stands: &Said) {
+    names_left(call, stands);
     if let Some(unknown) = stands.unknown() {
         said(call, Code::Done, unknown);
     }
-}
-
-/// Whether the last turn itself says off, or none was ever made: then there is nothing to write.
-fn turned_off(stands: &Said) -> bool {
-    !stands.next && matches!(stands.why.as_deref(), Some("off" | "never"))
 }
 
 /// Prints how steer stands now.
@@ -519,26 +521,14 @@ fn sentence(not: Not) -> &'static str {
     }
 }
 
-/// The sessions that steer off leaves behind, which `--yes` alone lets it do.
-fn leaves(call: &mut Call<'_, '_>, stands: &Said) -> Result<(), Code> {
-    if stands.launched.is_empty() || call.parsed.flag("--yes") {
-        return Ok(());
+/// Names the launched sessions that may run, which steer off leaves behind.
+fn names_left(call: &mut Call<'_, '_>, stands: &Said) {
+    if stands.launched.is_empty() {
+        return;
     }
-    let left = left_behind(stands);
-    says_unknown(call, stands);
-    Err(said(
-        call,
-        Code::Failed,
-        &format!(
-            "Steer was not turned off. {left} Stop them with hive steer stop --all, or turn steer off all the same with --yes."
-        ),
-    ))
-}
-
-/// What the person reads of the launched sessions that may run.
-fn left_behind(stands: &Said) -> String {
     let sessions = stands.launched.join(", ");
-    format!(
-        "Hive launched sessions that may still run: {sessions}. One that was stopped a moment ago may still be ending. They have no terminal, so with steer off no answer, prompt or stop reaches them, and a call of theirs that asks waits."
-    )
+    let left = format!(
+        "Hive launched sessions that may still run: {sessions}. One that was stopped a moment ago may still be ending. They have no terminal, so with steer off no answer, prompt or stop reaches them, and a call of theirs that asks waits. Turn steer on again to reach them, as with hive steer stop --all. Or end them by hand: the harness of each is a process of this node with --session-id among its words."
+    );
+    said(call, Code::Done, &left);
 }
