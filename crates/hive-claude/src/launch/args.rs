@@ -107,6 +107,9 @@ pub enum Arg {
     /// `--replay-user-messages`: each prompt comes back on the stream, under its id, and so does each answer
     /// to a request of the session, under the id of that request.
     ReplayUserMessages,
+    /// `--include-hook-events`: the stream says each hook as it begins and as it ends, whatever brought it
+    /// ([`super::rest`]). Its lines hold what the hook wrote, which the keeper of the stream leaves out.
+    IncludeHookEvents,
     /// `--session-id`: the harness's id of a new session, which Hive gives.
     SessionId(ExternalId),
     /// `--resume`: the session of the harness that this one goes on from.
@@ -162,6 +165,7 @@ impl Arg {
             | Self::OutputStreamJson
             | Self::Verbose
             | Self::ReplayUserMessages
+            | Self::IncludeHookEvents
             | Self::SessionId(_)
             | Self::Resume(_)
             | Self::ForkSession
@@ -188,6 +192,7 @@ impl Arg {
             Self::OutputStreamJson => "--output-format",
             Self::Verbose => "--verbose",
             Self::ReplayUserMessages => "--replay-user-messages",
+            Self::IncludeHookEvents => "--include-hook-events",
             Self::SessionId(_) => "--session-id",
             Self::Resume(_) => "--resume",
             Self::ForkSession => "--fork-session",
@@ -212,6 +217,7 @@ impl Arg {
             Self::Print
             | Self::Verbose
             | Self::ReplayUserMessages
+            | Self::IncludeHookEvents
             | Self::ForkSession
             | Self::StrictMcpConfig => None,
             Self::InputStreamJson | Self::OutputStreamJson => text("stream-json"),

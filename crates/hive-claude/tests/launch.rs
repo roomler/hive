@@ -30,9 +30,11 @@ use hive_claude::launch::control::{
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, API_KEY, CONFIG_DIR, EnvPlan, EnvValue, KeyValue, LOGINS, Login, OVERRIDES,
-    PROXIES, REROUTES, UNHOOKS, WATCHES, anthropic_folder, make_anthropic_folder, only_its_user,
+    PROXIES, REROUTES, STATES, UNHOOKS, WATCHES, anthropic_folder, make_anthropic_folder,
+    only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, SERVED, Settings, TAKES, Where};
+use hive_claude::launch::rest::{Busy, SAYS, WAKES_WITHIN};
 use hive_claude::launch::root::repository_root;
 use hive_claude::launch::rules::{self, Hook};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
@@ -44,7 +46,7 @@ use hive_claude::render::{RoleDefinition, agents, connectors_file, connectors_fo
 use hive_claude::setup::launched::Launched;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::{DENIED, QUESTION_TOOL};
-use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::cost::{MAX_EXACT, Money};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
@@ -112,6 +114,7 @@ fn palette() -> Vec<Arg> {
         | Arg::OutputStreamJson
         | Arg::Verbose
         | Arg::ReplayUserMessages
+        | Arg::IncludeHookEvents
         | Arg::SessionId(_)
         | Arg::Resume(_)
         | Arg::ForkSession
@@ -133,6 +136,7 @@ fn palette() -> Vec<Arg> {
         Arg::OutputStreamJson,
         Arg::Verbose,
         Arg::ReplayUserMessages,
+        Arg::IncludeHookEvents,
         Arg::SessionId(id(NEW)),
         Arg::Resume(id(OLD)),
         Arg::ForkSession,
@@ -332,8 +336,8 @@ fn the_effort_is_set_once_as_a_flag_and_by_no_variable() {
     let set: Vec<&str> = plan.env.set.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         set,
-        [CONFIG_DIR, ANTHROPIC_CONFIG, WATCHES],
-        "no variable is set but the profile, the folder of Anthropic profiles and the word on the mods"
+        [CONFIG_DIR, ANTHROPIC_CONFIG, WATCHES, STATES],
+        "no variable is set but the profile, the folder of Anthropic profiles, the word on the mods and the one on the state"
     );
 }
 
@@ -396,7 +400,7 @@ fn a_launch_on_the_default_profile_names_it_by_no_variable() {
     )
     .unwrap();
     let set: Vec<&str> = plan.env.set.iter().map(|(name, _)| *name).collect();
-    assert_eq!(set, [ANTHROPIC_CONFIG, WATCHES]);
+    assert_eq!(set, [ANTHROPIC_CONFIG, WATCHES, STATES]);
     assert!(
         plan.env.remove.contains(&CONFIG_DIR),
         "one of the daemon's own goes along"
@@ -2016,6 +2020,38 @@ impl Observing for HearsOfLogins {
     }
 }
 
+/// A launch that its key ends, since there is none or since the session signed in with another one, leaves nothing by
+/// which its session could count as one that Hive reads.
+#[test]
+fn a_launch_that_its_key_ends_is_read_no_more() {
+    let another = json!({
+        "type": "system", "subtype": "init", "session_id": NEW,
+        "claude_code_version": VERSION, "apiKeySource": "none",
+    });
+    for (name, gives, at_once) in [
+        ("control-unread-key", Err("the vault is locked"), None),
+        ("control-unread-login", Ok("sk-planted-5b1a"), Some(another)),
+    ] {
+        let scratch = Scratch::new(name);
+        let spawn = Recorder::reporting(Some(VERSION));
+        *spawn.at_once.lock().unwrap() = at_once;
+        let logins = Arc::new(ByKey {
+            spawn: Arc::clone(&spawn),
+            gives,
+        });
+        let control = control_signing_in(&scratch, Arc::clone(&spawn) as Arc<dyn Spawn>, logins);
+        let launched = control.launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere));
+        launched.unwrap_err();
+        let held = Held {
+            session: NEW.to_owned(),
+            version: VERSION.to_owned(),
+            process: "process-1".to_owned(),
+        };
+        let reach = Reach::new(serde_json::to_string(&held).unwrap());
+        assert_eq!(control.busy(&reach), Some(Busy::Unheld), "{name}");
+    }
+}
+
 /// A session on an account that pays by a key says in its first line where it has its key from. Where that is not the
 /// variable that the launch set, its process is ended and the context hears of it. The person's own login is asked
 /// nothing of the kind.
@@ -2239,6 +2275,7 @@ fn a_launch_gives_its_session_a_hook_that_waits_at_each_point_of_a_rule() {
         *spawn.stated.lock().unwrap(),
         [
             (WATCHES.to_owned(), "0".to_owned()),
+            (STATES.to_owned(), "1".to_owned()),
             ("HIVE_HARNESS_VERSION".to_owned(), VERSION.to_owned()),
             ("HIVE_LAUNCHED_SESSION".to_owned(), stated(&scratch, NEW)),
         ],
@@ -2858,6 +2895,147 @@ fn a_prompt_that_the_harness_takes_up_is_heard_of_once_and_no_other_command_is()
     assert_eq!(heard(), Vec::<String>::new(), "its session was stopped");
 }
 
+/// What the stream of a session says of its rest, as the control has it: of a session that it launched or took up, once
+/// the reading came to the end that the stream had then, and of no other. A prompt on its way holds it, and one that
+/// did not reach it does not.
+#[test]
+fn a_session_rests_by_the_stream_that_the_control_reads() {
+    let scratch = Scratch::new("control-rest");
+    let spawn = Recorder::reporting(Some(SAYS[0]));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(SAYS[0]);
+    let nowhere = || Arc::new(Nowhere) as Arc<dyn Sink>;
+    let reach = (control
+        .launch(launch_in(&scratch), &tested, nowhere())
+        .unwrap())
+    .reach;
+    let system = |subtype: &str, more: Value| {
+        let mut line = json!({ "type": "system", "subtype": subtype });
+        for (key, value) in more.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    };
+    let taken = |prompt: &str| json!({ "type": "command_lifecycle", "command_uuid": prompt, "state": "started" });
+    let state = |state: &str| system("session_state_changed", json!({ "state": state }));
+    let hook = |subtype: &str| system(subtype, json!({ "hook_id": "h1", "hook_event": "Stop" }));
+    let ends = |code: i64| {
+        let mut line = hook("hook_response");
+        line["exit_code"] = json!(code);
+        line
+    };
+    let begins = init(&scratch.0.join("workspace"), SAYS[0]);
+    let rests = || {
+        [
+            begins.clone(),
+            taken(OLD),
+            hook("hook_started"),
+            ends(0),
+            state("idle"),
+        ]
+    };
+    assert_eq!(
+        control.busy(&reach),
+        Some(Busy::Version(None)),
+        "it wrote nothing yet"
+    );
+    spawn.write(&begins);
+    assert_eq!(control.busy(&reach), Some(Busy::Prompted), "its brief");
+    rests().iter().for_each(|line| spawn.write(line));
+    assert_eq!(control.busy(&reach), None);
+
+    let prompt = |prompt: &str| Steer::Prompt {
+        text: "Go on.".into(),
+        prompt: id(prompt),
+    };
+    control.steer(&reach, prompt(NEW), &tested).unwrap();
+    assert_eq!(control.busy(&reach), Some(Busy::Prompted));
+    spawn.write(&taken(NEW));
+    spawn.write(&state("idle"));
+    assert_eq!(control.busy(&reach), None);
+    *spawn.refusing.lock().unwrap() = Some((Some(std::io::ErrorKind::BrokenPipe), None));
+    assert!(control.steer(&reach, prompt("prompt-3"), &tested).is_err());
+    assert_eq!(control.busy(&reach), None, "it did not reach the session");
+    *spawn.refusing.lock().unwrap() = Some((Some(std::io::ErrorKind::TimedOut), None));
+    assert!(control.steer(&reach, prompt("prompt-4"), &tested).is_err());
+    assert_eq!(
+        control.busy(&reach),
+        Some(Busy::Prompted),
+        "nobody knows whether it did"
+    );
+    control.lets_go(&reach, &id("prompt-4"));
+    assert_eq!(control.busy(&reach), None, "Hive gives it no more");
+    // No line names a prompt without an id.
+    *spawn.refusing.lock().unwrap() = None;
+    let unnamed = Steer::FollowUp("Go on.".into());
+    control.steer(&reach, unnamed, &tested).unwrap();
+    assert_eq!(control.busy(&reach), Some(Busy::Works));
+    spawn.write(&state("idle"));
+    assert_eq!(control.busy(&reach), None);
+    // The program was renewed since the launch asked it for its version.
+    spawn.write(&init(&scratch.0.join("workspace"), VERSION));
+    let renewed = HarnessVersion::from_reported(VERSION).unwrap();
+    assert_eq!(control.busy(&reach), Some(Busy::Version(Some(renewed))));
+
+    // A control made again after a restart reads the stream from its first line, and says nothing before its end.
+    let again = crate::control(&scratch, Arc::clone(&spawn));
+    assert_eq!(
+        again.busy(&reach),
+        Some(Busy::Unheld),
+        "it did not take it up"
+    );
+    let lines: Vec<String> = rests().iter().map(Value::to_string).collect();
+    let length = |lines: &[String]| lines.iter().map(|line| line.len() as u64 + 1).sum::<u64>();
+    spawn.written.store(length(&lines), Ordering::SeqCst);
+    again.reattach(&reach, nowhere()).unwrap();
+    let reader = spawn.latest();
+    for (nth, line) in lines.iter().enumerate() {
+        assert_eq!(again.busy(&reach), Some(Busy::Behind), "{nth}");
+        reader.line(length(&lines[..nth]), line.as_bytes());
+    }
+    assert_eq!(again.busy(&reach), None);
+    // One that was made while another reader had the session forgets nothing of the one that has it now.
+    again.reattach(&reach, nowhere()).unwrap();
+    reader.left();
+    assert_eq!(again.busy(&reach), Some(Busy::Behind));
+    spawn.latest().left();
+    assert_eq!(
+        again.busy(&reach),
+        Some(Busy::Unheld),
+        "nobody reads its stream any more"
+    );
+    control.stop(&reach, &tested).unwrap();
+    assert_eq!(control.busy(&reach), Some(Busy::Unheld), "it was stopped");
+
+    // A hook that may wake the agent is over. By the clock of the control that holds the session for a while, both where
+    // it reads the line as it comes and where it reads the stream again, and without a clock for good.
+    let clock = Arc::new(SimulatedClock::new(
+        Timestamp::from_unix_millis(1_790_000_000_000).unwrap(),
+    ));
+    let passes = |millis| clock.advance(hive_core::time::Duration::from_millis(millis).unwrap());
+    let mut wakes = rests().to_vec();
+    wakes[3] = ends(2);
+    let lines: Vec<String> = wakes.iter().map(Value::to_string).collect();
+    spawn.written.store(length(&lines), Ordering::SeqCst);
+    for has_clock in [true, false] {
+        let mut control = crate::control(&scratch, Arc::clone(&spawn));
+        if has_clock {
+            control = control.with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        }
+        control.reattach(&reach, nowhere()).unwrap();
+        for (nth, line) in lines.iter().enumerate() {
+            let reader = spawn.latest();
+            reader.line(length(&lines[..nth]), line.as_bytes());
+        }
+        assert_eq!(control.busy(&reach), Some(Busy::Woken));
+        passes(WAKES_WITHIN - 1);
+        assert_eq!(control.busy(&reach), Some(Busy::Woken));
+        passes(1);
+        let woken = (!has_clock).then_some(Busy::Woken);
+        assert_eq!(control.busy(&reach), woken, "a clock: {has_clock}");
+    }
+}
+
 /// A follow-up is a prompt, a prompt under an id carries its id, and an interrupt is a control
 /// request: each one line. A steer of another version than the session's, one whose capability is
 /// not declared, one that waits for the fourth part, and one of a reach that does not read send
@@ -3382,6 +3560,15 @@ struct KitSpawn {
 /// its process.
 const KIT_WAIT: Duration = Duration::from_secs(60);
 
+/// Whether a line of the session says what goes on in it alone: its state, its hooks, its background or a prompt that
+/// it takes up.
+fn says_what_goes_on(line: &Value) -> bool {
+    let named = [&line["subtype"], &line["type"]].map(|name| name.as_str().unwrap_or_default());
+    named[0].starts_with("hook_")
+        || ["session_state_changed", "background_tasks_changed"].contains(&named[0])
+        || named[1] == "command_lifecycle"
+}
+
 /// Waits for `child` to end within [`KIT_WAIT`], looking again after each short pause, and kills
 /// one that has not ended by then.
 fn ended_within(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
@@ -3603,9 +3790,12 @@ fn a_launch_over_the_fake_harness_sends_the_brief_and_its_interrupt_is_answered(
         .unwrap_or_else(|error| panic!("the launch over the fake harness: {error}"))
         .reach;
     let next = |what: &str| {
-        heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
-            panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at start in crates/hive-claude/src/launch/control.rs")
-        })
+        let mut lines = std::iter::repeat_with(|| {
+            heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
+                panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at start in crates/hive-claude/src/launch/control.rs")
+            })
+        });
+        (lines.find(|line| !says_what_goes_on(line))).expect("a line")
     };
     let init = next("`init` line");
     assert_eq!(
@@ -6349,9 +6539,12 @@ fn a_resume_and_a_fork_over_the_fake_harness_run_the_sessions_their_ids_name() {
     );
     let tested = token(VERSION);
     let next = |what: &str| {
-        heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
-            panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at crates/hive-claude/src/carry/mod.rs")
-        })
+        let mut lines = std::iter::repeat_with(|| {
+            heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
+                panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at crates/hive-claude/src/carry/mod.rs")
+            })
+        });
+        (lines.find(|line| !says_what_goes_on(line))).expect("a line")
     };
     for (fork, runs) in [(false, OLD), (true, NEW)] {
         let mut launch = launch_in(&scratch);

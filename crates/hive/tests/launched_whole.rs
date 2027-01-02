@@ -2122,8 +2122,10 @@ fn a_session_stops_at_what_its_budget_left_it() {
     whole.done(&["steer", "prompt", &session, "Write it to its end."]);
     whole.takes(&session, "Write it to its end.", 2);
     whole.finishes(&session, 2);
-    let last = whole.stream(&session).pop().unwrap_or_default();
-    assert_eq!(last["subtype"], "error_max_budget_usd", "{last}");
+    let stream = whole.stream(&session);
+    let result = stream.iter().rfind(|line| line["type"] == "result");
+    let result = result.expect("the turn has ended");
+    assert_eq!(result["subtype"], "error_max_budget_usd", "{result}");
     whole.within("the daemon says it", || {
         whole.said().contains("has spent what its budget left it")
     });

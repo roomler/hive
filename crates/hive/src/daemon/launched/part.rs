@@ -259,6 +259,7 @@ use hive_claude::launch::control::{
     AsksAQuestion, Came, ClaudeControl, Definitions, HoldsASecret, Judged, Observing, Raised,
     Seams, ShownAnother, Unheard, account, id_of,
 };
+use hive_claude::launch::rest::Busy;
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_claude::launch::stream;
@@ -659,6 +660,23 @@ impl Shared {
     }
 }
 
+/// Whether the control read the stream of the session `holding` to its end, as it is now, and `None` where it reads that
+/// stream no more.
+fn read_to_its_end(spawn: &KeeperSpawn, holding: &Holding) -> Option<bool> {
+    let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
+    match spawn.given(&held.process) {
+        Some(Gave::Whole) => Some(true),
+        // The end is asked for at each look: what the session wrote while an answer waited may close its request too.
+        Some(Gave::Following) => Some(match fs::metadata(holding.folder.join(STREAM)) {
+            Ok(stream) => spawn.read_to(&held.process) >= stream.len(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }),
+        Some(Gave::Broken) => None,
+        // The part did not take the session up again yet.
+        None => Some(false),
+    }
+}
+
 /// The sessions that the part holds, by Hive's id, with a flag that says whether there is any. The flag
 /// is set before the first is held and taken back after the last is gone, so one that reads it without
 /// a lock may take a lock in vain and never misses a session.
@@ -733,6 +751,8 @@ pub(super) struct Running {
     pub(super) diagnostics: Diagnostics,
     /// The folder in which each launch is kept until it began ([`LAUNCHING`]).
     pub(super) launching: PathBuf,
+    /// Who reads the streams of the sessions, and who knows how far each was read ([`Rests`]).
+    control: Arc<ClaudeControl>,
     /// What starts and follows the keepers.
     spawn: Arc<KeeperSpawn>,
 }
@@ -914,6 +934,64 @@ impl Versions {
         };
         sessions.iter().filter_map(runs).collect()
     }
+}
+
+/// Whether a session of the part rests, as its harness says it: a handle for another part of the daemon, as
+/// [`Answers`] is.
+#[derive(Clone)]
+pub struct Rests {
+    shared: Arc<Shared>,
+}
+
+impl Rests {
+    /// Why nobody can say that the session `session` rests, or `None` where the last line of its stream leaves it at
+    /// rest ([`hive_claude::launch::rest`]): no turn of it runs, no hook, and nothing in its background, and where Hive
+    /// keeps no prompt that it is still to be given ([`PENDING`]). The end of the stream is asked for at each look, so
+    /// every line that its keeper wrote down by then counts. One whose process ended is at rest no more, but
+    /// [`Busy::Unheld`]: another process may have gone on with it.
+    ///
+    /// **It is the answer of one moment**, and nothing holds the session where it was. Whoever ends the process by it
+    /// first holds back what Hive itself would give the session, asks again right before the end, and gives back what
+    /// waited meanwhile. It is the word of the process that the part started alone, and says nothing of another that
+    /// went on with the same session, nor of a prompt that waits for its time.
+    pub fn busy(&self, session: SessionId) -> Option<Busy> {
+        let (holding, control, spawn) = {
+            let running = self.shared.running.lock();
+            let running = running.unwrap_or_else(PoisonError::into_inner);
+            let held = (running.as_ref())
+                .and_then(|running| Some((running, running.held.get(&session)?)))
+                .filter(|(_, holding)| !holding.stopped);
+            let Some((running, holding)) = held else {
+                return Some(Busy::Unheld);
+            };
+            let (control, spawn) = (Arc::clone(&running.control), Arc::clone(&running.spawn));
+            (holding.clone(), control, spawn)
+        };
+        // The disk is asked outside the lock, for which each command waits. A prompt is kept until the control was given
+        // it, so that one which goes between the two looks is seen by the second.
+        if keeps_a_prompt(&holding.folder) {
+            return Some(Busy::Prompted);
+        }
+        // Before what the lines said: a line that comes meanwhile counts.
+        let read = read_to_its_end(&spawn, &holding);
+        let reach = Reach::new(holding.kept.reach);
+        let busy = match read {
+            Some(true) => control.busy(&reach),
+            Some(false) => Some(Busy::Behind),
+            None => Some(Busy::Unheld),
+        };
+        // Last, so that an end of the process counts that came meanwhile.
+        if is_gone(&spawn, &reach) {
+            return Some(Busy::Unheld);
+        }
+        busy
+    }
+}
+
+/// Whether the process of `reach` is over: its stream was given to its end.
+fn is_gone(spawn: &KeeperSpawn, reach: &Reach) -> bool {
+    let held: Option<Held> = serde_json::from_str(reach.as_str()).ok();
+    held.and_then(|held| spawn.given(&held.process)) == Some(Gave::Whole)
 }
 
 /// What became of an answer that the part took ([`Answers::answer`]).
@@ -1210,6 +1288,13 @@ impl Launched {
     /// a hook states.
     pub fn versions(&self) -> Versions {
         Versions {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Whether its sessions rest, for the part of the daemon that ends one that does.
+    pub fn rests(&self) -> Rests {
+        Rests {
             shared: Arc::clone(&self.shared),
         }
     }
@@ -1831,7 +1916,7 @@ impl Part for Launched {
             spawn = spawn.with_var(name.clone(), value.clone());
         }
         let spawn = Arc::new(spawn);
-        let control = Arc::new(ClaudeControl::new(
+        let control = ClaudeControl::new(
             given.declaration.clone(),
             Seams {
                 spawn: Arc::clone(&spawn) as Arc<dyn Spawn>,
@@ -1858,7 +1943,8 @@ impl Part for Launched {
                     clock: Arc::clone(with.clock),
                 }),
             },
-        ));
+        );
+        let control = Arc::new(control.with_clock(Arc::clone(with.clock)));
         let open = Arc::new(AtomicBool::new(true));
         let mut held = BTreeMap::new();
         for (folder, kept) in kept_in(&sessions, with.diagnostics)? {
@@ -1927,7 +2013,6 @@ impl Part for Launched {
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
         };
-        let of_the_keepers = Arc::clone(&spawn);
         let worker = Arc::new(Worker {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
@@ -1962,6 +2047,7 @@ impl Part for Launched {
             spawn: Arc::clone(&worker.spawn),
             open: Arc::clone(&open),
         };
+        let reads = (Arc::clone(&control), Arc::clone(&worker.spawn));
         let attacher = Attacher {
             ender: ender.clone(),
             shared: Arc::clone(&self.shared),
@@ -2008,7 +2094,8 @@ impl Part for Launched {
             _awake: [awake, looks, tells],
             diagnostics: with.diagnostics.clone(),
             launching,
-            spawn: of_the_keepers,
+            control: reads.0,
+            spawn: reads.1,
         });
         drop(running);
         // The listener before the attacher, whose readings of the streams have requests for it.
@@ -2249,6 +2336,17 @@ fn places_in(folder: &Path) -> Vec<(u64, PathBuf)> {
         .collect();
     places.sort();
     places
+}
+
+/// Whether a prompt is kept in `folder` ([`PENDING`]) that its session is still to be given. One that does not read may
+/// be one, and so may any in a folder that does not list.
+fn keeps_a_prompt(folder: &Path) -> bool {
+    let pending = folder.join(PENDING);
+    match fs::read_dir(&pending) {
+        Ok(_) => (places_in(&pending).iter())
+            .any(|(_, path)| !matches!(pending_at(path), Ok(Pending::Stop { .. }))),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 /// The command kept in the file `path`.
@@ -3641,6 +3739,7 @@ impl Worker {
                 if !sent_before(&act) && self.is_new(session, &act, &words) {
                     self.diagnostics.say(words);
                 }
+                self.lets_go(session, &act);
                 self.unkept(&act);
                 queue.next(now);
             }
@@ -3696,6 +3795,7 @@ impl Worker {
                     if let What::Answer(_, answer) = &act.what {
                         answer.tell(answer.left());
                     }
+                    self.lets_go(session, &act);
                     self.unkept(&act);
                 }
                 queue.next(now);
@@ -3829,7 +3929,20 @@ impl Worker {
         self.diagnostics.say(format!(
             "launched: {what} of the session {session} is not sent: {why}"
         ));
+        self.lets_go(session, act);
         self.unkept(act);
+    }
+
+    /// Tells the control that the session `session` is not given the prompt `act` any more, where it is one. One that
+    /// the session took already is its own.
+    fn lets_go(&self, session: SessionId, act: &Act) {
+        if let What::Prompt(_, _, prompt, _) = &act.what
+            && !sent_before(act)
+            && let Some(holding) = holding(&self.shared, session)
+        {
+            let reach = Reach::new(holding.kept.reach);
+            self.control.lets_go(&reach, prompt);
+        }
     }
 
     /// Takes away each stop of the session `session` that is kept from before the prompt `act`, as
@@ -4483,7 +4596,7 @@ impl Worker {
         let Some(tested) = &holding.tested else {
             return ended(Outcome::NotReached, "its version is not tested");
         };
-        match self.read(&holding) {
+        match read_to_its_end(&self.spawn, &holding) {
             Some(true) => {}
             Some(false) => {
                 queue.again.pause = LOOK_FIRST;
@@ -4614,24 +4727,6 @@ impl Worker {
                 "launched: the session {session} was given the answer to its call {}, and that the call may run is not kept ({error}); the session shows as waiting until the call ends",
                 answer.call.reported()
             ));
-        }
-    }
-
-    /// Whether the control read the stream of the session `holding` to its end, as it is now, and
-    /// `None` where it reads that stream no more.
-    fn read(&self, holding: &Holding) -> Option<bool> {
-        let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
-        match self.spawn.given(&held.process) {
-            Some(Gave::Whole) => Some(true),
-            // The end is asked for at each look: what the session wrote while an answer waited may
-            // close its request too.
-            Some(Gave::Following) => Some(match fs::metadata(holding.folder.join(STREAM)) {
-                Ok(stream) => self.spawn.read_to(&held.process) >= stream.len(),
-                Err(error) => error.kind() == io::ErrorKind::NotFound,
-            }),
-            Some(Gave::Broken) => None,
-            // The part did not take the session up again yet.
-            None => Some(false),
         }
     }
 
