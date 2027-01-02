@@ -220,7 +220,7 @@ test("an answer that does not come in time is not known, and one that comes late
   assert.deepEqual(stands(), []);
 });
 
-test("what is said of a prompt says that the agent has it only where the harness said so", () => {
+test("what is said of a prompt says that the session took it up only where the harness said so", () => {
   const all = [
     saidOfPrompt({ at: "sending" }, null),
     ...["running", "waiting", "compacting", "idle", "ended"].map((state) => saidOfPrompt({ at: "sent" }, view(state))),
@@ -233,12 +233,12 @@ test("what is said of a prompt says that the agent has it only where the harness
     ...Array<string>(3).fill("Sent. The session is in a turn, and takes it up when it gets to it. It stands here until the conversation holds it."),
     "Sent. It stands here until the conversation holds it.",
     "Sent, and the session ended before the conversation showed it.",
-    ...Array<string>(2).fill("Taken up. The agent has it. It stands here until the conversation holds it."),
+    ...Array<string>(2).fill("Taken up by the session. It stands here until the conversation holds it."),
     "Taken up, and the session ended before the conversation showed it.",
     `Not sent. ${OFF}`,
     "It is not known whether the prompt was sent. The daemon did not answer. Look whether the conversation shows it before you send it again.",
   ]);
-  assert.ok(all.every((words) => !/received|delivered|arrived/.test(words)));
+  assert.ok(all.every((words) => !/received|delivered|arrived|agent|model/.test(words)));
 });
 
 test("a prompt waits while it is empty, longer than the API takes, or another command is on its way", () => {
@@ -302,7 +302,7 @@ test("a prompt on its way is drawn as text, with what the person may do where it
     if (answer instanceof Error) continue;
     prompts.tookUp("s1", prompts.sent("s1")[0]!.nth);
     const taken = await drawn(renderer, WAY, given("running"), api);
-    assert.ok(taken.includes('data-sent="taken"') && taken.includes("Taken up. The agent has it.") && !taken.includes("<button"), taken);
+    assert.ok(taken.includes('data-sent="taken"') && taken.includes("Taken up by the session.") && !taken.includes("<button"), taken);
     assert.ok((await drawn(renderer, WAY, given("ended"), api)).includes("<button"), "where the session ended its words can be taken back");
     prompts.saw("s1", items(said("1", "<b>go</b>\u{1b}[31m\u{202e}")));
     assert.deepEqual(prompts.sent("s1"), [], "the line of the conversation stands alone");

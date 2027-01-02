@@ -1,5 +1,6 @@
 // What the conversation says of a prompt, in the words that the terminal UI uses as well. "Sent" is what the page
-// did, and "Taken up" is what the harness said of the prompt. Nothing here says that a prompt was received.
+// did, and "Taken up" is what the harness said of the prompt: a hook of the person can refuse it after that. So nothing
+// here says that the agent has it.
 
 import type { SessionView } from "../../../../api/generated.ts";
 import { fits } from "../words.ts";
@@ -16,7 +17,7 @@ export function saidOfPrompt(stand: PromptStand, view: SessionView | null): stri
       return `Sent. ${view !== null && inTurn(view) ? "The session is in a turn, and takes it up when it gets to it. " : ""}It stands here until the conversation holds it.`;
     case "taken":
       if (view !== null && isOver(view)) return "Taken up, and the session ended before the conversation showed it.";
-      return "Taken up. The agent has it. It stands here until the conversation holds it.";
+      return "Taken up by the session. It stands here until the conversation holds it.";
     case "refused":
       return notSent(stand.why);
     case "unknown":

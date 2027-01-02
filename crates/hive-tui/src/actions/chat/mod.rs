@@ -76,9 +76,10 @@ pub mod says {
     pub const SENT: &str = "Sent. It stands here until the conversation holds it.";
     /// The same of a session that is in a turn.
     pub const SENT_IN_A_TURN: &str = "Sent. The session is in a turn, and takes it up when it gets to it. It stands here until the conversation holds it.";
-    /// The harness said that it takes it up.
+    /// The harness said that it takes it up. It says so too of a prompt that a hook of the person refuses then, so this
+    /// does not say that the agent has it.
     pub const TAKEN_UP: &str =
-        "Taken up. The agent has it. It stands here until the conversation holds it.";
+        "Taken up by the session. It stands here until the conversation holds it.";
     /// The same of a session that ended since.
     pub const TAKEN_UP_AND_ENDED: &str =
         "Taken up, and the session ended before the conversation showed it.";

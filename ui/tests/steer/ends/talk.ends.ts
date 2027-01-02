@@ -160,7 +160,7 @@ test("a prompt that was sent stands after the last line, also as taken up, until
     await tab.run("window.takenUp = true, null");
     await tab.wait(`${ON_THE_WAY}[data-sent=taken]`);
     const [taken] = await tab.texts(ON_THE_WAY);
-    assert.ok(taken!.includes(next) && taken!.includes("Taken up. The agent has it.") && !taken!.includes("Sent."), taken);
+    assert.ok(taken!.includes(next) && taken!.includes("Taken up by the session.") && !taken!.includes("Sent."), taken);
     await running.tell!("append 1");
     await tab.waitFor((selector) => document.querySelector(selector) === null, ON_THE_WAY);
     const holds = await tab.run((next) => [...document.querySelectorAll(".conversation .text > p")].filter((one) => one.textContent === next).length, next);
