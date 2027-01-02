@@ -9160,7 +9160,7 @@
             "description": "The tier at which the next session runs, or `null` for the tier that the router gives. One that the person gave\nthe session before is not kept."
           },
           "unknown_events": {
-            "description": "How many events of the log that are not known the person was shown before they said yes to this rotation, as\nthe installation gives their number. Left out or `null` where nobody was asked. While the log holds such\nevents, a rotation that does not carry their number is refused `422 command_refused`. It is judged when the\ncommand comes, before the agent is asked for anything, and the yes holds for the session that follows from it\nand for no other rotation.",
+            "description": "How many events of the log that are not known the person was shown before they said yes to this rotation, as\nthe installation gives their number. Left out or `null` where nobody was asked. While the log holds such\nevents, a rotation that does not carry their number is refused `422 command_refused`. It is judged when the\ncommand comes, before the agent is asked for anything, and once more right before the session is ended. Where\nthe log holds another number of them by then, the rotation is let go and the person is told. The yes holds for\nno other rotation.",
             "maximum": 4294967295,
             "minimum": 1,
             "type": [
@@ -14562,7 +14562,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.57.0"
+    "version": "1.58.0"
   },
   "openapi": "3.1.1",
   "paths": {
