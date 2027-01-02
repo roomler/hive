@@ -10,13 +10,14 @@
 //!   `session.launched`. The kind of the event says which of the two it was.
 //! - `GET /v1/rotations/{agent}` says what each of the two would do now and what it would cost, beside what it
 //!   costs to go on as it is. Nothing is done. It is a resource of its own, `rotations`, which a server names
-//!   while it carries out both commands, so not while the setting steer is off.
+//!   while it carries out one of the two commands, so not while the setting steer is off. The answer says of each
+//!   whether the server does.
 //!
 //! **A rotation is refused where it would cut what works**, `422 command_refused`: the middle of a turn, a
 //! question that waits for the person, work in the background of the session, or a program that a command left
 //! running in it. The person who names the way `pack` cuts it all the same, but for two cases that no way takes:
-//! a session that the person started and that still runs, since Hive ends no process that it did not start, and
-//! one whose agent is writing its handoff. A rotation that has nothing to do is refused as well, as that of an
+//! a session that runs in a process which Hive did not start, whoever started the session, since Hive ends no such
+//! process, and one whose agent is writing its handoff. A rotation that has nothing to do is refused as well, as that of an
 //! agent whose next request costs little.
 //!
 //! **A refusal says what takes it away**, in the words of its message and, where a field of the body does, by the
@@ -27,17 +28,20 @@
 //! | the log holds events that are not known, and the body gives no number or another one | `unknown_events` | the number of the installation as it is now, and a yes |
 //! | the session is at work, waits for the person or has something in its background, goes on as cheaply, or writes no handoff since it ended or has no turn left, or no document of it is kept | `way` | the way `pack`, with what it ends |
 //! | the server launches nothing on the account or at the tier that is named | `account`, `tier` | the same without it |
-//! | its own process still runs, or nothing says that it ended, or its agent is writing its handoff or goes on in a later session | `null` | the words alone |
+//! | of a return: the harness keeps a record of another system that is of the session, or of which nobody can say that it is not | `closed_elsewhere` | "It is closed there, continue", as the word of the person |
+//! | of a return: a process still runs the session, or nothing says that it ended, or its agent goes on in another session | `null` | the words alone |
+//! | of a rotation: the session runs in a process that Hive did not start, or its agent is writing its handoff | `null` | the words alone |
 //!
 //! The name `way` is given only where `pack` would be taken now. While the setting steer is off it is `null` too,
-//! since no field of the body turns the setting on. [`Onward::held`] says the same beforehand, so a page has one
+//! since no field of the body turns the setting on. Where several things stand against a command, one that no field takes
+//! away is named first. [`Onward::held`] says the same beforehand, so a page has one
 //! rule for both, before the command and after it.
 //!
 //! **A rotation is of the session that the person was shown** ([`RotateBody::session`]). Where the agent has another
 //! one by then, it is refused `409 command_conflict` and nothing is done. So two rotations that are sent at once
 //! give one, and the second ends nothing of the session that the first started. The path of a return names its
-//! session, so nothing that was shown is at odds there: a return to an earlier session of the agent is refused
-//! `422 command_refused` while the agent goes on in a later one.
+//! session, so nothing that was shown is at odds there: a return to a session of the agent is refused
+//! `422 command_refused` while the agent goes on in another one.
 //!
 //! **While the log holds events that are not known**, Hive starts a session on the yes of the person alone, as
 //! for a launch ([`LaunchBody::unknown_events`](super::launch::LaunchBody)). Both commands start one, at once
@@ -47,7 +51,8 @@
 //! **`sessions.continue` holds for a session that the person started as for one that Hive launched.** Hive starts no
 //! second process on a session. So the command is refused, `422 command_refused`, while the session's own process
 //! still runs, and while nothing says that it has ended: a session that only fell silent did not end. The message
-//! says which of the two it is.
+//! says which of the two it is. Two systems of one machine can share the profile of a harness, and no server sees a
+//! process of the other one: there the person says that the session is closed ([`ContinueBody::closed_elsewhere`]).
 //!
 //! Both commands need the setting [`steer`](super::launch::SETTING) on, as the other commands of a session
 //! do, and both are the person's word, as a prompt is (`docs/concepts/needs-you.md`, Whose an answer is).
@@ -71,14 +76,15 @@ use super::views::CostSum;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Way {
-    /// From a handoff that the agent writes now, in one more turn.
+    /// From a handoff that the agent writes now, in one more turn. Where the last one is current, that one is taken and no
+    /// turn is spent.
     Handoff,
     /// From the last document that is kept of the session, though the session went on since.
     Latest,
-    /// From a pack, which is made of the transcript with no model call. It ends what still runs in a session that
-    /// Hive launched: its turn, a question that waits for the person, and its work and its programs in the
-    /// background. Every other way is refused then. One that the person started and that still runs is rotated by no
-    /// way.
+    /// From a pack, which is made of the transcript with no model call. It ends what still runs in a session whose
+    /// process Hive started: its turn, a question that waits for the person, and its work and its programs in the
+    /// background. Every other way is refused then. One that runs in a process which Hive did not start is rotated by no
+    /// way, whoever started the session.
     Pack,
 }
 
@@ -91,7 +97,8 @@ pub struct RotateBody {
     /// session the agent has as the command comes, so a client that shows one always sends it.
     #[serde(default)]
     pub session: Option<SessionId>,
-    /// The way, or `null` for the one that Hive decides on, as `rotations.get` says it.
+    /// The way, or `null` for the one that Hive decides on, as `rotations.get` says it. Where a refusal names this field,
+    /// the way `pack` would be taken now.
     #[serde(default, deserialize_with = "word")]
     pub way: Option<Way>,
     /// The account of the person's list on which the next session runs, or `null` for the choice of the
@@ -130,6 +137,13 @@ pub struct ContinueBody {
     /// command comes, and the yes counts for this return alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_events: Option<NonZeroU32>,
+    /// Whether the person says that they closed the session on another system. Two systems of one machine can share
+    /// the profile of a harness, and no server sees a process of the other one. So while the harness keeps a record of
+    /// another system that is of the session, or of which nobody can say that it is not, a return without this word is
+    /// refused `422 command_refused`, and `parameter` of the answer names this field. It takes that refusal away and no
+    /// other one. It is `false` where it is left out.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub closed_elsewhere: bool,
 }
 
 /// Reads a value from its name alone: a reader of Rust takes an object of that name as well.
@@ -157,7 +171,8 @@ fn words<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WayNow {
-    /// In the session that it has. A return goes on in it, and a rotation that names no way is refused then.
+    /// In the session that it has. A return goes on in it, and a rotation that names no way, no account and no tier is
+    /// refused then.
     Resume,
     /// From a handoff that the agent is asked for.
     Handoff,
@@ -201,8 +216,8 @@ pub struct Held {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Onward {
     /// The way in which the work would go on, once nothing holds it. Where nothing says how large the context of the
-    /// session is, it is that of a large one. A rotation that names no way is refused where this is `resume`, so
-    /// `held` is there then.
+    /// session is, it is that of a large one. A rotation that names nothing is refused where this is `resume`, so
+    /// `held` is there then. One that names a tier or an account moves the work, so it is not refused for that.
     pub way: WayNow,
     /// What that way costs, or `null` where nothing says it, whether the command is held or not.
     pub cost: Option<CostSum>,
@@ -228,7 +243,7 @@ pub struct RotationView {
     pub document: DocumentKept,
     /// What the next request costs in the session as it stands, or `null` where nothing says its context.
     pub resume: Option<CostSum>,
-    /// What `agents.rotate` would do where it names no way. It is `null` where there is nothing to carry on, for an agent
+    /// What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is nothing to carry on, for an agent
     /// with no session and for a session that has no id of the harness, and where this server offers nothing by the
     /// command now. Where the command would be refused for another reason it is there, with `held`. A server that
     /// carries the command out says it here.
@@ -237,7 +252,7 @@ pub struct RotationView {
     /// prompt then, where there is nothing to carry on as above, and where this server offers nothing by the command
     /// now. Where the command would be refused for another reason it is there, with `held`: a session that is open
     /// anywhere else, and the message says how to close it there, and one of which nobody can say whether it ended. A
-    /// server that carries the command out says it here. A return to an earlier session of the agent is judged by the
+    /// server that carries the command out says it here. A return to another session of the agent is judged by the
     /// command alone.
     pub on_continue: Option<Onward>,
 }
@@ -295,6 +310,18 @@ mod tests {
         let shown = reads(json!({"unknown_events": 1})).expect("a return reads");
         assert_eq!(shown.unknown_events.map(NonZeroU32::get), Some(1));
         assert_eq!(reads(json!({"unknown_events": 0})), None);
+        assert!(!shown.closed_elsewhere, "nobody said it");
+        let closed = reads(json!({"closed_elsewhere": true})).expect("a return reads");
+        assert!(closed.closed_elsewhere, "the person said it");
+        assert_eq!(
+            serde_json::to_value(&closed).expect("JSON"),
+            json!({"text": null, "closed_elsewhere": true})
+        );
+        let unsaid = serde_json::to_value(shown).expect("JSON");
+        assert_eq!(unsaid, json!({"text": null, "unknown_events": 1}));
+        for wrong in [json!(null), json!("yes"), json!(1)] {
+            assert_eq!(reads(json!({ "closed_elsewhere": wrong })), None);
+        }
     }
 
     #[test]

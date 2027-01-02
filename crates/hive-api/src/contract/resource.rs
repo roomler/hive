@@ -102,7 +102,8 @@ pub enum Resource {
     #[serde(rename = "unknown-events")]
     UnknownEvents,
     /// What a rotation of an agent would do now (phase 2): built. A server names it while it carries out
-    /// `agents.rotate` and `sessions.continue`, so not while the setting steer is off.
+    /// one of `agents.rotate` and `sessions.continue`, so not while the setting steer is off. `on_rotate` and `on_continue`
+    /// of the answer say of each whether it does.
     Rotations,
     /// A resource that this build does not know, from a later revision. It has no path, and a
     /// server never names it.

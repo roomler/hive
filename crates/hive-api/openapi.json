@@ -2536,6 +2536,10 @@
         "additionalProperties": false,
         "description": "`POST /v1/sessions/{session}/continue`: go on with the work of a session that ended, whoever started it.",
         "properties": {
+          "closed_elsewhere": {
+            "description": "Whether the person says that they closed the session on another system. Two systems of one machine can share\nthe profile of a harness, and no server sees a process of the other one. So while the harness keeps a record of\nanother system that is of the session, or of which nobody can say that it is not, a return without this word is\nrefused `422 command_refused`, and `parameter` of the answer names this field. It takes that refusal away and no\nother one. It is `false` where it is left out.",
+            "type": "boolean"
+          },
           "text": {
             "default": null,
             "description": "What the person says, or `null` for nothing, and never empty. A field that is left out is `null`.",
@@ -7423,7 +7427,7 @@
           },
           "way": {
             "$ref": "#/components/schemas/WayNow",
-            "description": "The way in which the work would go on, once nothing holds it. Where nothing says how large the context of the\nsession is, it is that of a large one. A rotation that names no way is refused where this is `resume`, so\n`held` is there then."
+            "description": "The way in which the work would go on, once nothing holds it. Where nothing says how large the context of the\nsession is, it is that of a large one. A rotation that names nothing is refused where this is `resume`, so\n`held` is there then. One that names a tier or an account moves the work, so it is not refused for that."
           }
         },
         "required": [
@@ -7877,11 +7881,11 @@
             "description": "What went wrong."
           },
           "message": {
-            "description": "The same for a person, in one sentence.",
+            "description": "The same for a person, in one sentence or more.",
             "type": "string"
           },
           "parameter": {
-            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field\nof the body with which the person can have the same command taken, by giving it or by giving it another value,\nsuch as `unknown_events`. It is `null` where no field of the body takes the refusal away, and where the server\ndoes not name one. One field is named at a time, and a client shows the words of the message where it does not\nknow the name.",
+            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field\nof the body with which the person can have the same command taken, by giving it or by giving it another value,\nsuch as `unknown_events`. Where several things refuse a command, one that no field takes away is named first, so\nnobody is asked for a yes that helps nothing. It is `null` where no field of the body takes the refusal away, and where the server\ndoes not name one. One field is named at a time, and a client shows the words of the message where it does not\nknow the name.",
             "type": [
               "string",
               "null"
@@ -8775,7 +8779,7 @@
           },
           {
             "const": "rotations",
-            "description": "What a rotation of an agent would do now (phase 2): built. A server names it while it carries out\n`agents.rotate` and `sessions.continue`, so not while the setting steer is off.",
+            "description": "What a rotation of an agent would do now (phase 2): built. A server names it while it carries out\none of `agents.rotate` and `sessions.continue`, so not while the setting steer is off. `on_rotate` and `on_continue`\nof the answer say of each whether it does.",
             "type": "string"
           },
           {
@@ -8953,7 +8957,7 @@
               }
             ],
             "default": null,
-            "description": "The way, or `null` for the one that Hive decides on, as `rotations.get` says it."
+            "description": "The way, or `null` for the one that Hive decides on, as `rotations.get` says it. Where a refusal names this field,\nthe way `pack` would be taken now."
           }
         },
         "type": "object"
@@ -9031,7 +9035,7 @@
                 "type": "null"
               }
             ],
-            "description": "What `sessions.continue` of this session would do. It is `null` while Hive itself runs the session, which takes a\nprompt then, where there is nothing to carry on as above, and where this server offers nothing by the command\nnow. Where the command would be refused for another reason it is there, with `held`: a session that is open\nanywhere else, and the message says how to close it there, and one of which nobody can say whether it ended. A\nserver that carries the command out says it here. A return to an earlier session of the agent is judged by the\ncommand alone."
+            "description": "What `sessions.continue` of this session would do. It is `null` while Hive itself runs the session, which takes a\nprompt then, where there is nothing to carry on as above, and where this server offers nothing by the command\nnow. Where the command would be refused for another reason it is there, with `held`: a session that is open\nanywhere else, and the message says how to close it there, and one of which nobody can say whether it ended. A\nserver that carries the command out says it here. A return to another session of the agent is judged by the\ncommand alone."
           },
           "on_rotate": {
             "anyOf": [
@@ -9042,7 +9046,7 @@
                 "type": "null"
               }
             ],
-            "description": "What `agents.rotate` would do where it names no way. It is `null` where there is nothing to carry on, for an agent\nwith no session and for a session that has no id of the harness, and where this server offers nothing by the\ncommand now. Where the command would be refused for another reason it is there, with `held`. A server that\ncarries the command out says it here."
+            "description": "What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is nothing to carry on, for an agent\nwith no session and for a session that has no id of the harness, and where this server offers nothing by the\ncommand now. Where the command would be refused for another reason it is there, with `held`. A server that\ncarries the command out says it here."
           },
           "resume": {
             "anyOf": [
@@ -13820,7 +13824,7 @@
         "oneOf": [
           {
             "const": "handoff",
-            "description": "From a handoff that the agent writes now, in one more turn.",
+            "description": "From a handoff that the agent writes now, in one more turn. Where the last one is current, that one is taken and no\nturn is spent.",
             "type": "string"
           },
           {
@@ -13830,7 +13834,7 @@
           },
           {
             "const": "pack",
-            "description": "From a pack, which is made of the transcript with no model call. It ends what still runs in a session that\nHive launched: its turn, a question that waits for the person, and its work and its programs in the\nbackground. Every other way is refused then. One that the person started and that still runs is rotated by no\nway.",
+            "description": "From a pack, which is made of the transcript with no model call. It ends what still runs in a session whose\nprocess Hive started: its turn, a question that waits for the person, and its work and its programs in the\nbackground. Every other way is refused then. One that runs in a process which Hive did not start is rotated by no\nway, whoever started the session.",
             "type": "string"
           }
         ]
@@ -13840,7 +13844,7 @@
         "oneOf": [
           {
             "const": "resume",
-            "description": "In the session that it has. A return goes on in it, and a rotation that names no way is refused then.",
+            "description": "In the session that it has. A return goes on in it, and a rotation that names no way, no account and no tier is\nrefused then.",
             "type": "string"
           },
           {
@@ -14235,7 +14239,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.53.0"
+    "version": "1.54.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -16135,7 +16139,7 @@
                 }
               }
             },
-            "description": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+            "description": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in a session that Hive runs, and by every other way it is refused then, 422 command_refused. A session that runs in a process which Hive did not start is rotated by no way. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -16427,7 +16431,7 @@
             "token": []
           }
         ],
-        "summary": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in the session, and by every other way it is refused then, 422 command_refused. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        "summary": "Goes on with the work of an agent in its next session, from a handoff or a pack, and records it as session.launched, or as session.prompted where the agent is asked for its handoff first. By the way pack it ends what still runs in a session that Hive runs, and by every other way it is refused then, 422 command_refused. A session that runs in a process which Hive did not start is rotated by no way. Where the agent goes on in another session than the one that the person was shown, it is 409 command_conflict and nothing is done. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
         "tags": [
           "agents"
         ],
@@ -31650,7 +31654,7 @@
                 }
               }
             },
-            "description": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+            "description": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to a session of the agent while the agent goes on in another one, and one to a session that may be open on another system, until the person says that it is closed there. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -31942,7 +31946,7 @@
             "token": []
           }
         ],
-        "summary": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to an earlier session while the agent goes on in a later one. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+        "summary": "Goes on with the work of a session that ended, whether Hive launched it or the person started it: in it, recorded as session.resumed, or in the next session of its agent, recorded as session.launched. While its own process still runs, or nothing says that it has ended, it is refused 422 command_refused, since no second process is started on a session. So is a return to a session of the agent while the agent goes on in another one, and one to a session that may be open on another system, until the person says that it is closed there. It is the person's alone, as a prompt is: a command that a process of a session sends is refused, 422 command_refused. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
         "tags": [
           "sessions"
         ],
