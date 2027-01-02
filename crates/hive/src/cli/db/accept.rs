@@ -26,9 +26,21 @@
 //!
 //! **What changed is told alone.** Where the list is another one after the question, or the daemon answers `409
 //! command_conflict`, the command says which rows are new in it and which stand there no more, and asks about the
-//! whole with other digits: the rows that stand as they were read are counted and not shown again. So it does
-//! after a refusal: what the daemon says stands over the question, such as which sessions it knows no process
-//! of, and the person answers once that is mended, or leaves it.
+//! whole with other digits: the rows that stand as they were read are counted and not shown again.
+//!
+//! **The database is looked at first.** The daemon says what it met, and it knows nothing of a page that the disk lost since its
+//! start. Before the command shows a list in which something waits it asks what the next start does with the database
+//! ([`next_start`]). Where that start tries to make a new one, the command says so, with what the person does, and asks for no word. Their
+//! word would be written into the damaged database, whose next pages may go over the log. And it would not end the asking: a word
+//! covers a row by a hash of what is left of it, which the new database keeps byte by byte, but an event that the indexes alone
+//! still name gets a row of its own there, which waits anew, and so does what the daemon did not meet yet. After that
+//! start one word covers all that the list names. A word that was given before the damage goes on for the rows that it named.
+//! Where the start goes on with the damaged database or refuses it, no new one is made, so the command says that and why, and asks
+//! as ever: else nobody could end the asking. Where that is for a reason of the moment, as a full disk, it says first what makes the
+//! next start try again, and that Hive may ask for some of it once more then. It asks as well where the database cannot be looked at.
+//!
+//! **A refusal ends the command.** It says what the daemon says, such as which sessions it knows no process of, and asks
+//! for no other digits: what stands in the way takes the person some time to mend, and they run the command again then.
 //!
 //! **An index of the store** that does not agree with the log stands in the list as well. After a loss of power that is the
 //! common case, and mostly nothing is lost with it. So the command says first that every event that the log holds is
@@ -37,7 +49,8 @@
 //!
 //! **What nobody can accept is said.** The list names a thousand rows at the most. Where more are lost, or a
 //! damaged index hides some, the command says so. For the second the yes to what the list names is the way out, or a start
-//! where it names nothing, and for the first a backup: the command says that one first which takes nothing away.
+//! where it names nothing, and for the first a backup. A start may name one of the first, where the daemon found it while it
+//! ran. It does so once and never later, so the command names it behind the backup and says when it helps no more.
 //!
 //! **What waits in the inbox is said before the digits.** An answer of the person may be among what is lost, and then
 //! its item is open again. After the word no standing rule answers an item that was raised before it
@@ -58,26 +71,29 @@ use hive_api::contract::unknown_events::{
 use hive_api::contract::views::One;
 use hive_core::event::KindName;
 use hive_core::event::log::LossMark;
+use hive_store::contract::StoreError;
+use hive_store::sqlite::{FILE, backup};
 use hive_tui::actions::rules::Line;
 use hive_tui::load::{Listed, ListedPage};
 use hive_tui::page::needs;
 
+use super::{Does, NextStart, STEPS_BACK, capital, next_start, takes_back};
 use crate::cli::answer::show::{Fit, Rows};
 use crate::cli::answer::terminal::{Own, Size};
-use crate::cli::client::Commanded;
+use crate::cli::client::{Client, Commanded, WAIT};
 use crate::cli::code::Code;
 use crate::cli::look::{self, Fault, Look};
 use crate::cli::out::text::{cut, printable};
 use crate::cli::out::{Out, Style};
 use crate::cli::steer::rules::ask::{Asking, LEAST, Not};
-use crate::cli::steer::rules::{Here, digits_of, laid_out};
+use crate::cli::steer::rules::{Here, digits_of, laid_out, parts_of};
 use crate::cli::steer::session::{Daemon, other_of, unanswered};
 use crate::cli::words::{Call, Parsed, Streams};
 use crate::daemon::home;
 use crate::daemon::sources::SystemEntropy;
 
 /// The path of the lost events, and that of the word on them.
-const LIST: &str = "/v1/unknown-events";
+pub const LIST: &str = "/v1/unknown-events";
 const ACCEPT: &str = "/v1/unknown-events/accept";
 
 /// How many of the open items the command names.
@@ -91,6 +107,26 @@ pub const NOT_YET: &str = "This daemon does not take that word yet: start the on
 
 /// What the command says where it cannot ask.
 pub const NO_TERMINAL: &str = "Nothing was accepted: you are asked first, and no terminal is here to ask on. Run it in a terminal of your own.";
+
+/// What the command says behind a start that tries to make a new database.
+pub const AFTER_THE_START: &str = "Nothing was accepted: your word would be written into the damaged database, and Hive may ask for some of it again after that start. Run hive db accept then: one word covers every lost event that it lists.";
+
+/// What the command says of a damaged database of which no new one is made, before it asks.
+const WAY_BACK: &str = "A backup from before the damage is the way to a whole one. Your word ends the asking, and mends nothing.";
+
+/// The same behind what the person does about a reason of the moment, after which a start makes a new one.
+const UNTIL_THEN: &str = "Your word ends the asking until then, and mends nothing. Hive may ask for some of it again once a new one is made.";
+
+/// What the command says before the reason where nobody can say what the next start does with the database.
+const NO_LOOK: &str =
+    "Hive cannot look at the database first, so it may be damaged beyond what this list names.";
+
+/// From how many bytes on the look at a database takes a time that a person notices.
+const LARGE: u64 = 512 * 1024 * 1024;
+
+/// What the command says before it looks at a large database.
+const LOOKS: &str =
+    "The whole database is looked at first. That can take a minute or two, since it is large.";
 
 /// What the command says where it does not know what became of the word.
 pub const MAY_STAND: &str =
@@ -112,9 +148,9 @@ pub const ONE_DIFFERS_MORE: &str = "It names the same, and says the same of each
 /// 39 s, the index 8 s, and the check of the file 10 s where the system held it in its memory and 135 s where it did not.
 pub const TAKES: &str = "Over a log of five million events one index took about a minute, and it can take three where the whole file has to come from the disk. A small log takes no time that you notice.";
 
-/// What stands over the question that comes after a refusal.
+/// What stands over the reason of a refusal, and below it.
 pub const REFUSED: &str = "Nothing is accepted yet. The daemon says:";
-pub const AGAIN: &str = "The list stands as you read it. Answer once more when that is mended, in a terminal of your own: what a session of an agent runs is always refused.";
+pub const AGAIN: &str = "Run hive db accept again once that is mended, in a terminal that no session started. The list stands as you read it.";
 
 /// `hive db accept`, against the daemon of `home`.
 pub fn run(home: &Path, streams: &mut Streams<'_>) -> ExitCode {
@@ -136,10 +172,22 @@ pub fn run(home: &Path, streams: &mut Streams<'_>) -> ExitCode {
         default_home: home::home(None, std::env::home_dir()),
     };
     let code = match look::started(home) {
-        Ok(client) => act(&mut call, &client, &here),
+        Ok(client) => {
+            let bytes = std::fs::metadata(home.join(FILE)).map_or(0, |file| file.len());
+            let database = Database {
+                is_large: bytes >= LARGE,
+                next_start: &|| after_this_daemon(home),
+            };
+            act(&mut call, &client, &here, &database)
+        }
         Err(fault) => call.fault(&fault),
     };
     code.into()
+}
+
+/// What the start after the daemon that runs in `home` does with its database, where that daemon stops cleanly.
+fn after_this_daemon(home: &Path) -> Result<NextStart, StoreError> {
+    next_start(home, true)
 }
 
 /// Says `sentence` on the standard error and ends with `code`.
@@ -147,6 +195,15 @@ fn said(call: &mut Call<'_, '_>, code: Code, sentence: &str) -> Code {
     let command = call.command();
     let _ = writeln!(call.errors, "{command}: {sentence}");
     code
+}
+
+/// The list of the daemon that runs in `home`, or nothing where none answers or it does not serve the list.
+pub fn of_home(home: &Path) -> Option<UnknownEvents> {
+    let client = Client::find(home).ok()?.waits_no_more();
+    let answered = client.ask("GET", LIST, b"", WAIT).ok()?;
+    let one = serde_json::from_slice::<One<UnknownEvents>>(&answered.body);
+    let one = one.ok().filter(|_| answered.status == 200)?;
+    Some(one.item)
 }
 
 fn read(look: &Look<'_>) -> Result<UnknownEvents, Fault> {
@@ -218,8 +275,21 @@ fn not_yet(fault: &Fault) -> bool {
         if matches!(problem.error, ErrorCode::NotBuilt | ErrorCode::NotFound))
 }
 
+/// The database of the home.
+pub struct Database<'a> {
+    /// Whether the look at it takes a time that a person notices.
+    is_large: bool,
+    /// What the next start of the daemon does with it ([`next_start`]).
+    next_start: &'a dyn Fn() -> Result<NextStart, StoreError>,
+}
+
 /// Shows the list and asks about it, in the order of the module.
-pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Code {
+pub fn act(
+    call: &mut Call<'_, '_>,
+    daemon: &dyn Daemon,
+    here: &Here<'_>,
+    database: &Database<'_>,
+) -> Code {
     let look = match Look::open(daemon, None) {
         Ok(look) => look,
         Err(fault) => return call.fault(&fault),
@@ -241,6 +311,42 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
         ));
         lines.push(Line::Words(call.home.to_string_lossy().into_owned()));
         lines.push(Line::Gap);
+    }
+    if list.held.get() > 0 {
+        if database.is_large {
+            said(call, Code::Done, LOOKS);
+        }
+        match (database.next_start)() {
+            Ok(NextStart::Takes(_)) => {}
+            Ok(NextStart::Damaged(damaged)) if damaged.does == Does::MakesAnew => {
+                lines.push(says(format!("{}.", damaged.says())));
+                for part in damaged.parts() {
+                    lines.push(Line::Gap);
+                    lines.push(says(format!("{}.", capital(&part))));
+                }
+                tell(call, &lines, fit);
+                return said(call, Code::Failed, AFTER_THE_START);
+            }
+            // Nobody knows whether a later start makes a new one of it, so the asking goes on.
+            Ok(NextStart::Damaged(damaged)) => {
+                let way = match (damaged.is_for_now(), damaged.parts().first()) {
+                    (true, Some(first)) => format!("{}. {UNTIL_THEN}", capital(first)),
+                    _ => WAY_BACK.to_owned(),
+                };
+                lines.push(says(format!("{}. {way}", damaged.says())));
+                lines.push(Line::Gap);
+                // Beside an event that no list names the steps stand below, each on its own line.
+                if list.unlisted.get() <= list.hidden.get() {
+                    lines.push(says(format!("{}.", takes_back())));
+                    lines.push(Line::Gap);
+                }
+            }
+            Err(error) => {
+                let why = capital(&backup::cause(&error));
+                lines.push(says(format!("{NO_LOOK} {why}.")));
+                lines.push(Line::Gap);
+            }
+        }
     }
     // The inbox is read where a question follows, and again with each list that is another one.
     let of = |list: &UnknownEvents| match &list.shown {
@@ -292,8 +398,8 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
             lines.insert(0, Line::Gap);
         }
         asked = true;
-        let text = laid_out(&lines, fit);
-        if let Err(not) = asking.confirms(&text, "", &digits_of(drawn), screen.columns) {
+        let parts = parts_of(&lines, fit);
+        if let Err(not) = asking.confirms_parts(&parts, "", &digits_of(drawn), screen.columns) {
             return said(call, Code::Failed, cause(not));
         }
         // The list once more, so that the person reads what changed before anything is sent.
@@ -313,8 +419,9 @@ pub fn act(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> Cod
             match send(call, daemon, &look, shown, &now) {
                 Sent::Ended(code) => return code,
                 Sent::Refused(why) => {
-                    lines = vec![says(REFUSED), says(why), says(AGAIN)];
-                    continue;
+                    let lines = [Line::Gap, says(REFUSED), says(why), says(AGAIN)];
+                    let _ = write!(call.errors, "{}", laid_out(&lines, fit));
+                    return Code::Failed;
                 }
                 Sent::Changed => match read(&look) {
                     Ok(newer) => now = newer,
@@ -525,15 +632,6 @@ fn name_of(index: &UnknownIndex) -> String {
     format!("The index of the {events}")
 }
 
-/// The words with a capital at their beginning.
-fn capital(words: &str) -> String {
-    let mut words = words.to_owned();
-    if let Some(letter) = words.get_mut(..1) {
-        letter.make_ascii_uppercase();
-    }
-    words
-}
-
 /// The list `now` for a person who read the list `before`: what is new in it, what stands in it no more, and how
 /// many stand in it as they were read, with what a yes does, also to the inbox (`left`).
 fn changed(before: &UnknownEvents, now: &UnknownEvents, left: Vec<Line>) -> Vec<Line> {
@@ -718,26 +816,26 @@ fn closing(list: &UnknownEvents, left: Vec<Line>) -> Vec<Line> {
         lines.extend([
             Line::Gap,
             says(match gone {
-                1 => "1 event is lost that the list does not name, since it ends after 1,000 or the log no longer says where the event stood. Nobody can accept it, so Hive goes on asking.".to_owned(),
+                1 => "1 event is lost that the list does not name, since it ends after 1,000 or the log no longer says where the event stood. Nobody can accept it, so Hive goes on asking until a backup from before the damage is back.".to_owned(),
                 _ => format!(
-                    "{} lost that the list does not name, since it ends after 1,000 or the log no longer says where they stood. Nobody can accept these, so Hive goes on asking.",
+                    "{} lost that the list does not name, since it ends after 1,000 or the log no longer says where they stood. Nobody can accept these, so Hive goes on asking until a backup from before the damage is back.",
                     many(gone)
                 ),
             }),
-            says("Run hive daemon restart first: a start looks at each row once more, and the list then names what it finds. What it does not find, only a backup brings back."),
-        ]);
-    }
-    if gone > 0 {
-        lines.extend([
             Line::Gap,
             says("THE WAY BACK TO A BACKUP"),
             says("It is the copy that hive db backup made before the damage:"),
-            says("1. hive daemon stop"),
-            says("2. Move hive.db out of the home, and with it each file beside it whose name begins with hive.db-"),
-            says("3. Copy the backup into the home under the name hive.db"),
-            says("4. hive daemon start"),
+        ]);
+        let steps = STEPS_BACK.iter().zip(1..);
+        lines.extend(steps.map(|(step, n)| says(format!("{n}. {}", capital(step)))));
+        lines.extend([
             says("What came after the backup is not in it. Keep what you moved out until you have seen that nothing of it is missing."),
             says("An answer that you gave after the backup is not in it either: the item is open again, and a standing rule may answer it 15 minutes after the start or sooner. Look at hive inbox at once."),
+            Line::Gap,
+            says(format!(
+                "One start may help without a backup: where the daemon has not started since Hive first said this, run hive daemon restart once. It looks at each row once more, and the list may name {0} after that. Where it still does not, no further start does, and the backup is the only way.",
+                if gone == 1 { "the event" } else { "some of them" }
+            )),
         ]);
     }
     if asks {
@@ -757,7 +855,7 @@ fn closing(list: &UnknownEvents, left: Vec<Line>) -> Vec<Line> {
             ]);
         }
         if !list.indexes.is_empty() {
-            lines.push(says("Where Hive cannot make it anew, as where a page of it does not read, it goes on without it and says so at each start. But it cannot take an event that has its place on that page or beside it, and does not start again after the power went. The backup is the way back then, so keep it."));
+            lines.push(says("Where Hive cannot make it anew, as on a disk that is full, it goes on without it, says so at each start and tries again."));
         }
         lines.extend([
             says("Hive asks about them no more, and starts workers and sessions as your files say."),

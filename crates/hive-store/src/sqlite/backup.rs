@@ -354,21 +354,22 @@ fn store_of(
     stated.map(Some)
 }
 
-/// The rule of the counts of the events that the store holds and of those that it keeps unread.
+/// The rule of the counts of the events that the store holds and of those that it keeps unread. They are counted in the table: of
+/// a bare name SQLite counts the entries of the smallest index, which may lack one or not read.
 fn counted(
     connection: &Connection,
     store: &Stated,
     problems: &mut Vec<String>,
 ) -> rusqlite::Result<()> {
     let one = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0));
-    let events = one("SELECT count(*) FROM events")?;
+    let events = one("SELECT count(*) FROM events NOT INDEXED")?;
     if store.held != events {
         problems.push(format!(
             "the store states that it holds {} events, and the table events holds {events}",
             store.held
         ));
     }
-    let unread = one("SELECT coalesce(sum(unread), 0) FROM events")?;
+    let unread = one("SELECT coalesce(sum(unread), 0) FROM events NOT INDEXED")?;
     if store.unread != unread {
         problems.push(format!(
             "the store states that it keeps {} events unread, and the table events marks {unread}",
@@ -929,6 +930,30 @@ mod tests {
         for (sql, expected) in broken {
             assert_eq!(problems_after(sql), expected.to_vec(), "{sql}");
         }
+    }
+
+    /// An index that lacks an entry is one problem of that index, and the count of the events stays that of the table.
+    #[test]
+    fn the_events_are_counted_in_the_table_and_not_in_an_index_that_lacks_one() {
+        let home = Home::new("db-check-counts").expect("a home of the kit");
+        let file = store_in(&home);
+        let root = "SELECT rootpage FROM sqlite_schema WHERE name = 'events_of_kind'";
+        let connection = Connection::open(&file).expect("the file opens");
+        let root: usize = (connection.query_row(root, [], |row| row.get::<_, i64>(0)))
+            .map(|root| usize::try_from(root).expect("a page"))
+            .expect("the index has a page");
+        drop(connection);
+        let mut bytes = std::fs::read(&file).expect("the file reads");
+        // The number of the entries of the page.
+        bytes[(root - 1) * 4_096 + 4] -= 1;
+        std::fs::write(&file, bytes).expect("the file is written");
+        let found = check(&file, Depth::Full).expect("the store is checked");
+        let says = |what: &str| found.problems.iter().any(|problem| problem.contains(what));
+        assert!(
+            says("wrong # of entries in index events_of_kind"),
+            "{found:?}"
+        );
+        assert!(!says("the store states"), "{found:?}");
     }
 
     #[test]
