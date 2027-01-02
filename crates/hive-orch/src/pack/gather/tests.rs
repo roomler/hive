@@ -16,6 +16,7 @@ use super::show::{
     PROMPTED, RAN, READ, REFUSED, TASKS_OPEN, UNANSWERED, UNREAD, quoted,
 };
 use super::*;
+use crate::handoff::ask;
 use crate::handoff::format::{END, From, Front, MARK, NOTHING, Section, write};
 use crate::pack::tools;
 
@@ -719,9 +720,27 @@ fn the_question_for_a_handoff_is_no_prompt() {
     );
 }
 
+/// So is the question of an earlier build, which asked with other words: the transcript holds it still.
+#[test]
+fn the_question_of_an_earlier_build_is_no_prompt_either() {
+    let mut gather = gather();
+    gather
+        .questions
+        .push(reference("Write an earlier handoff.\n"));
+    for line in [
+        words(By::Person, "Finish the film."),
+        words(By::Unstated, "Write an earlier handoff."),
+        words(By::Agent, "## Goal\nThe film"),
+    ] {
+        gather.line(line, &NOBODY);
+    }
+    assert_eq!(gather.answer(), Some("## Goal\nThe film"));
+}
+
 /// The answer to Hive's question is what the agent said last after it, and no word from before it. Another
 /// prompt takes it back: what the agent says then answers that one. A notice of work in the background does
-/// not, whether it comes before the answer or after it.
+/// not, whether it comes before the answer or after it, and neither does what a hook says at the end of the turn.
+/// What the agent says or does behind one of them does, since its answer does not tell of that.
 #[test]
 fn the_answer_is_what_the_agent_said_last_after_the_question() {
     let mut gather = gather();
@@ -732,6 +751,7 @@ fn the_answer_is_what_the_agent_said_last_after_the_question() {
         )
     };
     let question = || words(By::Unstated, &ask::prompt());
+    let hook = || words(By::Harness, "Stop hook feedback: run the tests");
     for (line, answer) in [
         (words(By::Person, "Finish the film."), None),
         (words(By::Agent, "It is finished."), None),
@@ -744,7 +764,31 @@ fn the_answer_is_what_the_agent_said_last_after_the_question() {
         ),
         (words(By::Agent, " "), Some("## Goal\nThe film")),
         (notice(), Some("## Goal\nThe film")),
-        (words(By::Agent, "I saw that."), Some("## Goal\nThe film")),
+        (words(By::Agent, "\n"), Some("## Goal\nThe film")),
+        (words(By::Agent, "I saw that."), None),
+        (question(), None),
+        (
+            words(By::Agent, "## Goal\nThe cut"),
+            Some("## Goal\nThe cut"),
+        ),
+        (hook(), Some("## Goal\nThe cut")),
+        (call("c-1", "Bash", &json!({"command": "just test"})), None),
+        (words(By::Agent, "They pass."), None),
+        // A turn that ran already took the question in, and goes on with its work behind the answer.
+        (call("c-2", "Bash", &json!({"command": "just ci"})), None),
+        (question(), None),
+        (result("c-2", OK, "It is green."), None),
+        (
+            words(By::Agent, "## Goal\nThe light"),
+            Some("## Goal\nThe light"),
+        ),
+        (call("c-3", "Edit", &json!({"file_path": "light.rs"})), None),
+        (result("c-3", OK, "Done."), None),
+        (words(By::Agent, " "), None),
+        (
+            words(By::Agent, "## Goal\nThe light, which is done"),
+            Some("## Goal\nThe light, which is done"),
+        ),
         (question(), None),
         (
             words(By::Agent, "## Goal\nThe music"),
@@ -1336,9 +1380,9 @@ fn a_turn_that_no_prompt_begins_opens_none() {
                 words(By::Agent, "I looked."),
             ],
         );
-        let kept = prompt.is_none().then_some("## Goal\nThe typo");
+        // A line that begins no turn leaves the words behind it in the answer, and no line leaves the ones before it.
         if prompt.is_some() || gather.answer() != Some("I looked.") {
-            assert_eq!(gather.answer(), kept);
+            assert_eq!(gather.answer(), None);
         }
     }
 }

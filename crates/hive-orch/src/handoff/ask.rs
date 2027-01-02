@@ -16,6 +16,12 @@ use super::format::{Section, Sections};
 /// each of its requests, so its length is paid many times.
 pub const WORDS: u32 = 1_200;
 
+/// The questions with which earlier builds asked, each by the reference of its text as a body. A question that
+/// the log or a transcript holds from such a build stays one: it is no word of the person, and an agent that
+/// answered it without a handoff is not asked once more. Whoever changes the text of [`prompt`] adds the
+/// reference of the one before, which a test of `rotation/kept.rs` names.
+pub const EARLIER: [&str; 0] = [];
+
 /// What the agent is asked for its handoff. An idle session is asked as well and may go on after it, so
 /// the words do not say that the session ends.
 pub fn prompt() -> String {
