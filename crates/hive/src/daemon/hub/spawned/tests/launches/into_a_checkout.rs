@@ -720,8 +720,9 @@ fn a_launch_whose_group_did_not_commit_leaves_no_checkout() {
 
 /// A part that launches brings its checkout as a command does (`served.rs`, A part that decides): once the log has the
 /// launch. Where its group did not commit nothing is taken up, and neither where the job went by the reading, or had a
-/// place by it, and recorded something that is no launch. A job that names another reading once it has its place
-/// brings the checkout of the one by which it was placed.
+/// place by it, and recorded something that is no start of its session, as that of another one, nor where it recorded one
+/// and refused behind it. A session that goes on brings its checkout as one that is launched does. A job that names
+/// another reading once it has its place brings the checkout of the one by which it was placed.
 #[test]
 fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
     for (what, is_launched, cut) in [
@@ -730,6 +731,9 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
         ("no launch", false, false),
         ("placed", false, false),
         ("placed, with a start of before", false, false),
+        ("placed, and another session starts", false, false),
+        ("placed, and the session goes on", false, false),
+        ("placed, started and refused", false, false),
         ("placed by one reading and then by another", true, false),
     ] {
         let mut daemon = Daemon::over(Homely::new("launch-part"), |home, _| {
@@ -802,12 +806,31 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
                 brief: None,
                 worker: None,
             };
-            let another = event_of(&other, 4, (Some(other.agent), None), started.into());
+            let launched = session::Launched {
+                rotation: None,
+                carry: None,
+                continues: None,
+            };
+            let resumed = session::Resumed {
+                rotation: None,
+                placement: None,
+            };
+            let (of, in_it, data) = match what {
+                "placed, and another session starts" => (&other, true, launched.into()),
+                "placed, and the session goes on" => (&launch, true, resumed.into()),
+                "placed, started and refused" => (&launch, true, launched.into()),
+                _ => (&other, false, started.into()),
+            };
+            let of_it = (Some(of.agent), in_it.then_some(of.session));
+            let another = event_of(of, 4, of_it, data);
             let text = serde_json::to_string(&another).expect("an event writes");
             let appended = deciding.writer().append(vec![text])?;
             let Some(Appended::New(place)) = appended.first() else {
                 panic!("the store keeps an event: {appended:?}");
             };
+            if what.ends_with("refused") {
+                return Ok(Done::Refused(refusal("It is refused all the same.")));
+            }
             Ok(Done::Recorded {
                 event: another.id,
                 at: *place,
@@ -817,9 +840,14 @@ fn a_part_brings_a_checkout_by_a_launch_that_the_log_has_and_by_nothing_else() {
         let waiting = waiting.unwrap_or_else(|_| panic!("the writer takes the job"));
         let decided = hub.decided(waiting.kept_now());
         let is_recorded = matches!(decided, Ok(Done::Recorded { .. }));
-        assert_eq!(is_recorded, !cut, "{what}: {RULES}");
+        assert_eq!(
+            is_recorded,
+            !cut && !what.ends_with("refused"),
+            "{what}: {RULES}"
+        );
         let is_taken_up = daemon.checkouts.takes().contains(&"taken up");
-        assert_eq!(is_taken_up, is_launched && !cut, "{what}: {RULES}");
+        let starts = is_launched || what.ends_with("goes on");
+        assert_eq!(is_taken_up, starts && !cut, "{what}: {RULES}");
         let folders = [3, 4].map(|project| daemon.folders(project).len());
         assert_eq!(folders, [usize::from(is_taken_up), 0], "{what}: {RULES}");
     }

@@ -137,7 +137,9 @@
 //! **Such a job can run and come to nothing.** Where steer goes off while it runs it is undone at its first write, as
 //! that of a command, and a write of the store can fail. So a part does nothing outside the store that has to go with
 //! what the job records before it has the answer, and what the job itself put outside by then, as a file for a start
-//! that is to come, it takes back where its append fails.
+//! that is to come, it takes back where its append fails. Where the append went well and the store did not keep what
+//! was written, as where the group of the job does not commit, nobody takes the file back: whoever finds it at the next
+//! start looks for its record in the log first, and does nothing by it where the log does not have that.
 //!
 //! **Nothing here looks at whose an event of such a job is**, as with [`Write::write`], so the part answers for the
 //! actor that it names: a rule or the schedule where it decides by itself, and the person only for what the person
@@ -962,8 +964,9 @@ pub trait Write: Send + Sync {
     /// Runs `job` on the writer of the store as the job of a command runs (the module doc, A part that
     /// decides), and returns what it decided, once what it wrote is kept and the projections of the hub reflect
     /// it. Where steer is off by then it does not run, and where steer goes off while it runs it is undone at its
-    /// first write. The answer says so, and a part does nothing outside the store before that answer. A writer that
-    /// serves no hub runs nothing and says so.
+    /// first write. The answer says so, and a part does nothing outside the store before that answer that has to go
+    /// with the record, but for a file that the job takes back itself. A writer that serves no hub runs nothing and says
+    /// so.
     ///
     /// # Errors
     ///
