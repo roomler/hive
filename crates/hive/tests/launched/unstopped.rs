@@ -1727,4 +1727,5 @@ fn a_launch_cut_before_its_keeper_started_ends_once_as_one_that_did_not_begin() 
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
 }
 
+mod runs;
 mod uninterrupted;
