@@ -3,7 +3,7 @@
 //! person from then on, the turn of the setting steer, a prompt into a session, which answers "done,
 //! awaiting you" by another door, the other commands on a session that Hive launches, which are its
 //! launch, its interrupt, its stop, the rotation of its agent and the return to it, the command that sets a
-//! budget, and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
+//! budget, the two commands on the order of the person's accounts, and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
 //! its own request as the person. So the socket asks the system, for each command of the inbox and
@@ -28,7 +28,9 @@
 //!   starts, so that one launch of the person does not hold up the next. A launch
 //!   is about no session that runs: any live one may have sent it, so it is refused while the watch
 //!   knows no process of any one of them. A rotation and the return to a session that ended start one
-//!   as well and can give it a prompt, so they are judged as a launch is. Two kinds do not count for that. The one is a session that
+//!   as well and can give it a prompt, so they are judged as a launch is. So are a skip of an account and a
+//!   new order of the accounts, which move the work of the person to another account, but for a page, which
+//!   takes both while such a session runs. Two kinds do not count for that. The one is a session that
 //!   the file of the home holds under a process that runs (`Watched::runs_by_the_file`), since what
 //!   comes from there is found by the climb and refused, and who writes that file by hand gets a page
 //!   by it already. The other is one whose last event lies before the start of the system, and which
@@ -349,13 +351,20 @@ impl Persons {
         }
     }
 
-    /// Whether it is a command that starts a session or decides a proposal, which any live session may have sent,
+    /// Whether it is a command that starts a session, decides a proposal or changes the order of the accounts, which
+    /// any live session may have sent,
     /// or one that sets a budget, which any of them may have sent whose work that budget holds. Each comes after
     /// every hook that the spool holds, and the two kinds of session that hold up no launch (the module doc)
     /// hold up none of them.
     pub fn judged_as_a_start(self) -> bool {
         match self {
-            Self::Command(command) => command.starts() || matches!(command, Commanded::Decide(_)),
+            Self::Command(command) => {
+                command.starts()
+                    || matches!(
+                        command,
+                        Commanded::Decide(_) | Commanded::SkipAccount | Commanded::OrderAccounts
+                    )
+            }
             Self::Budget(_) => true,
             Self::Item(_)
             | Self::Confirms(_)
@@ -368,7 +377,8 @@ impl Persons {
     }
 }
 
-/// A command on a session that Hive launches, beside its prompt, or the decision of a proposal.
+/// A command on a session that Hive launches, beside its prompt, the decision of a proposal, or a command on the
+/// order of the person's accounts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Commanded {
     /// The launch of a new one.
@@ -383,6 +393,10 @@ pub enum Commanded {
     Continue(SessionId),
     /// The decision of this proposal, by which Hive changes a file of the person.
     Decide(ProposalId),
+    /// The skip of an account, or its end.
+    SkipAccount,
+    /// A new order of the accounts, which Hive writes into the accounts file.
+    OrderAccounts,
 }
 
 impl Commanded {
@@ -390,7 +404,11 @@ impl Commanded {
     pub fn starts(self) -> bool {
         match self {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => true,
-            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => false,
+            Self::Interrupt(_)
+            | Self::Stop(_)
+            | Self::Decide(_)
+            | Self::SkipAccount
+            | Self::OrderAccounts => false,
         }
     }
 
@@ -403,6 +421,8 @@ impl Commanded {
             Self::Rotate(_) => "rotation",
             Self::Continue(_) => "return to a session",
             Self::Decide(_) => "decision",
+            Self::SkipAccount => "skip of an account",
+            Self::OrderAccounts => "new order of the accounts",
         }
     }
 
@@ -415,6 +435,8 @@ impl Commanded {
             Self::Rotate(_) => "rotates an agent",
             Self::Continue(_) => "goes on with a session that ended",
             Self::Decide(_) => "decides a proposal",
+            Self::SkipAccount => "leaves an account out or takes that back",
+            Self::OrderAccounts => "changes the order of their accounts",
         }
     }
 
@@ -423,9 +445,12 @@ impl Commanded {
         match self {
             Self::Launch => "launch again",
             Self::Rotate(_) => "rotate again",
-            Self::Interrupt(_) | Self::Stop(_) | Self::Continue(_) | Self::Decide(_) => {
-                "send it again"
-            }
+            Self::Interrupt(_)
+            | Self::Stop(_)
+            | Self::Continue(_)
+            | Self::Decide(_)
+            | Self::SkipAccount
+            | Self::OrderAccounts => "send it again",
         }
     }
 
@@ -436,7 +461,11 @@ impl Commanded {
             Self::Launch | Self::Rotate(_) | Self::Continue(_) => {
                 "Send it in a terminal that no session started"
             }
-            Self::Interrupt(_) | Self::Stop(_) | Self::Decide(_) => {
+            Self::Interrupt(_)
+            | Self::Stop(_)
+            | Self::Decide(_)
+            | Self::SkipAccount
+            | Self::OrderAccounts => {
                 "Send it in a terminal that no session started, or in the web UI, which hive open opens there"
             }
         }
@@ -513,6 +542,9 @@ pub enum NotThePersons {
     /// It is the decision of a proposal, and the watch knows no process of this live session, which may
     /// have sent it.
     DecisionUnheld(SessionId),
+    /// It is this command on the order of the accounts, and the watch knows no process of this live session,
+    /// which may have sent it.
+    OrderUnheld(Commanded, SessionId),
     /// It is this command on a session, and may come from the processes of a session whose harness
     /// runs as the process of this id with more rights than the daemon.
     CommandMayBeOfASession(Commanded, SessionId, u32),
@@ -552,7 +584,9 @@ fn where_the_terminal_is_refused(asked: Persons) -> &'static str {
         Persons::Item(_)
         | Persons::Confirms(_)
         | Persons::Prompt(_)
-        | Persons::Command(Commanded::Decide(_)) => {
+        | Persons::Command(
+            Commanded::Decide(_) | Commanded::SkipAccount | Commanded::OrderAccounts,
+        ) => {
             " Where the terminal is refused too, since Hive does not know the process of a session yet, use that session once and send it again."
         }
         Persons::Steer { .. }
@@ -835,6 +869,9 @@ impl NotThePersons {
                 return start_unheld(command, &[session], Learns::ByUse);
             }
             Self::DecisionUnheld(session) => return decision_unheld(&[session], Learns::ByUse),
+            Self::OrderUnheld(command, session) => {
+                return order_unheld(command, &[session], Learns::ByUse);
+            }
             Self::UntoldByAPage(asked, why) => {
                 let (sent, too) = (sent(asked), where_the_terminal_is_refused(asked));
                 let says = match why {
@@ -1047,6 +1084,19 @@ pub fn decision_unheld(sessions: &[SessionId], learns: Learns) -> Problem {
     )
 }
 
+/// The refusal of `command`, which changes the order of the accounts, while the watch knows no process of any of
+/// `sessions`, the live sessions that are in the way and come to be known as `learns` says.
+pub fn order_unheld(command: Commanded, sessions: &[SessionId], learns: Learns) -> Problem {
+    let (which, shown, helps) = unheld(sessions, learns, command.again());
+    let (does, name) = (command.does(), command.name());
+    Problem::new(
+        ErrorCode::CommandRefused,
+        format!(
+            "Only the person {does}, and the daemon does not know which process runs {which}, so the {name} may come from there: send it in the web UI, which hive open opens. Or have the daemon know the process first: hive sessions shows {shown} by the last characters of its id. {helps}"
+        ),
+    )
+}
+
 /// The refusal of a turn on of steer while the watch knows no process of any of `sessions`, the live
 /// sessions that are in the way and come to be known as `learns` says. One whose process is gone stands among
 /// them until the ticks end it, since it may go on in a process that no hook named yet (`Watched::knows`).
@@ -1180,6 +1230,9 @@ pub fn not_the_persons(
         (Persons::Command(command), Whose::NoSession | Whose::Unplaced(..)) => unheld
             .and_then(|session| match command {
                 Commanded::Decide(_) => Some(NotThePersons::DecisionUnheld(session)),
+                Commanded::SkipAccount | Commanded::OrderAccounts => {
+                    Some(NotThePersons::OrderUnheld(command, session))
+                }
                 _ if command.starts() => Some(NotThePersons::StartUnheld(command, session)),
                 _ => None,
             })
@@ -1471,6 +1524,8 @@ fn named(asked: Persons) -> Option<String> {
         Persons::Command(Commanded::Decide(proposal)) => {
             format!("a decision of the proposal {proposal}")
         }
+        Persons::Command(Commanded::SkipAccount) => "a skip of an account".to_owned(),
+        Persons::Command(Commanded::OrderAccounts) => "a new order of the accounts".to_owned(),
         Persons::Budget(_) => "a command that sets a budget".to_owned(),
         Persons::Code | Persons::Page | Persons::Conversation => return None,
     })
@@ -2082,6 +2137,28 @@ mod tests {
                 Some("a terminal"),
             ),
             (
+                NotThePersons::CommandOfASession(Commanded::OrderAccounts, session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The new order of the accounts",
+                    "only the person changes the order of their accounts",
+                    "a terminal that no session started, or in the web UI, which hive open opens there",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::OrderUnheld(Commanded::SkipAccount, session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "Only the person leaves an account out",
+                    "the skip of an account may come from there",
+                    "in the web UI, which hive open opens",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
+            (
                 NotThePersons::CommandMayBeOfASession(Commanded::Launch, session(1), 41),
                 ErrorCode::CommandRefused,
                 &[
@@ -2192,10 +2269,25 @@ mod tests {
     }
 
     /// The decision of a proposal is refused to a session, and to a terminal while the watch knows no
-    /// process of a live one. The web UI is a way that is open then, and it needs a browser that the system names.
+    /// process of a live one. So are the two commands on the order of the accounts. The web UI is a way that is open then, and it needs a browser that the system names.
     #[test]
     fn a_decision_of_a_proposal_is_refused_to_a_session_and_the_web_ui_stays_open() {
-        let command = Commanded::Decide(proposal());
+        let unheld = |command| match command {
+            Commanded::Decide(_) => NotThePersons::DecisionUnheld(session(2)),
+            _ => NotThePersons::OrderUnheld(command, session(2)),
+        };
+        for command in [
+            Commanded::Decide(proposal()),
+            Commanded::SkipAccount,
+            Commanded::OrderAccounts,
+        ] {
+            keeps_the_web_ui_open(command, unheld(command));
+        }
+    }
+
+    /// Looks at whom `command` is refused to, with the refusal `of_the_unknown` while the watch knows no process of the
+    /// second session.
+    fn keeps_the_web_ui_open(command: Commanded, of_the_unknown: NotThePersons) {
         let asked = Persons::Command(command);
         assert!(asked.asked_of_a_page() && asked.judged_as_a_start() && !command.starts());
         let (own, other) = (Whose::Session(session(1), 41), Some(session(2)));
@@ -2212,7 +2304,7 @@ mod tests {
             assert_eq!(not_the_persons(whose, asked, None, None), None, "{whose:?}");
             assert_eq!(
                 not_the_persons(whose, asked, other, None),
-                Some(NotThePersons::DecisionUnheld(session(2))),
+                Some(of_the_unknown),
                 "{whose:?}"
             );
             assert_eq!(not_the_persons_by_a_page(whose, asked, other, None), None);
@@ -2479,6 +2571,14 @@ mod tests {
                 ),
             ),
             (
+                Persons::Command(Commanded::SkipAccount),
+                NotThePersons::CommandMayBeOfASession(Commanded::SkipAccount, session(1), 41),
+            ),
+            (
+                Persons::Command(Commanded::OrderAccounts),
+                NotThePersons::CommandMayBeOfASession(Commanded::OrderAccounts, session(1), 41),
+            ),
+            (
                 Persons::Budget(None),
                 NotThePersons::BudgetMayBeOfASession(session(1), 41),
             ),
@@ -2567,6 +2667,14 @@ mod tests {
             (
                 Persons::Command(decision),
                 NotThePersons::CommandUntold(decision),
+            ),
+            (
+                Persons::Command(Commanded::SkipAccount),
+                NotThePersons::CommandUntold(Commanded::SkipAccount),
+            ),
+            (
+                Persons::Command(Commanded::OrderAccounts),
+                NotThePersons::CommandUntold(Commanded::OrderAccounts),
             ),
             (Persons::Budget(None), NotThePersons::BudgetUntold),
             (Persons::Code, NotThePersons::PageUntold(Untold::Ended)),
@@ -2994,6 +3102,11 @@ mod tests {
                 (
                     Commanded::Decide(proposal()),
                     format!("a decision of the proposal {}", proposal()),
+                ),
+                (Commanded::SkipAccount, "a skip of an account".to_owned()),
+                (
+                    Commanded::OrderAccounts,
+                    "a new order of the accounts".to_owned(),
                 ),
             ] {
                 let said = not_placed(unplaced, Persons::Command(command)).expect("a line");

@@ -75,6 +75,7 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::{Event, EventId};
 use hive_core::id::{NodeId, SessionId, WorkspaceId};
 use hive_core::place::Folder;
+use hive_registry::kinds::accounts::Using;
 use hive_router::rules::files;
 use hive_router::shadow::decide::{Facts, ShadowEvent};
 use hive_router::shadow::drift::Spellings;
@@ -99,6 +100,9 @@ pub struct Routing {
     pub shadow: Arc<Mutex<Writing>>,
     /// The spellings of the models, one model each.
     pub spellings: Spellings,
+    /// The person's rules for using their accounts, by which the list of the accounts says how the order
+    /// uses each (block B31).
+    pub using: Using,
 }
 
 impl Routing {
@@ -114,6 +118,7 @@ impl Routing {
                 is_read: false,
             })),
             spellings: files::spellings(),
+            using: Using::default(),
         }
     }
 }

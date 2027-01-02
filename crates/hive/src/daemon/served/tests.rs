@@ -11,9 +11,10 @@ use std::task::Poll;
 use hive_adapter::{Adapter as _, Input};
 use hive_api::contract::command::Accepted;
 use hive_api::contract::cursor::AnyUuid;
+use hive_api::contract::error::ErrorCode;
 use hive_api::contract::resource::Resource;
 use hive_api::server::read::Keep;
-use hive_api::server::{Answer, Asking};
+use hive_api::server::{Answer, Asking, refuse};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
@@ -33,8 +34,8 @@ use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Command, Decided, Flight, Found, Ledger, Members, OverStore, Own, Reading, Reply, Sent,
-    Serving, Through, Underway, Write, Writing, step,
+    Command, Decided, Deciding, Flight, Found, Job, Judges, Ledger, Members, OverStore, Own,
+    Reading, Reply, Sent, Serving, Through, Underway, Working, Write, Writing, step,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, Noted, hub_with};
 use crate::daemon::hub::{Hub, NotWritten, Request, Served};
@@ -1078,4 +1079,23 @@ fn a_job_over_the_store_of_a_test_reaches_bodies_where_it_was_given_them() {
     let reader = store.reader();
     let mut writing = OverStore::new(&mut store, reader);
     assert!(writing.bodies().is_none());
+}
+
+/// Work that acts is refused until the door has left its judgement, so that none acts where a caller forgot that.
+#[test]
+fn work_that_acts_is_refused_where_nobody_judges_it() {
+    let acts = Arc::new(AtomicBool::new(false));
+    let acted = Arc::clone(&acts);
+    let work = move |judges: Judges<'_>| {
+        judges()?;
+        acted.store(true, Ordering::SeqCst);
+        Ok(
+            Box::new(|_: &mut dyn Deciding| Ok(Decided::Refused(refuse(ErrorCode::Internal))))
+                as Job,
+        )
+    };
+    let working = Working::acting(work, refuse(ErrorCode::CommandConflict));
+    let gave = (working.work)();
+    assert_eq!(gave.err().map(|refused| refused.status), Some(500));
+    assert!(!acts.load(Ordering::SeqCst));
 }

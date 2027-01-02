@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use super::asked::{Launched, WHY, WITHIN, one_rule};
 use super::closer::Closer;
-use super::testing::{Hubbed, PORT, hub_with};
+use super::testing::{Hubbed, Orders, PORT, hub_with};
 use super::{Given, Hub, InOrder, Request, Served};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
 use crate::daemon::harness::Role;
@@ -2594,6 +2594,8 @@ fn refused_to_nobody(hubbed: &Hubbed) -> (bool, bool) {
         Commanded::Rotate(agent),
         Commanded::Continue(one),
         Commanded::Decide(proposal),
+        Commanded::SkipAccount,
+        Commanded::OrderAccounts,
     ] {
         assert_eq!(holds_up(Persons::Command(command)), launch, "{command:?}");
     }
@@ -2748,7 +2750,12 @@ fn a_launched_session_that_counts_as_ended_with_the_system_is_told_by_its_keeper
         }
     }
 
-    for (method, path) in [("POST", "/v1/sessions"), ("GET", "/v1/findings")] {
+    for (method, path) in [
+        ("POST", "/v1/sessions"),
+        ("POST", "/v1/account-order/skips"),
+        ("POST", "/v1/account-order"),
+        ("GET", "/v1/findings"),
+    ] {
         let (mut hubbed, clock) = hubbed(true, None);
         let home = Home::new("launch-by-a-keeper").expect("a home of the test");
         hubbed.hub.home = Some(home.folder().to_path_buf());
@@ -2767,6 +2774,7 @@ fn a_launched_session_that_counts_as_ended_with_the_system_is_told_by_its_keeper
             headers: &headers,
         };
         (hubbed.hub).serving_in_place_of_the_server(Box::new(Asks));
+        hubbed.hub.serving_resource(Box::new(Orders));
         let harnesses = hubbed.hub.asks_whose(&asked, b"").expect("it is asked");
         let named: Vec<_> = harnesses.iter().map(|(session, _)| *session).collect();
         assert_eq!(named, [session], "{path}: the climb looks for its process");
