@@ -24,11 +24,12 @@
 //!
 //! Behind the table stands a line for each account that the person skips, with its end, and for each listed one on which
 //! no session can start on this node, with why. The first is a state of the page, and the second a value that `--json`
-//! adds to it, [`NO_SESSION_ON`]: the daemon knows an account by its list, and the files, the disk and the book of the vault,
-//! which holds no value, say what it has here. The reasons are those of `hive steer launch`, by one function
+//! adds to it, [`NO_SESSION_ON`]: the daemon knows an account by its list, and the files, the disk and the book of the
+//! vault, which holds no value, say what it has here. The reasons are those of `hive steer launch`, by one function
 //! ([`no_session_on`]): the profile, its folder and its setup, a login that counts for an account before it, a key that no
-//! session gets, and settings that let no launch start. What hangs on the project of a launch is not among them: whether
-//! the scope of a key and the files of the project let it through there, only the launch says.
+//! session gets, and settings that let no launch start. What only a launch says is not among them: whether the
+//! scope of a key and the files of the project let it through there, whether a budget of a day holds the work on an account
+//! that pays by a key, and whether each file of the profile from which a session would take something up reads.
 //!
 //! Where the accounts file does not load, or a folder stands in its place, the command says so, and not that there is no
 //! account. With `--json` it is the value [`UNREAD`]. Without a list no session starts then. A daemon that read a list
