@@ -117,16 +117,29 @@ pub(super) fn is_work(event: &Event) -> bool {
     }
 }
 
+/// How much earlier than its turn ended the hook of the end can say that it did, in milliseconds. It says when the system
+/// made its process, and a system keeps that by the ticks of its timer: a hundredth of a second on Linux, and a
+/// sixty-fourth of one on Windows. The rest is for what is cut off below a millisecond.
+const TICK_MS: i64 = 20;
+
 /// When this event worked, if it is work, and whether it counts as behind an end of its turn at that very time.
 ///
 /// What the adapter closes with a turn does not: a no, and the end of a call that was refused or cut off. It stands
 /// behind the end in the log and has its time to the millisecond, and would else take the answer of each turn that lost
-/// the hook of a call. Neither does a request: it ends before the hooks of the end begin, and no model answers the next
-/// one within the millisecond. Any other work of that time leaves a doubt, so it counts. That takes the answer of no
-/// turn while the clock runs, since the model answers once more between the last call of a turn and its end. A hook that
-/// does not say when it came, as an older one of Hive's, has the time at which the daemon reads it, anew for each of its
-/// events: such a closing can lie a millisecond behind the end then, and makes the document old.
+/// the hook of a call. Any other work of that time leaves a doubt, so it counts. That takes the answer of no turn while
+/// the clock runs, since the model answers once more between the last call of a turn and its end. A hook that does not
+/// say when it came, as an older one of Hive's, has the time at which the daemon reads it, anew for each of its events:
+/// such a closing can lie a millisecond behind the end then, and makes the document old.
+///
+/// Neither does a request, which ends before the hooks of the end begin. The transcript says its time to the
+/// millisecond, and the hook of the end only to the tick ([`TICK_MS`]), so the last request of a turn can have a later
+/// time than the end that came of it. It counts as of so much earlier: no model answers the next one within those
+/// milliseconds.
 pub fn worked_at(event: &Event) -> Option<(Timestamp, bool)> {
+    if matches!(event.data, Data::ModelRequestCompleted(_)) {
+        let earlier = Timestamp::from_unix_millis(event.at.unix_millis() - TICK_MS);
+        return is_work(event).then_some((earlier.unwrap_or(event.at), false));
+    }
     let is_of_before = match &event.data {
         Data::PermissionDecided(decided) => decided.verdict == PermissionVerdict::Deny,
         Data::ToolFinished(finished) => {
@@ -135,7 +148,6 @@ pub fn worked_at(event: &Event) -> Option<(Timestamp, bool)> {
                 ToolOutcome::Refused | ToolOutcome::Interrupted
             )
         }
-        Data::ModelRequestCompleted(_) => true,
         _ => false,
     };
     is_work(event).then_some((event.at, !is_of_before))

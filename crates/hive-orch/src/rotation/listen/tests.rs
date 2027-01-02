@@ -352,6 +352,16 @@ fn an_answer_does_not_stand_once_its_turn_goes_on() {
         let events = [&heard[..], slice::from_ref(&event)].concat();
         assert_eq!(so_far(&events), answered(5), "{event:#?}");
     }
+    // The hook of the end says its time by the tick of the system, and the transcript that of the request to the
+    // millisecond.
+    for (behind, counts) in [(1, false), (16, false), (20, false), (21, true)] {
+        let mut fields = request(5, Source::TranscriptImport).into_fields();
+        fields.at = Timestamp::from_unix_millis(at(5).unix_millis() + behind).expect("a time");
+        let event = Event::new(fields).expect("an event");
+        let told = so_far(&[&heard[..], &[event]].concat());
+        let expected = if counts { SoFar::Waits } else { answered(5) };
+        assert_eq!(told, expected, "{behind} ms behind the end");
+    }
     // A call whose hook was late comes with its own time, and its closing with that of the end.
     let [called, ..] = calls(4, TURN);
     let late = [&heard[..], &[called], &closes(5, TURN)].concat();
