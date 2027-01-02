@@ -583,6 +583,7 @@ mod tests {
             cost: CostSum::default(),
             requests: Count::ZERO,
             tokens: TokenCounts::ZERO,
+            run_by_hive: false,
         }
     }
 

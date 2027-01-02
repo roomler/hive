@@ -94,7 +94,7 @@ fn a_session_that_hive_launched_stays_launched() {
     log.end(10, ids, EndCause::Killed {}, Source::Hive);
     let is_hives = |log: &Log| {
         let (tree, _) = both(&log.texts);
-        tree.processes(ids.2).is_some_and(Last::is_hives)
+        tree.run_by_hive(ids.2)
     };
     assert!(is_hives(&log), "nobody took it up since: {LAST}");
     log.resumed(20, ids, None);

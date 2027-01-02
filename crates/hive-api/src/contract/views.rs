@@ -596,6 +596,19 @@ pub struct SessionView {
     pub requests: Count,
     /// Its tokens by class.
     pub tokens: TokenCounts,
+    /// Whether the last process on the session is one of Hive, as far as the log tells it: Hive launched the session
+    /// or started a process to go on with it, and the log holds no other process that stayed when that one was gone.
+    /// Of a session that ended it says whose process was the last one.
+    ///
+    /// The log does not hold everything. Where the process of Hive went while no daemon ran and the person took the
+    /// session into a terminal, it is `true` until the log holds that the process was lost. Where a terminal beside the
+    /// process of Hive was closed and that process runs on, it is `false` until the log holds that it runs on. So it is
+    /// no leave to write to the session or to start a process on it: the server judges each command as it comes.
+    ///
+    /// The field is left out where it is `false`. A server of a revision before 55 never says it, so its absence there
+    /// says nothing.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub run_by_hive: bool,
 }
 
 impl SessionView {

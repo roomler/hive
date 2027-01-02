@@ -394,6 +394,7 @@ pub fn session(
         cost: hive_api::contract::views::CostSum::default(),
         requests: Count::ZERO,
         tokens: TokenCounts::ZERO,
+        run_by_hive: false,
     };
     let mut value = serde_json::to_value(view).expect("a session reads as JSON");
     if let Some(minutes) = cold_in {

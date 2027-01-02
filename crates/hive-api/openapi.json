@@ -2537,12 +2537,12 @@
         "description": "`POST /v1/sessions/{session}/continue`: go on with the work of a session that ended, whoever started it.",
         "properties": {
           "closed_elsewhere": {
-            "description": "Whether the person says that they closed the session on another system. Two systems of one machine can share\nthe profile of a harness, and no server sees a process of the other one. So while the harness keeps a record of\nanother system that is of the session, or of which nobody can say that it is not, a return without this word is\nrefused `422 command_refused`, and `parameter` of the answer names this field. It takes that refusal away and no\nother one. It is `false` where it is left out.",
+            "description": "Whether the person says that they closed the session on another system or machine. Several of them can share the\nprofile of a harness, and no server sees a process of another one. So while the harness keeps a record of\nanother one that is of the session, or of which nobody can say that it is not, a return without this word is\nrefused `422 command_refused`, and `parameter` of the answer names this field. It takes that refusal away and no\nother one. It counts for this return alone: a client sends it on the word of the person after that refusal, and\nnever by itself. It is `false` where it is left out.",
             "type": "boolean"
           },
           "text": {
             "default": null,
-            "description": "What the person says, or `null` for nothing, and never empty. A field that is left out is `null`.",
+            "description": "What the person says, or `null` for nothing, and never empty. It is `null` where it is left out.",
             "minLength": 1,
             "type": [
               "string",
@@ -7885,7 +7885,7 @@
             "type": "string"
           },
           "parameter": {
-            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field\nof the body with which the person can have the same command taken, by giving it or by giving it another value,\nsuch as `unknown_events`. Where several things refuse a command, one that no field takes away is named first, so\nnobody is asked for a yes that helps nothing. It is `null` where no field of the body takes the refusal away, and where the server\ndoes not name one. One field is named at a time, and a client shows the words of the message where it does not\nknow the name.",
+            "description": "The parameter that did not read, for `bad_parameter` and `cursor_malformed`. For `command_refused`, the field\nof the body with which the person can have the same command taken, by giving it or by giving it another value,\nsuch as `unknown_events`. It is `null` where no field of the body takes the refusal away, and where the server\ndoes not name one. One field is named at a time. The same command with that field can be refused for another\nreason, which no field may take away: a server does not ask everything before it names a field. A client shows\nthe words of the message where it does not know the name.",
             "type": [
               "string",
               "null"
@@ -8779,7 +8779,7 @@
           },
           {
             "const": "rotations",
-            "description": "What a rotation of an agent would do now (phase 2): built. A server names it while it carries out\none of `agents.rotate` and `sessions.continue`, so not while the setting steer is off. `on_rotate` and `on_continue`\nof the answer say of each whether it does.",
+            "description": "What a rotation of an agent would do now (phase 2): built. A server names it while it carries out\nat least one of `agents.rotate` and `sessions.continue`, so not while the setting steer is off. Where `on_rotate`\nor `on_continue` of the answer is there, the server carries that one out.",
             "type": "string"
           },
           {
@@ -9046,7 +9046,7 @@
                 "type": "null"
               }
             ],
-            "description": "What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is nothing to carry on, for an agent\nwith no session and for a session that has no id of the harness, and where this server offers nothing by the\ncommand now. Where the command would be refused for another reason it is there, with `held`. A server that\ncarries the command out says it here."
+            "description": "What `agents.rotate` would do where its body names no way, no account and no tier. It is `null` where there is\nnothing to carry on, for an agent with no session and for a session that has no id of the harness, and where\nthis server offers nothing by the command now. Where the command would be refused for another reason it is\nthere, with `held`. A server that carries the command out says it here."
           },
           "resume": {
             "anyOf": [
@@ -11231,6 +11231,10 @@
           "run": {
             "$ref": "#/components/schemas/RunId",
             "description": "The run of its agent."
+          },
+          "run_by_hive": {
+            "description": "Whether the last process on the session is one of Hive, as far as the log tells it: Hive launched the session\nor started a process to go on with it, and the log holds no other process that stayed when that one was gone.\nOf a session that ended it says whose process was the last one.\n\nThe log does not hold everything. Where the process of Hive went while no daemon ran and the person took the\nsession into a terminal, it is `true` until the log holds that the process was lost. Where a terminal beside the\nprocess of Hive was closed and that process runs on, it is `false` until the log holds that it runs on. So it is\nno leave to write to the session or to start a process on it: the server judges each command as it comes.\n\nThe field is left out where it is `false`. A server of a revision before 55 never says it, so its absence there\nsays nothing.",
+            "type": "boolean"
           },
           "session": {
             "$ref": "#/components/schemas/Session",
@@ -14239,7 +14243,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.54.0"
+    "version": "1.55.0"
   },
   "openapi": "3.1.1",
   "paths": {

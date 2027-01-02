@@ -703,7 +703,14 @@ impl Tree {
     /// with at somebody's word, for as long as its process is the last one on it (`last.rs`). The end of such a
     /// session is seen by who holds its process, never presumed from a quiet transcript.
     pub fn launched(&self, session: SessionId) -> bool {
-        self.launched.contains_key(&session) || self.last.get(&session).is_some_and(Last::is_hives)
+        self.launched.contains_key(&session) || self.run_by_hive(session)
+    }
+
+    /// Whether the last process on the session is one of Hive, which launched the session or started a process to go
+    /// on with it (`last.rs`). Unlike [`Tree::launched`] it is not so of a session that Hive launched and that the
+    /// person took into a terminal since.
+    pub fn run_by_hive(&self, session: SessionId) -> bool {
+        self.last.get(&session).is_some_and(Last::is_hives)
     }
 
     /// What the starts and the ends of the session say of its processes (`last.rs`), or `None` of one that the person
