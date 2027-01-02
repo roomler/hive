@@ -33,7 +33,11 @@
 //! No work goes to an API account in silence while a question about an account that the step leaves is
 //! open, or after the answer to wait: that would be paying where the person was asked, or said to
 //! wait. That answer holds a step to a subscription of another provider as well, which an open question
-//! does not. A return to an account that has reset is not held where the step leaves none.
+//! does not. An item that nobody answered before it expired ([`Answer::Expired`]) holds back that one
+//! thing, the work that would be paid for, until the person answers a later question or the window resets.
+//! It is no answer to wait: work that needs no word goes on, also to an account behind the API account,
+//! and a step that needs one is asked about anew. A return to an account that has reset is not held where the
+//! step leaves none.
 //!
 //! While a question is open a new session still starts on the first subscription of the order to
 //! which no such step leads, or only ones that were agreed to. After the answer to wait it starts
@@ -63,10 +67,10 @@ pub struct Order<'a> {
     pub accounts: &'a [Candidate<'a>],
     /// Whether the project of the work may use an account ([`crate::enforce::accounts::through`]).
     pub allowed: &'a dyn Fn(&Account) -> bool,
-    /// The questions that were put to the person, open and answered. The caller drops one for good once
-    /// its reset has come, and once its window was read below the threshold: nothing here sees that a
-    /// window with no known reset began anew, so an old answer would hold in the next one. A question
-    /// about the whole order goes once an account of it can take work again.
+    /// The questions that were put to the person, open, answered and expired, in the order in which they were
+    /// raised. The caller drops one for good once its reset has come, and once its window was read below the
+    /// threshold: nothing here sees that a window with no known reset began anew, so an old answer would hold
+    /// in the next one. A question about the whole order goes once an account of it can take work again.
     pub asked: &'a [Asked],
 }
 
@@ -122,6 +126,10 @@ pub enum Answer {
     Wait,
     /// End the work that no account can take. It is an answer to the question about a used up order alone.
     Stop,
+    /// Nobody answered, and the item expired. It is no word of the person, so it holds back one thing, the work
+    /// that would be paid for. Any other work goes on as if there were no item, and a step that needs a word is
+    /// asked about anew.
+    Expired,
 }
 
 /// An account that was passed over, and why.
@@ -150,8 +158,8 @@ pub enum Why {
         /// The account that is used up.
         left: AccountId,
     },
-    /// The person is asked about leaving this account, or answered to wait, and that holds the step to
-    /// the account that was passed over.
+    /// The person is asked about leaving this account, answered to wait, or answered nothing where the rest
+    /// would be paid for, and that holds the step to the account that was passed over.
     Asked {
         /// The account that is used up.
         left: AccountId,
@@ -331,6 +339,8 @@ enum Step {
     },
     /// The person answered to wait.
     Waits { left: usize },
+    /// It would be paid for, and nobody answered the newest question about the account that is left.
+    Unanswered { left: usize },
 }
 
 /// What the rules say of one account of the order.
@@ -347,6 +357,8 @@ enum Judged {
     },
     /// The step to it is held by the answer to wait.
     Waits { left: usize },
+    /// It is paid for, and is held until the person answered a question. The accounts behind it are not.
+    Unanswered { left: usize },
 }
 
 /// A step that the rule between two subscriptions holds.
@@ -371,7 +383,7 @@ enum Walk {
         held: Option<Held>,
         passed: Vec<Passed>,
     },
-    /// The person answered to wait, before a step.
+    /// The person answered to wait, before a step, or nobody answered and the rest would be paid for.
     Wait { held: Held, passed: Vec<Passed> },
     /// The order is used up.
     Held { passed: Vec<Passed> },
@@ -436,6 +448,7 @@ impl Order<'_> {
                 raise,
             },
             Step::Waits { left } => Judged::Waits { left },
+            Step::Unanswered { left } => Judged::Unanswered { left },
         }
     }
 
@@ -444,6 +457,7 @@ impl Order<'_> {
     fn walk(&self, leaving: Option<usize>, now: Timestamp) -> Walk {
         let mut passed = Vec::new();
         let mut used_up: Vec<(usize, UsedUp)> = Vec::new();
+        let mut unpaid = None;
         for at in self.ranked(now) {
             let account = self.id(at);
             let held = |left, waits| Held {
@@ -466,6 +480,10 @@ impl Order<'_> {
                         passed,
                     };
                 }
+                Judged::Unanswered { left } => {
+                    passed.push(asked(left));
+                    unpaid.get_or_insert(held(left, false));
+                }
                 Judged::Asks {
                     left,
                     question,
@@ -487,6 +505,9 @@ impl Order<'_> {
                 }
             }
         }
+        if let Some(held) = unpaid {
+            return Walk::Wait { held, passed };
+        }
         // A question about the whole order is one of this work where it names an account of it.
         let of_all = |asked: &&Asked| {
             let question = &asked.question;
@@ -498,6 +519,7 @@ impl Order<'_> {
             .iter()
             .filter(of_all)
             .map(|asked| asked.answer)
+            .filter(|answer| *answer != Some(Answer::Expired))
             .collect();
         // The one that comes back first, and of two the first in the order.
         let first = used_up
@@ -658,8 +680,9 @@ impl Order<'_> {
     }
 
     /// What holds a step to an API account that leaves these accounts: the answer to wait to a question
-    /// about a step away from one of them, and an open one. A question about a whole order holds nothing
-    /// here: it was put for work that has no account, and this work has the API account.
+    /// about a step away from one of them, an open one, and the newest one where nobody answered it. A question
+    /// about a whole order holds nothing here: it was put for work that has no account, and this work has the
+    /// API account.
     fn paid(&self, left: &[(usize, UsedUp)], now: Timestamp) -> Step {
         let find = |answer: Option<Answer>| {
             left.iter().find_map(|(at, _)| {
@@ -682,8 +705,22 @@ impl Order<'_> {
                 question: question.clone(),
                 raise: false,
             },
-            None => Step::Free,
+            None => match left.iter().find(|(at, _)| self.unanswered(*at, now)) {
+                Some((left, _)) => Step::Unanswered { left: *left },
+                None => Step::Free,
+            },
         }
+    }
+
+    /// Whether nobody answered the newest question that stands about a step away from an account.
+    fn unanswered(&self, at: usize, now: Timestamp) -> bool {
+        let mut newest = self.asked.iter().rev().filter(|asked| {
+            let question = &asked.question;
+            question.used_up == self.id(at) && question.move_to.is_some() && self.stands(asked, now)
+        });
+        newest
+            .next()
+            .is_some_and(|asked| asked.answer == Some(Answer::Expired))
     }
 
     /// Whether a question still stands at a time: its window has not reset, and it is still past
@@ -715,7 +752,7 @@ impl Order<'_> {
             match asked.answer {
                 None | Some(Answer::Wait) => return false,
                 Some(Answer::Stop) => stop = true,
-                Some(Answer::Continue) => {}
+                Some(Answer::Continue | Answer::Expired) => {}
             }
         }
         stop
@@ -752,7 +789,9 @@ impl Order<'_> {
             }
             let why = match self.judge(at, None, now) {
                 Judged::Passed(why) => why,
-                Judged::Asks { left, .. } | Judged::Waits { left } => Why::Asked {
+                Judged::Asks { left, .. }
+                | Judged::Waits { left }
+                | Judged::Unanswered { left } => Why::Asked {
                     left: self.id(left),
                 },
                 Judged::Takes => Why::Asked {

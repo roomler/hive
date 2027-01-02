@@ -976,6 +976,7 @@ fn some_steps() -> impl proptest::strategy::Strategy<Value = Vec<Step>> {
         2 => Just(Answer::Continue),
         2 => Just(Answer::Wait),
         1 => Just(Answer::Stop),
+        2 => Just(Answer::Expired),
     ]);
     let narrow = proptest::option::weighted(0.3, 0_usize..4);
     proptest::collection::vec(
@@ -1196,6 +1197,65 @@ fn no_api_account_is_taken_while_a_question_stands_or_after_the_answer_to_wait()
         world.answer(Answer::Continue);
         assert_eq!(world.starts_on(), Some(id(PAID)));
     }
+}
+
+/// An item that nobody answered holds back the work that would be paid for, and nothing else: another subscription
+/// takes the work or is asked about, before the API account in the order and behind it.
+#[test]
+fn a_question_that_nobody_answered_holds_back_what_is_paid_for_alone() {
+    let full = [five_hours(99, Some(hour(5)))];
+    for behind in [false, true] {
+        for provider in ["maker", "rival"] {
+            let mut world = World::new(BetweenSubscriptions::Ask);
+            world.reads(FIRST, &full);
+            world.raise();
+            world.answer(Answer::Expired);
+            // The step that it asked about is asked about anew.
+            assert_eq!(world.raise().move_to, Some(id(SECOND)));
+            world.answer(Answer::Expired);
+            world.reads(SECOND, &full);
+            assert_eq!(world.starts_on(), None, "paid for");
+            assert_eq!(world.held(FIRST), Some(Some(hour(5))));
+            let at = world.accounts.len() - usize::from(!behind);
+            let third = one(THIRD, provider, AccountKind::Subscription);
+            world.accounts.insert(at, third);
+            if provider == "rival" {
+                assert_eq!(world.starts_on(), Some(id(THIRD)), "{behind}");
+                assert_eq!(world.goes_to(FIRST), Some(id(THIRD)), "{behind}");
+                continue;
+            }
+            assert_eq!(world.raise().move_to, Some(id(THIRD)), "{behind}");
+            world.answer(Answer::Expired);
+            assert_eq!(world.raise().move_to, Some(id(THIRD)), "{behind}");
+        }
+    }
+    // A yes after it is the word of the person, and one before it is none about the newer question.
+    let mut world = World::new(BetweenSubscriptions::Ask);
+    world.reads(FIRST, &full);
+    world.raise();
+    world.answer(Answer::Expired);
+    world.raise();
+    world.answer(Answer::Continue);
+    world.reads(SECOND, &full);
+    assert_eq!(world.starts_on(), Some(id(PAID)));
+    world.asked.reverse();
+    assert_eq!(world.starts_on(), None);
+}
+
+/// An item about the whole order that nobody answered is no answer either: the work is asked about anew, and does not
+/// wait for the reset as after the answer to wait.
+#[test]
+fn a_question_about_the_whole_order_that_nobody_answered_is_asked_anew() {
+    let mut world = World::unpaid(BetweenSubscriptions::Ask);
+    world.using.when_all_used = WhenAllUsed::Ask;
+    world.reads(FIRST, &[five_hours(99, Some(hour(5)))]);
+    world.reads(SECOND, &[week(99, Some(hour(40)))]);
+    let question = world.raise();
+    assert_eq!(question.move_to, None);
+    world.answer(Answer::Expired);
+    assert_eq!(world.raise(), question);
+    world.answer(Answer::Wait);
+    assert!(matches!(world.choose(), Choice::Hold { .. }));
 }
 
 /// The answer about an order that is used up is about that order, and not about a step in it.
@@ -1620,7 +1680,9 @@ impl World {
                     let mut steps = about
                         .iter()
                         .filter(|asked| asked.question.move_to.is_some());
-                    return steps.all(|asked| asked.answer.is_some());
+                    let newest = steps.clone().next_back().and_then(|asked| asked.answer);
+                    return newest != Some(Answer::Expired)
+                        && steps.all(|asked| asked.answer.is_some());
                 }
                 if self.accounts[from].account.provider != next.provider {
                     return true;
@@ -1677,7 +1739,9 @@ fn asks_as_the_page_says(
     }
     let window = Some((question.window.clone(), question.until));
     prop_assert_eq!(world.last(from), window);
-    prop_assert!(world.asked.iter().all(|asked| asked.question != *question));
+    let stood = |asked: &&Asked| asked.answer != Some(Answer::Expired);
+    let mut stood = world.asked.iter().filter(stood);
+    prop_assert!(stood.all(|asked| asked.question != *question));
     match question.move_to {
         Some(to) => {
             let to = world.place(to);
@@ -1818,6 +1882,16 @@ fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
                 .find(|at| world.open(*at) && world.may(*at, None));
             prop_assert!(waits || free.is_none(), "{free:?} is free");
             prop_assert!(until.is_none_or(|until| until > now));
+            // Where nobody answered, that holds nothing but what is paid for: without it the work is paid for, or
+            // stands still as well.
+            let mut without = world.clone();
+            let word = |asked: &Asked| asked.answer != Some(Answer::Expired);
+            without.asked.retain(word);
+            match without.choose() {
+                Choice::Use(chosen) => prop_assert!(paid(world.place(chosen.account))),
+                Choice::Ask { question, .. } => prop_assert_eq!(question.move_to, None),
+                _ => {}
+            }
         }
         Choice::Nowhere { .. } => {
             prop_assert!(!all.clone().any(|at| world.open(at)));
