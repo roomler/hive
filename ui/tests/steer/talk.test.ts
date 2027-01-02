@@ -9,6 +9,7 @@ import { ref } from "vue";
 import { Refused, Unreached } from "../../src/api/client.ts";
 import type { Accepted, EventPage, SessionView, Shown, TranscriptItem } from "../../src/api/generated.ts";
 import { Press } from "../../src/api/press.ts";
+import type { Step } from "../../src/converse/earlier.ts";
 import { SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
 import { isPrompt, sameWords } from "../../src/tabs/cockpit/actions/talk/held.ts";
 import { doesOf } from "../../src/tabs/cockpit/actions/talk/keys.ts";
@@ -57,13 +58,38 @@ function page(...answers: (Accepted | Error | Promise<Accepted>)[]) {
   return { prompts, sent, clock, stands, says };
 }
 
-test("Enter sends, and with another key held, in a word that is composed or on a keyboard of the screen it is the browser's", () => {
+test("what the person had typed for a session stays beside a prompt of before that they take, change or send there", async () => {
+  const { prompts, sent } = page(TAKEN, TAKEN);
+  const said = (): string[] => ["one", "two"];
+  /** A step from the edge of the text that stands in the field of a session. */
+  const steps = (step: Step, session = "s1"): string | undefined => {
+    const text = prompts.draft(session);
+    const edge = step === "before" ? 0 : text.length;
+    return prompts.steps(session, step, { text, caret: [edge, edge] }, said)?.text;
+  };
+  prompts.writes("s1", "half typed");
+  prompts.writes("s2", "of another session");
+  assert.deepEqual([steps("before"), prompts.draft("s1"), prompts.draft("s2")], ["two", "two", "of another session"]);
+  prompts.writes("s1", "two, changed");
+  assert.deepEqual([steps("after"), steps("before"), steps("before")], ["half typed", "two, changed", "one"]);
+  await prompts.send(press(), "s1", NONE, SENT);
+  assert.deepEqual([sent[0]?.body, prompts.draft("s1")], [{ text: "one" }, "half typed"]);
+  await prompts.send(press(), "s1", NONE, SENT);
+  assert.deepEqual([sent[1]?.body, prompts.draft("s1"), steps("before")], [{ text: "half typed" }, "", "two, changed"]);
+  assert.equal(steps("before", "s2"), "two", "nothing of it is in another session");
+  assert.equal(prompts.unsent("s2"), "of another session", "a prompt of before stands in its field");
+});
+
+test("Enter sends, Escape interrupts and the arrows step back, and with another key held, in a word that is composed or on a keyboard of the screen each is the browser's", () => {
   const key = (more: object = {}) => ({ key: "Enter", keyCode: 13, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, isComposing: false, ...more });
-  assert.equal(doesOf(key(), false), "send");
-  for (const held of ["altKey", "ctrlKey", "metaKey", "shiftKey", "isComposing"]) assert.equal(doesOf(key({ [held]: true }), false), null, held);
-  assert.equal(doesOf(key({ keyCode: 229 }), false), null, "the Enter that ends a word in Safari");
-  assert.equal(doesOf(key(), true), null);
-  for (const other of ["a", "Escape", "Tab", "ArrowUp", "/"]) assert.equal(doesOf(key({ key: other }), false), null, other);
+  for (const [pressed, does] of [["Enter", "send"], ["Escape", "interrupt"], ["ArrowUp", "before"], ["ArrowDown", "after"]] as const) {
+    assert.equal(doesOf(key({ key: pressed }), false, true), does);
+    assert.equal(doesOf(key({ key: pressed }), false, false), pressed === "Escape" ? null : does, `${pressed} where no turn runs`);
+    for (const held of ["altKey", "ctrlKey", "metaKey", "shiftKey", "isComposing"]) assert.equal(doesOf(key({ key: pressed, [held]: true }), false, true), null, `${pressed} with ${held}`);
+    assert.equal(doesOf(key({ key: pressed }), true, true), null, pressed);
+    assert.equal(doesOf(key({ key: pressed, keyCode: 229 }), false, true), null, `${pressed} that belongs to a word, as Safari tells it`);
+  }
+  for (const other of ["a", "Tab", "ArrowLeft", "Home", "/"]) assert.equal(doesOf(key({ key: other }), false, true), null, other);
 });
 
 const view = (state: string, more: object = {}): SessionView => ({ session: { id: "s1", end: null, placement: { kind: "chosen" } }, state, ...more }) as unknown as SessionView;
@@ -273,8 +299,8 @@ test("the field stands where the session takes a prompt, and where it takes none
   const api = {};
   const open = await drawn(renderer, FIELD, given("idle"), api);
   assert.match(open, /<label for="([^"]+)">Prompt<\/label><textarea id="\1" rows="2"/);
-  assert.match(open, /role="status">Enter sends\. Shift and Enter begin a line\.<\/p>/);
-  assert.ok((await drawn(renderer, FIELD, given("running"))).includes("begin a line. A turn runs: a prompt goes to the session after the tool that runs now, or after the turn.</p>"));
+  assert.match(open, /role="status" data-most="Enter sends, behind [^"]+ now\. Escape interrupts\. [^"]+"><span>Enter sends\. Shift and Enter begin a line\. Up arrow: your earlier prompts, as far as this page holds them\.<\/span>/);
+  assert.ok((await drawn(renderer, FIELD, given("running"))).includes("<span>Enter sends, behind the tool or the turn that runs now. Escape interrupts. Up arrow: your earlier prompts, as far as this page holds them.</span>"));
   assert.match(open, /<button type="submit" aria-disabled="true">Send<\/button>/, "there is nothing to send yet");
   assert.match(open, /aria-label="Interrupt &quot;lead&quot;, &quot;shop\/export&quot;, session s1" type="button" aria-disabled="true">Interrupt</, "no turn runs");
   promptsOf({ api } as never).writes("s1", "</textarea><b>x");
@@ -283,6 +309,15 @@ test("the field stands where the session takes a prompt, and where it takes none
   assert.match(await drawn(renderer, FIELD, given("running"), api), /session s1" type="button">Interrupt<\/button>/);
   const ended = await drawn(renderer, FIELD, given("ended"), api);
   assert.ok(ended.includes(ENDED) && ended.includes("readonly") && ended.includes("&lt;b&gt;x</textarea>") && !ended.includes("<button"), ended);
+  promptsOf({ api } as never).steps("s1", "before", { text: "</textarea><b>x", caret: [0, 0] }, () => ["said before"]);
+  assert.ok((await drawn(renderer, FIELD, given("idle"), api)).includes(">said before</textarea>"));
+  for (const over of ["ended", "lost"]) {
+    const left = await drawn(renderer, FIELD, given(over), api);
+    assert.ok(left.includes("&lt;b&gt;x</textarea>") && !left.includes("said before"), `what was typed stands there, and no prompt of before: ${left}`);
+  }
+  assert.ok((await drawn(renderer, FIELD, given("idle"), api)).includes(">said before</textarea>"), "its node is back");
+  const unknown = await drawn(renderer, FIELD, { ...given("idle"), known: null }, api);
+  assert.match(unknown, /stands\.<\/p><label [^>]+>Prompt<\/label><textarea [^>]*readonly[^>]*>said before<\/textarea>\s*<p [^>]+><span>Your earlier prompt, 1 back\. Down arrow: /, "it stands as the person left it until the page knows more");
   const worker = await drawn(renderer, FIELD, given("idle", "a2"), api);
   assert.ok(worker.includes(WORKER) && !worker.includes("<textarea"), worker);
 });

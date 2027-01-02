@@ -31,9 +31,21 @@ export const notSent = (why: string): string => `Not sent. ${why}`;
 export const EMPTY = "The prompt is empty.";
 export const TOO_LONG = "The prompt is longer than 15 KiB, the most that is sent at once. Put it into a file of the folder of the session, and name that file in the prompt.";
 export const ASKED = "The session waits for your answer above. A prompt goes to it after that.";
-/** Where a prompt goes that is sent while a turn runs: into that turn, once the tool that runs gave its result, and
- * where the agent calls none any more, into a turn after it. */
-export const IN_TURN = "A turn runs: a prompt goes to the session after the tool that runs now, or after the turn.";
+/** What the line under the field says of its keys, and while a turn runs also where a prompt goes: into that turn, once the
+ * tool that runs gave its result, and where the agent calls none any more, into a turn after it. */
+export const KEYS = {
+  idle: "Enter sends. Shift and Enter begin a line. Up arrow: your earlier prompts, as far as this page holds them.",
+  inTurn: "Enter sends, behind the tool or the turn that runs now. Escape interrupts. Up arrow: your earlier prompts, as far as this page holds them.",
+};
+/** The line while the page does not know where the session stands, and an arrow leads to more than the field holds. */
+export const BEHIND = "Up arrow: your earlier prompts, with what you changed in them and did not send.";
+/** The line while a prompt of before stands in the field, so many steps back from what the person typed. */
+export const earlier = (back: number): string => `Your earlier prompt, ${back} back. Down arrow: forward, up to what you typed.`;
+/** The same for a keyboard of the screen. */
+export const BY_BUTTON = {
+  idle: "Enter begins a line, and the button sends.",
+  inTurn: "Enter begins a line, and the button sends, behind the tool or the turn that runs now.",
+};
 /** What is said beside an interrupt that was sent, where a prompt is not taken up yet. */
 export const STILL_RUNS = "A prompt that you sent and that waits begins after it.";
 export const BUSY = "Another command of this session is on its way.";

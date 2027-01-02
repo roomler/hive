@@ -70,6 +70,17 @@ async function writes(tab: Tab, text: string): Promise<void> {
 const written = (tab: Tab): Promise<string> => tab.run((field) => document.querySelector<HTMLTextAreaElement>(field)!.value, FIELD);
 const says = (tab: Tab, selector: string, words: string): Promise<void> => tab.waitFor(([selector, words]) => [...document.querySelectorAll(selector!)].some((one) => one.textContent?.trim() === words), [selector, words]);
 
+/** How high the line under the field is with one letter, with its words and with those of a turn. */
+const heights = (tab: Tab): Promise<number[]> =>
+  tab.run((at) => {
+    const line = document.querySelector<HTMLElement>(at)!;
+    const words = line.querySelector("span")!;
+    const shown = words.textContent;
+    const high = ["x", shown, line.dataset.most!].map((text) => { words.textContent = text; return line.getBoundingClientRect().height; });
+    words.textContent = shown;
+    return high;
+  }, LINE);
+
 /** Presses a control until its command is answered: it takes no press in the first half second, and says so. */
 async function meant(tab: Tab, path: string, press: () => Promise<void>): Promise<void> {
   const answered = (): Promise<number> => tab.run((path) => performance.getEntriesByType("resource").filter((one) => one.name.endsWith(path)).length, path);
@@ -120,6 +131,79 @@ test("Enter sends a prompt of several lines once, a refusal gives the words back
     await meant(tab, "/prompt", () => tab.click(SEND));
     await says(tab, LINE, `Not sent. ${OFF}`);
     assert.equal(commands(tab).length, 2);
+  });
+});
+
+test("the arrows step through what the person said before, and Escape interrupts the turn", async () => {
+  await within(ROUND + 1, async (running, tab) => {
+    const { items } = (await running.ask(`/v1/transcripts/${SESSION}?limit=100`)) as TranscriptPage;
+    const said = items.flatMap(({ by, content }) => (by === "person" && content.kind === "words" ? [content.text.text] : []));
+    assert.equal(new Set(said).size, 2, `the premise: ${said.join(" | ")}`);
+    await writes(tab, "typed");
+    await tab.press("ArrowUp");
+    assert.equal(await written(tab), "typed", "the caret moves in the text first");
+    await tab.press("Home");
+    for (const before of [...said].reverse()) {
+      await tab.press("ArrowUp");
+      assert.equal(await written(tab), before);
+    }
+    for (const after of [...said.slice(1), "typed"]) {
+      await tab.press("ArrowDown");
+      assert.equal(await written(tab), after);
+    }
+    // What was typed stays beside a prompt of before that the person changed, also after a while in another place.
+    await tab.press("Home");
+    await tab.press("ArrowUp");
+    await writes(tab, "taken and changed");
+    await goes(tab, "/cockpit");
+    await tab.waitFor((field) => document.querySelector(field) === null, FIELD);
+    await tab.back();
+    await tab.wait(FIELD);
+    assert.equal(await written(tab), "taken and changed");
+    await tab.click(FIELD);
+    await tab.press("End");
+    await tab.press("ArrowDown");
+    assert.equal(await written(tab), "typed");
+    assert.deepEqual(commands(tab), [], "a step sends nothing");
+    // Escape presses no button, so the control takes it as the click of a reader of the screen: it has to stand for half
+    // a second, and a second click within that is the first one once more. One press is enough then.
+    const before = await tab.run<number>("performance.now()");
+    await tab.waitFor((before) => performance.now() - Number(before) > 600, before);
+    await tab.press("Escape");
+    await says(tab, ".conversation .talk .became > span", `Not interrupted. ${OFF}`);
+    assert.deepEqual(commands(tab), [`/v1/sessions/${SESSION}/interrupt`]);
+    assert.equal(await written(tab), "typed");
+    assert.equal((await tab.focused()).name, "Prompt", "the field keeps the focus");
+    for (const width of [1280, 360]) {
+      await tab.size(width, 800);
+      assert.equal(new Set(await heights(tab)).size, 1, `the field moves as a turn begins, at ${width}`);
+    }
+  });
+});
+
+test("the arrows lead to what the person changed and did not send also while the page knows nothing of the session", async () => {
+  await within(ROUND + 1, async (_running, tab) => {
+    await tab.wait(FIELD);
+    await tab.click(FIELD);
+    await tab.press("ArrowUp");
+    await writes(tab, "taken and changed");
+    await tab.press("End");
+    await tab.press("ArrowDown");
+    assert.equal(await written(tab), "");
+    // The daemon is away: no answer comes to the page any more.
+    await tab.run("Response.prototype.json = () => new Promise(() => {}), null");
+    await goes(tab, "/cockpit");
+    await tab.waitFor((field) => document.querySelector(field) === null, FIELD);
+    await tab.back();
+    await tab.wait(`${FIELD}[readonly]`);
+    assert.equal(await written(tab), "");
+    await says(tab, LINE, "Up arrow: your earlier prompts, with what you changed in them and did not send.");
+    await tab.click(FIELD);
+    await tab.press("ArrowUp");
+    assert.equal(await written(tab), "taken and changed");
+    await says(tab, LINE, "Your earlier prompt, 1 back. Down arrow: forward, up to what you typed.");
+    await tab.press("ArrowDown");
+    assert.equal(await written(tab), "");
   });
 });
 

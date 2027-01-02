@@ -37,7 +37,7 @@ function stop(event: Event): void {
 
 <template>
   <span class="steers">
-    <Send :about="`the interrupt of ${who}`" :aria-label="`Interrupt ${who}`" :waits="!turn || busy" @send="interrupt">Interrupt</Send>
+    <Send data-does="interrupt" :about="`the interrupt of ${who}`" :aria-label="`Interrupt ${who}`" :waits="!turn || busy" @send="interrupt">Interrupt</Send>
     <button type="button" :aria-label="`Stop ${who}`" :aria-disabled="busy" @click="stop">Stop</button>
   </span>
 </template>
