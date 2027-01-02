@@ -2,20 +2,20 @@
 //! the two lines of a command, are in `listen/tests/once.rs`.
 
 use std::fs;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use hive_api::contract::routes::{Method, ROUTES};
 use hive_core::clock::{Clock as _, Entropy as _, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::{Data, Event, EventFields};
-use hive_core::id::{AgentId, NodeId, RunId, SessionId};
-use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
-use hive_store::log::fold::MemoryFolds;
+use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
+use hive_core::name::RunName;
+use hive_store::contract::{
+    Counts, Difference, MemoryReader, MemoryStore, Page, Position, ReadError, Scope, Store as _,
+    StoreError, StoreId, Stored, Writer as _,
+};
 use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::daemon::home::testing::is_owners_alone;
-use crate::daemon::hub::testing::ReadsFail;
 
 /// The time at which the commands of a test come.
 const AT: i64 = 1_893_456_000_000;
@@ -112,6 +112,9 @@ fn each_command_of_the_contract_is_known_as_one_that_acts_or_one_that_does_not()
         );
     }
     let to_come = ["agents.rotate", "sessions.continue"];
+    for id in to_come {
+        assert!(ACTS.contains(&id), "{id} acts each time that it runs");
+    }
     for id in ACTS.iter().chain(&SAFE) {
         assert!(
             commands.contains(id) || to_come.contains(id),
@@ -432,48 +435,133 @@ fn a_file_that_is_gone_at_a_start_lets_no_command_of_before_run() {
     }
 }
 
-/// A log that does not read may hold a session that Hive launched, so a file that is lost beside it is taken for
-/// one that named commands. A log that reads and holds none had none to lose.
-#[test]
-fn a_log_that_does_not_read_is_not_taken_for_one_without_a_launch() {
-    for (fails, acted) in [(0, Acted::Never), (usize::MAX, Acted::Last(None))] {
-        let store = ReadsFail {
-            store: MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil())),
-            fails: Arc::new(AtomicUsize::new(fails)),
-            appends_fail: Arc::default(),
-            rows: MemoryFolds::default(),
-        };
-        assert_eq!(last_act(&store.reader()), acted, "reads that fail: {fails}");
+/// A reader of an empty log that fails each read of one kind.
+struct Fails(MemoryReader, KindName);
+
+impl Reader for Fails {
+    fn store(&self) -> StoreId {
+        self.0.store()
+    }
+
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.0.read(scope, after, limit)
+    }
+
+    fn of_kind(
+        &self,
+        kind: &KindName,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        if *kind == self.1 {
+            return Err(ReadError::Store(StoreError::new("the test fails the read")));
+        }
+        self.0.of_kind(kind, after, limit)
+    }
+
+    fn get(&self, id: uuid::Uuid) -> Result<Option<Stored>, StoreError> {
+        self.0.get(id)
+    }
+
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.0.counts()
+    }
+
+    fn difference(&self, id: uuid::Uuid) -> Result<Option<Difference>, StoreError> {
+        self.0.difference(id)
+    }
+
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
+        self.0.run_named(project, name)
     }
 }
 
+/// A log that does not read may hold a session that Hive launched or went on with, so a file that is lost beside it
+/// is taken for one that named commands. A log that reads and holds none had none to lose.
+#[test]
+fn a_log_that_does_not_read_is_not_taken_for_one_without_a_command() {
+    for (fails, acted) in [
+        (KindName::of::<Ended>(), Acted::Never),
+        (KindName::of::<Launched>(), Acted::Last(None)),
+        (KindName::of::<Resumed>(), Acted::Last(None)),
+    ] {
+        let store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
+        let reader = Fails(store.reader(), fails);
+        assert_eq!(last_act(&reader), acted, "no read of {}", reader.1);
+    }
+}
+
+/// The text of an event by which Hive records that it launched a session or went on with one, or of the same kind
+/// from another `source`, at `millis`.
+fn recorded(n: u64, source: Source, millis: i64, data: Data) -> String {
+    let event = Event::new(EventFields {
+        id: event(n),
+        at: at(millis),
+        node: NodeId::new(at(AT), random(1)),
+        source,
+        run: Some(RunId::new(at(AT), random(2))),
+        agent: Some(AgentId::new(at(AT), random(3))),
+        session: Some(SessionId::new(at(AT), random(4))),
+        turn: None,
+        actor: None,
+        data,
+    });
+    serde_json::to_string(&event.expect("an event")).expect("its text")
+}
+
 /// A session of the person that Hive went on with by a command has no launch in the log, and that Hive wrote of
-/// it that it goes on is the sign of the command. What a harness says of a resume is none.
+/// it that it goes on is the sign of the command. What a harness says of a resume is none, and one that does not
+/// say who wrote it may be one. Beside a launch the newest of the two counts, whichever it is.
 #[test]
 fn a_session_that_hive_went_on_with_is_the_sign_of_a_command() {
-    for (source, acted) in [
-        (Source::Hook, Acted::Never),
-        (Source::Hive, Acted::Last(Some(at(AT)))),
+    let resumed = |source, millis| {
+        let resumed = Resumed {
+            rotation: None,
+            placement: None,
+        };
+        recorded(1, source, millis, resumed.into())
+    };
+    let launched = |millis| {
+        let launched = Launched {
+            rotation: None,
+            carry: None,
+            continues: None,
+        };
+        recorded(2, Source::Hive, millis, launched.into())
+    };
+    let by_nobody = resumed(Source::Hive, AT).replace("\"source\":\"hive\"", "\"source\":7");
+    let later = AT + HOUR;
+    for (case, texts, acted) in [
+        (
+            "of a harness",
+            vec![resumed(Source::Hook, AT)],
+            Acted::Never,
+        ),
+        (
+            "of Hive",
+            vec![resumed(Source::Hive, AT)],
+            Acted::Last(Some(at(AT))),
+        ),
+        ("of nobody", vec![by_nobody], Acted::Last(None)),
+        (
+            "after a launch",
+            vec![launched(AT), resumed(Source::Hive, later)],
+            Acted::Last(Some(at(later))),
+        ),
+        (
+            "before a launch",
+            vec![resumed(Source::Hive, AT), launched(later)],
+            Acted::Last(Some(at(later))),
+        ),
     ] {
-        let resumed = Event::new(EventFields {
-            id: event(1),
-            at: at(AT),
-            node: NodeId::new(at(AT), random(1)),
-            source: source.clone(),
-            run: Some(RunId::new(at(AT), random(2))),
-            agent: Some(AgentId::new(at(AT), random(3))),
-            session: Some(SessionId::new(at(AT), random(4))),
-            turn: None,
-            actor: None,
-            data: Data::SessionResumed(Resumed {
-                rotation: None,
-                placement: None,
-            }),
-        });
-        let text = serde_json::to_string(&resumed.expect("an event")).expect("its text");
         let mut store = MemoryStore::new(StoreId::from_uuid(uuid::Uuid::nil()));
-        store.append(vec![text]).expect("the log grows");
-        assert_eq!(last_act(&store.reader()), acted, "{source:?}");
+        store.append(texts).expect("the log grows");
+        assert_eq!(last_act(&store.reader()), acted, "a resume {case}");
     }
 }
 

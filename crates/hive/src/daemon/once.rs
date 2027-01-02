@@ -439,7 +439,7 @@ impl Held {
             if ahead.as_millis() <= KEPT {
                 self.not_whole_to = Some(last);
                 until = format!(
-                    ". The clock stood later then than it does now, so no session is launched, prompted, interrupted or stopped before {last}"
+                    ". The clock stood later then than it does now, so no session is launched, continued, prompted, interrupted or stopped before {last}"
                 );
             } else {
                 self.lost_to = Some(last);
@@ -447,7 +447,7 @@ impl Held {
         }
         let _ = self.rewrite(home);
         format!(
-            "hive daemon: {} is gone or empty, though Hive launched sessions here. Of a command of a session that was sent before this start it is not known whether it was done, and it is not done again{until}",
+            "hive daemon: {} is gone or empty, though Hive launched sessions here or went on with some. Of a command of a session that was sent before this start it is not known whether it was done, and it is not done again{until}",
             home.join(FILE).display()
         )
     }
@@ -484,7 +484,7 @@ impl Held {
         let said = self.found(home, &bytes, now);
         Some(said.unwrap_or_else(|| {
             format!(
-                "hive daemon: {} reads now, so sessions are launched, prompted, interrupted and stopped again",
+                "hive daemon: {} reads now, so sessions are launched, continued, prompted, interrupted and stopped again",
                 place.display()
             )
         }))
@@ -514,7 +514,7 @@ impl Held {
             self.length = length.unwrap_or(self.length);
             return Ok(());
         }
-        let why = "it went or changed while the daemon ran, so no session is launched, prompted, interrupted or stopped until the next start";
+        let why = "it went or changed while the daemon ran, so no session is launched, continued, prompted, interrupted or stopped until the next start";
         self.unread = Some(why.to_owned());
         Err(io::Error::other(why))
     }
@@ -592,41 +592,56 @@ pub(crate) enum Acted {
 
 /// What the log of `reader` says of the commands of [`ACTS`]. A log that does not read may hold some.
 pub(crate) fn last_act(reader: &dyn Reader) -> Acted {
-    let launched = KindName::of::<Launched>();
     let others = [
         KindName::of::<Prompted>(),
         KindName::of::<Interrupted>(),
         KindName::of::<Ended>(),
     ];
-    let (some, launched) = newest(reader, &launched);
+    let launched = found_of(reader, &KindName::of::<Launched>());
     // A harness states that a session was resumed as well, and only one that Hive wrote says of a command.
-    let (_, resumed) = newest(reader, &KindName::of::<Resumed>());
-    if !some && resumed.is_none() {
+    let resumed = found_of(reader, &KindName::of::<Resumed>());
+    if !launched.some && !resumed.of_hive {
         return Acted::Never;
     }
-    let mut last = launched.max(resumed);
+    let mut newest = launched.newest.max(resumed.newest);
     for kind in &others {
-        last = last.max(newest(reader, kind).1);
+        newest = newest.max(found_of(reader, kind).newest);
     }
-    Acted::Last(last)
+    Acted::Last(newest)
 }
 
-/// Whether the log of `reader` holds an event of `kind`, or does not read, and the time of the newest one that
-/// Hive wrote. A harness or a file that was imported may state any time.
-fn newest(reader: &dyn Reader, kind: &KindName) -> (bool, Option<Timestamp>) {
-    let (mut some, mut last, mut after) = (false, None, None);
+/// What a log holds of the events of one kind. Where it does not read it may hold any.
+#[derive(Default)]
+struct OfKind {
+    /// Whether it holds one.
+    some: bool,
+    /// Whether it holds one that Hive wrote, or one that does not say who did.
+    of_hive: bool,
+    /// The time of the newest one that Hive wrote. A harness or a file that was imported may state any time.
+    newest: Option<Timestamp>,
+}
+
+/// What the log of `reader` holds of the events of `kind`.
+fn found_of(reader: &dyn Reader, kind: &KindName) -> OfKind {
+    let (mut found, mut after) = (OfKind::default(), None);
     loop {
         let Ok(page) = reader.of_kind(kind, after.as_ref(), PAGE) else {
-            return (true, last);
+            (found.some, found.of_hive) = (true, true);
+            return found;
         };
         for stored in page.entries.iter().filter_map(Entry::event) {
-            some = true;
-            if stored.stated.source == Some(Source::Hive) {
-                last = last.max(stored.stated.at);
+            found.some = true;
+            match &stored.stated.source {
+                Some(Source::Hive) => {
+                    found.of_hive = true;
+                    found.newest = found.newest.max(stored.stated.at);
+                }
+                Some(_) => {}
+                None => found.of_hive = true,
             }
         }
         if !page.more {
-            return (some, last);
+            return found;
         }
         after = page.until;
     }
@@ -668,7 +683,7 @@ impl Once {
             Err(error) => {
                 (held.unread, held.unread_at_start) = (Some(error.to_string()), true);
                 Some(format!(
-                    "hive daemon: {} does not read, so until it does no session is launched, prompted, interrupted or stopped: {error}",
+                    "hive daemon: {} does not read, so until it does no session is launched, continued, prompted, interrupted or stopped: {error}",
                     place.display()
                 ))
             }
@@ -736,7 +751,7 @@ impl Once {
         drop(held);
         (half && !said).then(|| {
             format!(
-                "hive daemon: {} holds half of what it takes. At {} MiB no session is launched, prompted, interrupted or stopped until the commands of more than a day ago go. Something sends very many commands",
+                "hive daemon: {} holds half of what it takes. At {} MiB no session is launched, continued, prompted, interrupted or stopped until the commands of more than a day ago go. Something sends very many commands",
                 self.home.join(FILE).display(),
                 FULL >> 20
             )

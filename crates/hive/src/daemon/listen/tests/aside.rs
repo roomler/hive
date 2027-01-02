@@ -17,6 +17,7 @@ use hive_api::server::read::Keep;
 use hive_core::event::EventId;
 use hive_store::projections::tasks::Narrowed;
 
+use super::reads::TO_COME;
 use super::*;
 use crate::daemon::harness::{Around, Role};
 use crate::daemon::holder::{self, Below, Untold, Whose};
@@ -2109,8 +2110,11 @@ fn a_conversation_is_refused_to_a_session_whatever_the_setting_says() {
             .iter()
             .filter(|id| **id != "findings.list")
         {
-            let route = ROUTES.iter().find(|route| route.id == *id);
-            let path = route.expect("a route of the contract").example_path();
+            let Some(route) = ROUTES.iter().find(|route| route.id == *id) else {
+                assert!(TO_COME.contains(id), "{id} is no route of the contract");
+                continue;
+            };
+            let path = route.example_path();
             let asks = hub.asks_whose(&read(&path, &of_the_token), b"").is_some();
             assert!(!asks, "{id}, {case}");
         }
