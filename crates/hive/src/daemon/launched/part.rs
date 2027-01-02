@@ -191,7 +191,9 @@
 //! tried again within the bound. A stop and an interrupt are asked of nobody, since they only take away, and
 //! a prompt that may not go does not go before a stop that waits. A launch waits for the writer and asks what
 //! is installed before its harness starts, so it asks the daemon last. One that may not go any more did not begin,
-//! and that is recorded as of every other launch that failed.
+//! and that is recorded as of every other launch that failed. Between that question and the act the part waits for a
+//! keeper or writes a file, so each act itself is done under what the daemon gives for it (`acts.rs`): where steer went
+//! off in between, nothing goes out, and it is told as if the question had said so.
 //!
 //! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
 //! that it was not given, holds its event, and may hand it again.
@@ -270,6 +272,7 @@ use hive_core::spine::{EndCause, RunOutcome};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Entry, Projection as _, Scope, StoreError, Stored};
 
+use super::acts::{Acting, NotLet, by_steer};
 use super::commands::{Commands, LaunchSeams, Recorded, text_of};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
@@ -557,6 +560,14 @@ pub trait Lets: Send + Sync {
 
     /// Whether a command that starts a session or gives something to one may go now, as a launch or a prompt.
     fn command(&self) -> bool;
+
+    /// What is held over one act toward the session `session`, and `None` where nothing may go to a session now. It is
+    /// asked right before the act, with no lock held, and let go right after it (`acts.rs`). One that holds nothing
+    /// lets each act go that [`Self::command`] or [`Self::answer`] let go before.
+    fn acts(&self, session: SessionId) -> Option<Acting> {
+        let _ = session;
+        Some(Acting::with(()))
+    }
 }
 
 /// The part `launched`.
@@ -4264,7 +4275,8 @@ impl Worker {
             &self.clock,
             &self.diagnostics,
         );
-        match self.control.launch(launch, &tested, sink) {
+        let launches = || self.control.launch(launch, &tested, sink);
+        match by_steer(self.shared.lets.get(), session, launches) {
             Ok(launched) if launched.reach.as_str() != holding.kept.reach => {
                 launched.reach.as_str().clone_into(&mut holding.kept.reach);
                 if let Err(error) = keep(&holding.folder, &holding.kept) {
@@ -4281,7 +4293,11 @@ impl Worker {
                 true
             }
             Err(error) => {
-                failed(error.to_string());
+                let why = match met_by(&error) {
+                    Some(met) if NotLet::is(met) => "the daemon lets no launch begin now".into(),
+                    _ => error.to_string(),
+                };
+                failed(why);
                 self.ends_by_itself(&holding);
                 // Held on where a keeper or a tree of it may be left: its hooks are still those of a session
                 // that Hive launched, and a stop has to reach it.
@@ -4388,8 +4404,13 @@ impl Worker {
             return not_sent("its version is not tested");
         };
         let reach = Reach::new(holding.kept.reach.clone());
-        match self.control.steer(&reach, steer, tested) {
+        // An interrupt only takes away, so it asks nobody.
+        let lets = (self.shared.lets.get()).filter(|_| !matches!(steer, Steer::Interrupt));
+        match by_steer(lets, session, || self.control.steer(&reach, steer, tested)) {
             Ok(()) => Tried::Done,
+            Err(error) if met_by(&error).is_some_and(NotLet::is) => {
+                not_sent("the daemon lets no prompt into a session now")
+            }
             Err(ControlError::Gone) if absent(&holding.folder.join(REACH)) => {
                 not_sent("the session no longer runs")
             }
@@ -4502,14 +4523,16 @@ impl Worker {
             None => return again("whether the daemon lets it go is not known yet"),
         }
         let reach = Reach::new(holding.kept.reach.clone());
-        let error = match self.control.answer_permission(
-            &reach,
-            &answer.call,
-            &answer.judged,
-            tested,
-            &record.to_string(),
-        ) {
+        let answers = || {
+            let (judged, by) = (&answer.judged, record.to_string());
+            (self.control).answer_permission(&reach, &answer.call, judged, tested, &by)
+        };
+        let error = match by_steer(self.shared.lets.get(), session, answers) {
             Ok(()) => return given(record),
+            Err(error) if met_by(&error).is_some_and(NotLet::is) => {
+                answer.is_withheld.store(true, Ordering::SeqCst);
+                return ended(Outcome::Withheld, "the daemon does not let it go now");
+            }
             Err(error) => error,
         };
         let error = match error {

@@ -3447,10 +3447,6 @@ fn every_launched_session_is_stopped_at_once_and_none_that_a_person_took_up() {
         (whole.folder(&silent)).is_some_and(|folder| folder.join(TREE).exists())
     });
     assert_eq!(whole.harnesses(), 2, "the system names each");
-    let refused = whole.hive(&["steer", "off"]);
-    let words = String::from_utf8_lossy(&refused.stderr).into_owned();
-    assert_eq!(refused.status.code(), Some(1), "{words}");
-    assert!(words.contains(&silent), "{words}");
 
     let last = launched("Four.");
     let mut expected = vec![started, silent, last];

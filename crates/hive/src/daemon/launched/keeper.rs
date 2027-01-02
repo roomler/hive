@@ -118,6 +118,7 @@ use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use super::acts::act;
 use super::start::{Input, Known, Start};
 use super::tree::{self, Bounds, Tree};
 use crate::daemon::home::{append_own, make_own_folder, write_own_file};
@@ -860,7 +861,12 @@ pub fn ask(reach: &Reach, ask: &Ask) -> io::Result<BufReader<TcpStream>> {
     words.write_all(b"\n")?;
     serde_json::to_writer(&mut words, ask).map_err(io::Error::other)?;
     words.write_all(b"\n")?;
-    go_out(reader.get_mut(), words.bytes())?;
+    let mut goes = || go_out(reader.get_mut(), words.bytes());
+    // A line is an act toward the session, and every other ask is none.
+    match ask {
+        Ask::Send { .. } => act(goes)?,
+        _ => goes()?,
+    }
     Ok(reader)
 }
 

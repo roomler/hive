@@ -18,9 +18,12 @@
 //! - [`seeking`]: hands what the vault guards to the keepers of the sessions that run, as it changes.
 //! - [`unstarted`]: settles the end of a session that never started, and of the run that its launch opened.
 //! - [`conversation`]: where the harness keeps the conversation of each session, so that the daemon follows it.
+//! - [`acts`]: the acts of the part toward a session that hang on the setting steer, each under what the daemon gives
+//!   for it.
 //! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
 //!   what the part holds, and the seams through which a launch goes.
 
+pub mod acts;
 #[cfg(test)]
 pub(crate) mod closed;
 pub mod commands;
