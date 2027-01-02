@@ -18,6 +18,11 @@
 //! a command names is kept: a prompt, a path, the name and the arguments of a slash command, a
 //! message, a branch, the name of a role, a skill or a server.
 //!
+//! What part of its week, of its five hours or of its credits a real account has used is kept by no
+//! fixture: once a scrub wrote the status line of a session, a number that is the same in every
+//! fixture stands in the place of each such share ([`SHARES`]), and a test holds every fixture that
+//! is there to it.
+//!
 //! The runs of a release are a recording of their own, a recording folder for each run under one
 //! folder, for releases 2.1.346, 2.1.347 and 2.1.354, and a run of release 2.1.347 recorded apart,
 //! of the harness's own list of tasks ([`RELEASES`]). The test
@@ -38,6 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Mutex, PoisonError};
@@ -63,7 +69,9 @@ use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::Timestamp;
 use hive_testkit::scrub::check;
 use hive_testkit::scrub::{BASE_MS, Class, Report, Rules, SCRUBBED, Scrubber, Sort};
+use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// The variable that names a recording to scrub.
 const RECORDING: &str = "HIVE_RECORDING";
@@ -383,6 +391,73 @@ const STATUS_LINE: &[(&str, Class)] = &[
     ("rate_limits.spend_limit.used_percentage", Class::Keep),
     ("rate_limits.spend_limit.resets_at", Class::Time),
 ];
+
+/// The number that stands in every fixture in the place of the share of each window that the status
+/// line names: the part of the limit that the account of the recording had used, which is a fact of
+/// that account. It is a number of the form of the harness's own, and no recording drew it. A window
+/// that no rule names has no share here, since the scrubber replaces its name and its values.
+const SHARES: &[(&str, &str)] = &[
+    ("seven_day", "42"),
+    ("five_hour", "17"),
+    ("spend_limit", "8"),
+];
+
+/// The windows of the limits that an input of the status line names, each as it is written.
+#[derive(Deserialize)]
+struct Status<'a> {
+    #[serde(borrow, default)]
+    rate_limits: BTreeMap<String, &'a RawValue>,
+}
+
+/// The share of one window, as it is written.
+#[derive(Deserialize)]
+struct Window<'a> {
+    #[serde(borrow, default)]
+    used_percentage: Option<&'a RawValue>,
+}
+
+/// Where the share of each window of [`SHARES`] stands in a line of the status line, with the number
+/// that stands there in a fixture: the last one first, so that a change of one moves no other.
+fn shares_of(line: &str) -> Vec<(Range<usize>, &'static str)> {
+    // A line of another form names no share under a rule that keeps it.
+    let Ok(status) = serde_json::from_str::<Status<'_>>(line) else {
+        return Vec::new();
+    };
+    let mut shares: Vec<(Range<usize>, &'static str)> = SHARES
+        .iter()
+        .filter_map(|(name, drawn)| {
+            let window = serde_json::from_str::<Window<'_>>(status.rate_limits.get(*name)?.get());
+            let share = window.ok()?.used_percentage?.get();
+            let start = share.as_ptr().addr() - line.as_ptr().addr();
+            Some((start..start + share.len(), *drawn))
+        })
+        .collect();
+    shares.sort_by_key(|(at, _)| std::cmp::Reverse(at.start));
+    shares
+}
+
+/// A line of the status line with the drawn number in the place of each share, and nothing else
+/// changed.
+fn with_drawn_shares(line: &str) -> String {
+    let mut drawn = line.to_owned();
+    for (at, share) in shares_of(line) {
+        drawn.replace_range(at, share);
+    }
+    drawn
+}
+
+/// Puts the drawn numbers into the status line of a fixture that a scrub wrote, where it has one.
+fn draw_shares(folder: &Path) {
+    let file = folder.join("status-line.jsonl");
+    if !file.exists() {
+        return;
+    }
+    let text = fs::read_to_string(&file)
+        .unwrap_or_else(|why| panic!("{} does not read: {why}", file.display()));
+    let drawn: String = text.split_inclusive('\n').map(with_drawn_shares).collect();
+    fs::write(&file, drawn)
+        .unwrap_or_else(|why| panic!("{} is not written: {why}", file.display()));
+}
 
 /// The lines of the transcript, each of a type. A line of a type that the harness adds later is
 /// scrubbed whole: its keys become invented words, and its values are replaced.
@@ -902,6 +977,7 @@ fn a_recording_becomes_the_first_fixtures() {
             .folder(&view, &folder)
             .unwrap_or_else(|why| panic!("the recording does not scrub into {fixture}: {why}"));
         written.0.push(folder.clone());
+        draw_shares(&folder);
         let lines: Vec<String> = files
             .iter()
             .map(|file| {
@@ -945,6 +1021,60 @@ fn a_recording_becomes_the_first_fixtures() {
     );
     // The scrub passed: what it wrote stays, for the person to read before it is committed.
     written.0.clear();
+}
+
+/// The share of each window of a limit becomes its drawn number, whatever form the harness wrote it
+/// in, and nothing else of the line changes: no time of a window, no window without a share, and no
+/// share of the context, which says nothing of an account.
+#[test]
+fn a_share_of_a_limit_is_replaced_by_a_drawn_number() {
+    let line = r#"{"context_window":{"used_percentage":9},"rate_limits":{"five_hour":{"resets_at":1893580000,"used_percentage":63.25},"seven_day":{"used_percentage": 7,"resets_at":1894003200},"spend_limit":{"used_percentage":0}}}"#;
+    let drawn = r#"{"context_window":{"used_percentage":9},"rate_limits":{"five_hour":{"resets_at":1893580000,"used_percentage":17},"seven_day":{"used_percentage": 42,"resets_at":1894003200},"spend_limit":{"used_percentage":8}}}"#;
+    assert_eq!(with_drawn_shares(line), drawn);
+    assert_eq!(with_drawn_shares(drawn), drawn, "a drawn number stays");
+    for other in [
+        r#"{"rate_limits":{"seven_day":{"used_percentage":null,"resets_at":1894003200}}}"#,
+        r#"{"rate_limits":{"seven_day":{"resets_at":1894003200},"five_hour":5}}"#,
+        r#"{"rate_limits":null}"#,
+        r#"{"version":"2.1.354"}"#,
+    ] {
+        assert_eq!(with_drawn_shares(other), other);
+    }
+}
+
+/// No fixture holds the share of a limit that an account had used: in each status line of each
+/// fixture of the crate the drawn number stands in its place. A failure names the file and the line,
+/// and no value.
+#[test]
+fn no_fixture_holds_the_share_of_a_limit_that_an_account_had_used() {
+    let mut folders = vec![crate_folder().join("fixtures")];
+    let mut shares = 0;
+    while let Some(folder) = folders.pop() {
+        let entries = fs::read_dir(&folder)
+            .unwrap_or_else(|why| panic!("{} does not read: {why}", folder.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|why| panic!("{} does not read: {why}", folder.display()))
+                .path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.ends_with("status-line.jsonl") {
+                let text = fs::read_to_string(&path)
+                    .unwrap_or_else(|why| panic!("{} does not read: {why}", path.display()));
+                for (number, line) in (1_usize..).zip(text.lines()) {
+                    for (at, drawn) in shares_of(line) {
+                        assert!(
+                            line.get(at) == Some(drawn),
+                            "line {number} of {} holds a share that no scrub drew",
+                            path.display()
+                        );
+                        shares += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(shares > 100, "the fixtures hold {shares} shares");
 }
 
 /// A name of a plugin among the leading tools is replaced: each name of the form
@@ -1199,6 +1329,7 @@ fn a_recording_of_runs_becomes_their_fixtures() {
         let report = scrubber
             .folder(&view, &folder)
             .unwrap_or_else(|why| panic!("the run {run} does not scrub: {why}"));
+        draw_shares(&folder);
         println!("{run}: {}", counted(&report));
     }
     let root = checkout();
