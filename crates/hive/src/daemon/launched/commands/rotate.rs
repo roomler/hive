@@ -57,9 +57,10 @@ use hive_store::contract::{
     BlobError, Entry, Position, ReadError, Reader, Scope, StoreError, Stored,
 };
 
+use super::super::keeper::{REACH, TREE};
 use super::super::part::{
-    Act, After, EVENTS_PAGE, How, Kept, Launching, Onward, Pending, Rests, Shared, What,
-    each_after, has_stop, keep_launching, keep_pending, keeps_a_prompt,
+    Act, After, EVENTS_PAGE, How, KEPT, Kept, Launching, Onward, Pending, Rests, Shared, What,
+    absent, each_after, has_stop, keep_launching, keep_pending, keeps_a_prompt,
 };
 use super::{
     Asks, Commands, Recorded, Recording, RunsAt, ToPlace, append, drawn, kept_text, not_kept,
@@ -75,6 +76,8 @@ use crate::sanitizer::Closed;
 pub struct Rotating {
     /// The session that the work leaves, and how it ended, if it did.
     pub before: Before,
+    /// The harness's own id of that session, by which Hive finds what it kept of a process of its own there.
+    pub named: ExternalId,
     /// The project of its run.
     pub project: ProjectId,
     /// The role of its agent.
@@ -88,6 +91,10 @@ pub struct Rotating {
     /// Whether it is the return to the session before, which the command names itself. A rotation is of whatever session
     /// the person was shown, so that the agent goes on in another one by then is a conflict (`409`), and for a return it
     /// is a refusal (`422`).
+    ///
+    /// The log may hold no end of a session that the person ran, as where its terminal was killed. Whoever asks for the
+    /// return to one that the part does not hold has proof that no process runs it, or the word of the person for it. It
+    /// ends as rotated then, and nothing is stopped.
     pub returns: bool,
     /// What the next session starts from.
     pub from: StartsFrom,
@@ -308,6 +315,8 @@ pub struct StartsFrom {
 /// A rotation that was checked, whose job asks where it runs and writes its record.
 pub(super) struct ToCarry {
     before: Before,
+    /// The harness's id of the session before.
+    named: ExternalId,
     returns: bool,
     from: StartsFrom,
     words: Option<String>,
@@ -370,6 +379,7 @@ impl Commands {
         let body = rotating.launch();
         let Rotating {
             before,
+            named,
             returns,
             from,
             words,
@@ -435,6 +445,7 @@ impl Commands {
             saw,
             before,
             returns,
+            named,
             from,
             words,
             actor,
@@ -540,7 +551,7 @@ impl ToRest {
         if self.saw.went_on(session, &*deciding)? || self.saw.works_again(session, shared) {
             return Ok(Decided::Refused(went_on(session)));
         }
-        let pending = match stops(&self.before, shared) {
+        let pending = match stops(&self.before, false, shared) {
             Ok(Some(pending)) => pending,
             Ok(None) => return Ok(Decided::Refused(went_on(session))),
             Err(refusal) => return Ok(Decided::Refused(refusal)),
@@ -667,10 +678,15 @@ impl ToCarry {
         if self.saw.went_on(session, &*deciding)? || self.saw.works_again(session, shared) {
             return Ok(Decided::Refused(went_on(session)));
         }
-        let stops = match stops(&self.before, shared) {
+        let stops = match stops(&self.before, self.returns, shared) {
             Ok(stops) => stops,
             Err(refusal) => return Ok(Decided::Refused(refusal)),
         };
+        if stops.is_none()
+            && let Err(refusal) = left_nothing(session, &self.named, shared)
+        {
+            return Ok(Decided::Refused(refusal));
+        }
         if let Some(laid) = self.laid.take() {
             deciding.goes_by(laid);
         }
@@ -856,14 +872,42 @@ fn is_last(before: &Before, shared: &Shared, elsewhere: ErrorCode) -> Result<(),
     let running = running.unwrap_or_else(PoisonError::into_inner);
     let running = running.as_ref().ok_or_else(does_not_run)?;
     let mut others = running.held.values().map(|holding| &holding.kept);
-    others
-        .find(|kept| kept.agent == before.agent && kept.session != session)
-        .map_or(Ok(()), |other| Err(goes_on(other.session)))
+    let other = others.find(|kept| kept.agent == before.agent && kept.session != session);
+    let Some(other) = other.map(|kept| kept.session) else {
+        return Ok(());
+    };
+    if running.is_over(&other) {
+        return Err(refused(&format!(
+            "The process that Hive ran in the session {other} of this agent is over, and Hive has not finished with that session. Ask again in a moment."
+        )));
+    }
+    Err(goes_on(other))
+}
+
+/// Holds that nothing is left of a process that Hive ran in the session `session`, which nothing runs by the log or by the
+/// word of the person, and which the part does not hold. `named` is the harness's id of it. Where what was kept of it did not read as the daemon started, the
+/// part takes it up no more, and its harness may run.
+fn left_nothing(session: SessionId, named: &ExternalId, shared: &Shared) -> Result<(), Answer> {
+    let folder = {
+        let running = shared.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        let running = running.as_ref().ok_or_else(does_not_run)?;
+        hive_claude::launch::folder(&running.sessions, named)
+    };
+    if [KEPT, REACH, TREE]
+        .iter()
+        .all(|name| absent(&folder.join(name)))
+    {
+        return Ok(());
+    }
+    Err(refused(&format!(
+        "Hive has not finished with its last process in the session {session}, which may run. Ask again in a minute. Where this stays so, the log of the daemon says what of that session does not read."
+    )))
 }
 
 /// Where the stop of the session `before` is kept, where it lives, and `None` where it had ended, or the refusal
-/// where it cannot be stopped.
-fn stops(before: &Before, shared: &Shared) -> Result<Option<PathBuf>, Answer> {
+/// where it cannot be stopped. `returns` is [`Rotating::returns`].
+fn stops(before: &Before, returns: bool, shared: &Shared) -> Result<Option<PathBuf>, Answer> {
     let session = before.session;
     let (folder, pending) = {
         let running = shared.running.lock();
@@ -871,6 +915,13 @@ fn stops(before: &Before, shared: &Shared) -> Result<Option<PathBuf>, Answer> {
         let running = running.as_ref().ok_or_else(does_not_run)?;
         match (before.end, running.held.get(&session)) {
             (Some(_), None) => return Ok(None),
+            (None, None) if returns => return Ok(None),
+            // The process of Hive is over and the log holds no end, as where the person took the session up in a terminal since.
+            (None, Some(_)) if running.is_over(&session) => {
+                return Err(refused(&format!(
+                    "The process that Hive ran in the session {session} is over, and the log says that the session goes on. Where you went on with it in a terminal, close it there first. Else ask again in a moment."
+                )));
+            }
             (None, Some(holding)) => (holding.folder.clone(), holding.pending()),
             (None, None) => {
                 return Err(refused(&format!(
@@ -879,7 +930,7 @@ fn stops(before: &Before, shared: &Shared) -> Result<Option<PathBuf>, Answer> {
             }
             (Some(_), Some(_)) => {
                 return Err(refused(&format!(
-                    "The session {session} ended, and what it wrote last is still being read. Ask again in a moment."
+                    "The session {session} ended, and what it wrote last may still be read. Ask again in a moment. Where it ended by itself, this stays so until the daemon starts anew."
                 )));
             }
         }

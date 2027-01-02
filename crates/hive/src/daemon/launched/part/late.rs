@@ -282,7 +282,7 @@ fn nothing_that_comes_late_of_a_process_touches_the_next_one() {
             said: None,
         }
     }
-    let acts: [(&str, Late); 14] = [
+    let acts: [(&str, Late); 15] = [
         ("the end that a follower told", |case, says| {
             assert_eq!(case.ender(says).end(&case.first, Some(0), at()), Ok(()));
         }),
@@ -298,6 +298,16 @@ fn nothing_that_comes_late_of_a_process_touches_the_next_one() {
         }),
         ("its stop", |case, says| {
             assert_eq!(case.ender(says).settles(&case.first, event()), Ok(()));
+        }),
+        ("its end by a rotation that was given up", |case, says| {
+            let act = Act {
+                record: Recorded { event: event() },
+                what: What::EndedLate(Box::new(case.first.clone())),
+                pending: None,
+            };
+            let session = act.what.session();
+            let tried = (case.worker(says)).stop(session, &act, &mut Queue::default());
+            assert!(matches!(tried, Tried::Done));
         }),
         ("the end of its rotation, taken back", |case, says| {
             let took = case.ender(says).takes_back(&case.first, event());
@@ -380,7 +390,12 @@ fn a_stop_that_waited_for_the_writer_touches_the_next_process_as_little() {
     comes(&case);
     let worker = case.worker(&Diagnostics::new().0);
     let session = case.first.kept.session;
-    let tried = worker.stop(session, event(), &mut Queue::default());
+    let stop = Act {
+        record: Recorded { event: event() },
+        what: What::Stop(session),
+        pending: None,
+    };
+    let tried = worker.stop(session, &stop, &mut Queue::default());
     assert!(matches!(tried, Tried::Done), "the stop is done");
     case.stands("a stop");
 

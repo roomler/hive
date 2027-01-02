@@ -1101,6 +1101,14 @@ pub(super) struct Running {
     clock: Arc<dyn Clock>,
 }
 
+impl Running {
+    /// Whether the process of Hive in the session `session` is over, where the part holds the session ([`is_gone`]).
+    pub(super) fn is_over(&self, session: &SessionId) -> bool {
+        let reach = (self.held.get(session)).map(|holding| Reach::new(holding.kept.reach.clone()));
+        reach.is_some_and(|reach| is_gone(&self.spawn, &reach))
+    }
+}
+
 /// Which of the processes that the part holds or held one is. Each gets its own as the part begins to hold it: at a launch,
 /// as Hive goes on with a session, and as the part starts over what an earlier daemon kept. None is given twice while the
 /// daemon runs.
@@ -1302,6 +1310,9 @@ pub(super) enum What {
     Cut(SessionId),
     /// No command: a rotation that was given up, of which the hub is still to be told ([`Pending::GivenUp`]).
     GivenUp(SessionId),
+    /// No command: this process of a session ended by a rotation that was given up, so the part holds it no more, as after a
+    /// stop.
+    EndedLate(Box<Holding>),
 }
 
 /// The session that a launch takes over from, which has to leave its folder first.
@@ -1356,6 +1367,7 @@ impl What {
     fn session(&self) -> SessionId {
         match self {
             Self::Launch(_, kept, _) => kept.session,
+            Self::EndedLate(of) => of.kept.session,
             Self::Prompt(session, ..)
             | Self::Interrupt(session)
             | Self::Answer(session, ..)
@@ -4761,10 +4773,12 @@ impl Worker {
                 tried
             }
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
-            What::Stop(_) => {
-                self.keeps_again(session, &act);
+            What::Stop(_) | What::EndedLate(_) => {
+                if matches!(act.what, What::Stop(_)) {
+                    self.keeps_again(session, &act);
+                }
                 let before = queue.ended;
-                let tried = self.stop(session, act.record.event, queue);
+                let tried = self.stop(session, &act, queue);
                 if queue.ended && !before {
                     // Only the stream is waited for from now on.
                     queue.again.pause = LOOK_FIRST;
@@ -4890,7 +4904,12 @@ impl Worker {
                     }
                 }
                 let tried = tried / 1000;
-                if stop.is_some() || matches!(act.what, What::NotBegun(_) | What::Cut(_)) {
+                if stop.is_some()
+                    || matches!(
+                        act.what,
+                        What::NotBegun(_) | What::Cut(_) | What::EndedLate(_)
+                    )
+                {
                     self.diagnostics.say(format!(
                         "{words}; it was tried for {tried} s, and is left to the next start of the daemon"
                     ));
@@ -5042,7 +5061,7 @@ impl Worker {
             What::Stop(_) => "the stop".into(),
             What::Launch(..) => "the launch".into(),
             // It is no command, and stays kept until its ends are recorded.
-            What::NotBegun(_) | What::Cut(_) | What::GivenUp(_) => return,
+            What::NotBegun(_) | What::Cut(_) | What::GivenUp(_) | What::EndedLate(_) => return,
         };
         self.diagnostics.say(format!(
             "launched: {what} of the session {session} is not sent: {why}"
@@ -6288,13 +6307,21 @@ impl Worker {
         });
     }
 
-    /// Stops the session `session`, as the event `by` records it, takes its stream to its end, and holds it no
-    /// more once that stop stands in the log as its end. `queue` says whether an earlier try stopped it. A session whose version the declaration does not test, as
+    /// Stops the session `session`, as the event of `act` records it, takes its stream to its end, and holds it no
+    /// more once that stop stands in the log as its end. The same lets go of one that ended by a rotation which was given up
+    /// ([`What::EndedLate`]): that end stands already, and what the person was told of it stays. `queue` says whether an earlier try stopped it. A session whose version the declaration does not test, as
     /// after an update of the harness, is ended through the spawn: its keeper ends its tree whatever
     /// the harness's version. What a keeper that is gone left of the tree is ended here ([`Worker::ends_left`]). A
     /// session that the part no longer holds was given to its end and
     /// forgotten, and nothing of it is left to stop.
-    fn stop(&self, session: SessionId, by: EventId, queue: &mut Queue) -> Tried {
+    fn stop(&self, session: SessionId, act: &Act, queue: &mut Queue) -> Tried {
+        let by = act.record.event;
+        // Another process may be in its place by now.
+        if let What::EndedLate(of) = &act.what
+            && self.shared.held_still(of).is_none()
+        {
+            return Tried::Done;
+        }
         let holding = match self.held(session) {
             Ok(Some(holding)) => holding,
             Ok(None) => return Tried::Done,
@@ -6391,7 +6418,13 @@ impl Worker {
         // A stop of the person after the rotation is what the end was meant to be, also where this thread does not have it
         // yet.
         let meant = stop_meant(&holding.folder).filter(|stop| self.kept(*stop) == Some(true));
-        if let Err(why) = self.ender.settles(&holding, meant.unwrap_or(by)) {
+        let stands = meant.is_none() && matches!(act.what, What::EndedLate(_));
+        let settled = if stands {
+            Ok(())
+        } else {
+            self.ender.settles(&holding, meant.unwrap_or(by))
+        };
+        if let Err(why) = settled {
             return Tried::Unanswered(format!(
                 "launched: the session {session} is stopped, and its end is not recorded yet: {why}"
             ));
@@ -6838,6 +6871,7 @@ impl Ender {
         if let Some(held) = held.filter(|_| code.is_none()) {
             self.clears_left(&held);
         }
+        self.lets_go_late(of, meant, stands);
         Ok(())
     }
 
@@ -6851,7 +6885,27 @@ impl Ender {
     fn end_of_given_up(&self, held: &Holding) -> Result<(), String> {
         let meant = self.meant(&held.folder);
         let stands = self.end_of(&held.kept, None, self.clock.now(), meant)?;
-        self.is_settled(&held.kept, meant, stands)
+        self.is_settled(&held.kept, meant, stands)?;
+        self.lets_go_late(held, meant, stands);
+        Ok(())
+    }
+
+    /// Has the thread of the session let the process of `of` go, where the end `stands` of it came by a rotation that was given up,
+    /// as `meant` says. The part holds each other session that ended by itself on, and the agent of this one could not go on
+    /// in a next session until the next start of the daemon.
+    fn lets_go_late(&self, of: &Holding, meant: Option<Meant>, stands: Option<Stands>) {
+        let (Some(Meant { by, .. }), Some(Stands { is_late: true, .. })) = (meant, stands) else {
+            return;
+        };
+        let running = self.shared.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = running.as_ref() {
+            running.hand(Act {
+                record: Recorded { event: by },
+                what: What::EndedLate(Box::new(of.clone())),
+                pending: None,
+            });
+        }
     }
 
     /// Tells the hub what the end `stands` of the session of `kept`, which was `meant` to be that, says of a stop that was

@@ -16,6 +16,7 @@ use super::*;
 
 mod ends;
 mod given_up;
+mod over;
 mod starts;
 
 /// The document that the next session starts from.
@@ -44,8 +45,11 @@ fn saw(daemon: &Daemon, session: SessionId) -> Saw {
 
 /// The rotation of the session `before` into one that starts from [`HANDOFF`], decided now.
 fn onward(daemon: &Daemon, before: Before) -> Rotating {
+    let named = (folder_of(&daemon.home, before.session)).map(|folder| id_in(&folder));
+    let not_kept = || ExternalId::from_reported("not-kept").expect("an id");
     Rotating {
         before,
+        named: named.unwrap_or_else(not_kept),
         project: ProjectId::new(at(), [6; RANDOM_BYTES]),
         role: None,
         ran: placed_here(),

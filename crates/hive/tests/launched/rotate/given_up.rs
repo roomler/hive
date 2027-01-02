@@ -207,6 +207,26 @@ impl Case {
         assert_eq!(stands(&self.daemon, self.of), Some(EndCause::Rotated {}));
     }
 
+    /// The part holds the session no more, and keeps nothing of it.
+    fn lets_go(&self) {
+        self.daemon.within("the session is let go", || {
+            self.part().held().is_empty() && !self.folder.join(KEPT).exists()
+        });
+    }
+
+    /// The next session did not begin, and the agent goes on from there in one more, which is given, or the words in which
+    /// that is refused.
+    fn goes_on(&self) -> Result<SessionId, String> {
+        let never = Before {
+            session: self.next,
+            end: Some(EndCause::Lost {}),
+            ..self.of
+        };
+        let onward = onward(&self.daemon, never);
+        let next = rotate(&self.daemon, self.part(), &self.kit, onward);
+        next.map_err(|answer| words_of(&answer))
+    }
+
     fn asks(&self, route: &str, body: &serde_json::Value) {
         let asked = self
             .daemon
@@ -305,13 +325,15 @@ fn a_rotation_that_came_too_late_ends_its_session_and_the_person_is_told_that_no
         if late == Late::Seen {
             case.tells(found);
             case.ended_as_rotated(times);
+            case.lets_go();
+            case.tells(found);
+            let over = case.told.over.lock().expect("the list").clone();
+            assert_eq!(over, [], "what the person was told stays");
             case.goes();
         }
         for _ in 0..2 {
             case.starts();
-            case.daemon.within("the session is let go", || {
-                case.part().held().is_empty() && !case.folder.join(KEPT).exists()
-            });
+            case.lets_go();
             case.tells(found);
             case.ended_as_rotated(times);
             case.goes();
@@ -323,6 +345,48 @@ fn a_rotation_that_came_too_late_ends_its_session_and_the_person_is_told_that_no
         );
         assert!(run_ends(&case.daemon).is_empty(), "{late:?}");
     }
+}
+
+/// The daemon that saw such an end holds the session no more, as after a stop, so the agent goes on in a next one without a
+/// new start of the daemon.
+#[test]
+fn the_agent_of_a_session_that_ended_too_late_goes_on_in_a_next_one() {
+    let case = Case::new(Goes::On, a_person(), None);
+    case.tells_that_it_runs();
+    let refused = case.goes_on().expect_err("its session goes on");
+    let goes_on = format!("goes on in the session {} already", case.of.session);
+    assert!(refused.contains(&goes_on), "{refused}");
+    case.comes_late();
+    case.lets_go();
+    let next = case.goes_on().unwrap_or_else(|why| panic!("{why}"));
+    case.daemon
+        .within("the next session begins", || case.part().held() == [next]);
+}
+
+/// A session that ended by itself long after that is held on, as each other one. Nobody is told that the agent goes on in it.
+#[test]
+fn a_session_whose_process_is_over_is_named_as_none_in_which_the_agent_goes_on() {
+    let clock = Arc::new(SimulatedClock::new(at()));
+    let case = Case::new(Goes::On, a_rule(), Some(&clock));
+    case.tells_that_it_runs();
+    case.daemon
+        .within("that is kept", || case.kept() == Some(true));
+    let (given_up, _) = case.given_up().expect("it is kept");
+    let past = given_up.checked_add(millis(ACT_MOST + 1)).expect("a time");
+    clock.advance(past.since(clock.now()).expect("it is to come"));
+    let own: Reach = serde_json::from_slice(&case.own).expect("the reach reads");
+    case.answers();
+    for process in [own.keeper, case.record.harness] {
+        kill(process);
+        assert!(gone_within(process), "the process runs on");
+    }
+    let before = case.of.session;
+    let over = format!("in the session {before} of this agent is over");
+    case.daemon.within("that is said", || {
+        clock.advance(millis(20));
+        case.goes_on().is_err_and(|why| why.contains(&over))
+    });
+    assert_eq!(case.part().held(), [before]);
 }
 
 /// A stop of the person after that is theirs. It is carried out, at the next start too, its end stands as theirs, and
@@ -386,7 +450,8 @@ fn a_rotation_is_not_given_up_once_the_person_stopped_its_session() {
     std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
     daemon.within("the session is let go", || part.held().is_empty());
     let told = told.of.lock().expect("the list").clone();
-    assert!(told.iter().all(|told| told.stop == stop), "{told:?}");
+    let of_it = told.iter().all(|told| told.stop == stop);
+    assert!(of_it, "{stop}: {told:?}, {}", daemon.diagnosed());
     assert_eq!(stands(&daemon, of), Some(EndCause::Stopped {}));
     let last = ends_of(&daemon, before).pop();
     assert_eq!(last, Some((EndCause::Stopped {}, Some(a_person()))));

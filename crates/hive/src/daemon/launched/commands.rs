@@ -940,7 +940,11 @@ impl Recording {
                 let session = folder.parent().unwrap_or(&folder);
                 keep_interrupt(session, id).ok().map(Ok)
             }
-            What::Answer(..) | What::NotBegun(_) | What::Cut(_) | What::GivenUp(_) => None,
+            What::Answer(..)
+            | What::NotBegun(_)
+            | What::Cut(_)
+            | What::GivenUp(_)
+            | What::EndedLate(_) => None,
         };
         let pending = match kept.transpose() {
             Ok(pending) => pending,
