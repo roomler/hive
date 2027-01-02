@@ -713,6 +713,20 @@ impl Tree {
         self.last.get(&session).is_some_and(Last::is_hives)
     }
 
+    /// Whether Hive goes on with the session once it ended: with one that Hive did not launch. One that it launched has a
+    /// budget and a role, which somebody has to ask for before another process starts on it, and nobody does so yet.
+    /// Whoever does changes this rule, and so all who ask it: the command, the views that offer it, and the look that
+    /// has a process of Hive leave a session that the person took into a terminal.
+    ///
+    /// The launch itself says it. The placement does so only where the router decided at the level `enforce`, and
+    /// otherwise a launch is placed as it was observed. A chosen placement with no launch beside it speaks against it
+    /// all the same: the log may have lost the launch.
+    pub fn goes_on_in_hive(&self, session: SessionId) -> bool {
+        let record = self.sessions.get(&session);
+        let is_observed = record.is_some_and(|record| record.placement.reason().is_none());
+        is_observed && !self.launched.contains_key(&session)
+    }
+
     /// What the starts and the ends of the session say of its processes (`last.rs`), or `None` of one that the person
     /// started and that neither ended nor was taken up again.
     pub fn processes(&self, session: SessionId) -> Option<&Last> {
