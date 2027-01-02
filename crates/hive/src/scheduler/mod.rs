@@ -46,6 +46,9 @@ pub mod started;
 /// What the jobs ask outside the process, each the seam of the block that does it. The daemon
 /// fills each when its block joins, and [`NotJoined`] answers each until then. Each ask is one
 /// that is safe to do again, since a firing whose batch a crash lost is run again.
+///
+/// None has an answer of its own here: a part that puts its seams over those of the others hands each ask
+/// on, and one that it forgot would take the work of another part away with no word.
 pub trait Seams: Send + Sync {
     /// Reads the limits of the accounts.
     fn limits(&self) -> Answer;
@@ -57,11 +60,8 @@ pub trait Seams: Send + Sync {
     fn analyse(&self) -> Answer;
     /// Rolls the steps of turns up into their summaries, through the keeper.
     fn roll_up(&self, turns: &[TurnId]) -> Answer;
-    /// Runs the pass of the optimizer and answers how many proposals it recorded. That is not
-    /// built where nothing else is said.
-    fn propose(&self) -> Answer {
-        Answer::NotBuilt
-    }
+    /// Runs the pass of the optimizer and answers how many proposals it recorded.
+    fn propose(&self) -> Answer;
 }
 
 /// The seams before any of their blocks has joined: each answers that it is not built, so each
@@ -87,6 +87,10 @@ impl Seams for NotJoined {
     }
 
     fn roll_up(&self, _turns: &[TurnId]) -> Answer {
+        Answer::NotBuilt
+    }
+
+    fn propose(&self) -> Answer {
         Answer::NotBuilt
     }
 }
