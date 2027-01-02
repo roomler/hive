@@ -90,6 +90,18 @@ test("every ticket of the plan is up to date against itself, however the tracker
   assert.deepEqual(boxes(trackingBody(p, { numberOf: () => 7, links: true })), []);
 });
 
+test("the ticket of a block says which acceptance it does not wait for, and by whose word", () => {
+  const p = loadPlan("ahead");
+  const says = (id) => ticketBody(p, p.byId[id], { numberOf: (x) => Number(x.slice(1)) }).split("\n").find((l) => l.startsWith("- **Not before**"));
+  assert.match(says("B43"), /^- \*\*Not before\*\* .*#7\b.* By a decision of the person of 2027-01-02 this block is built before the acceptance of phase 1\. Its phase is switched on no earlier for that\.$/);
+  // The wider word of B70 stands alone, and a block of phase 2 waits for no acceptance anyway.
+  assert.match(says("B70"), /It waits for the acceptance of no phase, by a decision of the person of 2026-12-25\.$/);
+  assert.match(says("B33"), /No block is built on a contract before the freeze\.$/);
+  assert.match(says("B53"), /#40\b.* A block is built once the phase two before its own is accepted\.$/);
+  const plan = trackingBody(p, { numberOf: (x) => Number(x.slice(1)) });
+  assert.match(plan, / The blocks of phase 3 are built from the contract freeze on, by a decision of the person of 2027-01-02, and the phase is switched on no earlier for that\. B70 and B71 wait for the acceptance of no phase, neither to be built nor to be used\./);
+});
+
 test("the relations are asked of the tracker: what is missing is made, and what the plan no longer has is taken away", () => {
   const p = loadPlan("ahead");
   const numberOf = (id) => 100 + Number(id.slice(1));

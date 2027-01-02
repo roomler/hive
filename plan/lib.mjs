@@ -115,7 +115,7 @@ export function load() {
   const accept = {};
   for (const b of blocks) if (b.accept) accept[b.phase] = b;
   for (const p of PHASES) if (p.n >= 1 && !accept[p.n]) problems.push(`phase ${p.n}: no acceptance block`);
-  problems.push(...laterProblems(blocks), ...postponedProblems(PHASES), ...noPhaseGateProblems(blocks));
+  problems.push(...laterProblems(blocks), ...postponedProblems(PHASES), ...noPhaseGateProblems(blocks), ...builtFromFreezeProblems(PHASES));
   for (const b of blocks) {
     b.depsOwn = [...b.deps];
     if (!b.accept) continue;
@@ -179,15 +179,22 @@ export function estimate(plan) {
 export const noPhaseGateProblems = (blocks) => blocks.filter((b) => b.noPhaseGate && (b.accept || b.phase < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(b.noPhaseGate)))
   .map((b) => `${b.id}: the mark noPhaseGate is the day of a decision, on a block that would wait for the acceptance of a phase`);
 
+// What is wrong with the marks of the phases that are built from the freeze on, as sentences. The mark
+// `builtFromFreeze` stands on the phase, in plan/rates.mjs, and holds the day on which the person said so. The
+// blocks of a phase before the third wait for no acceptance anyway.
+export const builtFromFreezeProblems = (phases) => phases.filter((ph) => ph.builtFromFreeze && (ph.n < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(ph.builtFromFreeze)))
+  .map((ph) => `phase ${ph.n}: the mark builtFromFreeze is the day of a decision, on a phase that would wait for the acceptance of another`);
+
 // The block that has to be done before a block of this phase may be built.
-// "ahead": a block may be built while the phase before its own is still being accepted, and no earlier. Decision D25.
-// "strict": a phase is built only when the one before it is accepted.
-// "free": a block is built as soon as what it starts after is merged. For comparison only.
-// A block with the mark `noPhaseGate` waits for the freeze alone in the order that was decided. The two orders
-// for comparison are computed without the exception.
+// "ahead": the order that was decided. A block may be built while the phase before its own is still being accepted,
+// and no earlier (decision D25), but for two marks: a block with `noPhaseGate`, and a block of a phase with
+// `builtFromFreeze`, wait for the freeze alone.
+// "gated": the same order without the mark of the phase. For comparison only.
+// "strict": a phase is built only when the one before it is accepted, without any exception. For comparison only.
 export function gateOf(plan, b, rule = "ahead") {
   if (b.accept || b.phase === 0) return null;
-  if (rule === "free" || (rule === "ahead" && b.noPhaseGate)) return plan.freeze.id;
+  if (rule !== "strict" && b.noPhaseGate) return plan.freeze.id;
+  if (rule === "ahead" && PHASES[b.phase].builtFromFreeze) return plan.freeze.id;
   const need = rule === "strict" ? b.phase - 1 : b.phase - 2;
   if (need >= 1) return plan.accept[need].id;
   return plan.freeze.id;
