@@ -33,6 +33,11 @@
 //! daemon says before it that it moves the store ([`moves`]), and that word stands until it reads its
 //! events. A command waits for a word that stands still as for one that moves.
 //!
+//! # A damaged store
+//!
+//! The opening makes a new file of a store that SQLite calls damaged (`hive_store::sqlite::anew`), which takes as long. It
+//! says so as it begins, and that word stands until the events are read.
+//!
 //! The word is a help to a person who waits, and no start fails for it: one that cannot be written
 //! or removed is passed over. It is not synced to the disk, as nobody reads it after a crash of the
 //! system.
@@ -72,6 +77,8 @@ pub enum Step {
     Opens,
     /// It opens a store of an older schema, and moves it to the schema of this build.
     Migrates,
+    /// It found the file of its store damaged, and makes a new one of what still reads.
+    Renews,
     /// It reads the events of the store into its projections.
     Reads {
         /// The events that it has read.
@@ -95,6 +102,9 @@ impl fmt::Display for Step {
             Self::Opens => f.write_str("it opens its store"),
             Self::Migrates => f.write_str(
                 "it moves its store to a newer schema, which can take minutes where the store is large",
+            ),
+            Self::Renews => f.write_str(
+                "its store is damaged, and it makes a new one of everything that still reads, which can take minutes where the store is large",
             ),
             Self::Reads { read, of } => write!(f, "it has read {read} of its {of} events"),
             Self::MakesAnew => f.write_str(
@@ -149,6 +159,7 @@ fn word_of(home: &Path, seen: impl FnOnce(u32) -> Seen) -> Option<Word> {
     let step = match value.get("step").and_then(Value::as_str) {
         Some("opens") => Step::Opens,
         Some("migrates") => Step::Migrates,
+        Some("renews") => Step::Renews,
         Some("reads") => match (number("read"), number("of")) {
             (Some(read), Some(of)) => Step::Reads { read, of },
             _ => Step::Other,
@@ -171,6 +182,7 @@ pub fn write_word(home: &Path, word: &Word) -> io::Result<()> {
     text["step"] = match word.step {
         Step::Opens => "opens",
         Step::Migrates => "migrates",
+        Step::Renews => "renews",
         Step::Reads { read, of } => {
             text["read"] = read.into();
             text["of"] = of.into();
@@ -392,6 +404,7 @@ mod tests {
         for step in [
             Step::Opens,
             Step::Migrates,
+            Step::Renews,
             Step::Reads { read: 3, of: 10 },
             Step::MakesAnew,
             Step::HoldsWhole,

@@ -542,8 +542,9 @@ use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
 use hive_store::ingest::places::Resolve;
 use hive_store::log::writer::{GROUP_MOST, Log, Running};
+use hive_store::sqlite::anew::{self, Kept as OldFile, Renewed};
 use hive_store::sqlite::local::Roots;
-use hive_store::sqlite::{OpenError, Opened, SqliteStore};
+use hive_store::sqlite::{Left, OpenError, Opened, SqliteStore};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -573,7 +574,7 @@ use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::launching::OfThisHome;
 use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
-use super::logs::{Rotating, Rotation, Stamped, says};
+use super::logs::{Rotating, Rotation, Stamped, say_anywhere, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
 use super::paths::{Own, STEER_OFF};
@@ -920,14 +921,18 @@ fn start_from(
     if starting::moves(&config.home) {
         begun.starting().says(Step::Migrates);
     }
-    let opened = SqliteStore::open(
+    let opened = SqliteStore::open_telling(
         &config.home,
         made()?,
         &Roots::of_this_process(),
         crate::cli::db::pause(),
+        &|| begun.starting().says(Step::Renews),
     )
     .map_err(|error| not_opened(&config.home, error))?;
-    for line in opened_lines(&opened) {
+    for line in unsaid_lines(&config.home, &opened)
+        .into_iter()
+        .chain(opened_lines(&opened))
+    {
         diagnostics.say(line);
     }
     let damaged = opened.store.damaged_rows();
@@ -1424,11 +1429,18 @@ fn not_opened(home: &Path, error: OpenError) -> io::Error {
     }
 }
 
-/// What a start says of the opening of its store, each once: the migrations that ran, the check
+/// What a start says of the opening of its store, each once: the new file that it made of a damaged
+/// one, the migrations that ran, the check
 /// that ran because the last writer did not stop cleanly, and what it read again for a build before
 /// that read other kinds. An opening that did none of them says nothing.
 fn opened_lines(opened: &Opened) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(renewed) = &opened.renewed {
+        lines.push(renewed_line(renewed));
+    }
+    if let Some(left) = &opened.left {
+        lines.push(left_line(left));
+    }
     if let Some(migrated) = &opened.migrated {
         lines.push(format!(
             "hive daemon: the store moved from schema {} to schema {}, and keeps the file before in {}",
@@ -1437,7 +1449,9 @@ fn opened_lines(opened: &Opened) -> Vec<String> {
             migrated.copy.display()
         ));
     }
-    if let Some(checked) = &opened.checked {
+    // A new file is checked whatever the stop was.
+    let was_closed = opened.renewed.as_ref().is_some_and(|of| of.was_closed);
+    if let Some(checked) = opened.checked.as_ref().filter(|_| !was_closed) {
         let found = if checked.problems.is_empty() {
             "nothing is wrong".to_owned()
         } else {
@@ -1456,6 +1470,165 @@ fn opened_lines(opened: &Opened) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// What a start says of the new files of starts before it that no log of the home names. A daemon that ends between the last move
+/// of a new file and its line in the log never said that there is one, and the old file is all that tells of it then.
+fn unsaid_lines(home: &Path, opened: &Opened) -> Vec<String> {
+    let made = opened.renewed.as_ref().map(|renewed| &renewed.kept);
+    let Ok(kept) = anew::kept(home) else {
+        return Vec::new();
+    };
+    let is_said = |kept: &OldFile| {
+        let name = kept.file.file_name().unwrap_or_default();
+        say_anywhere(home, &name.to_string_lossy())
+    };
+    (kept.iter())
+        .filter(|kept| Some(*kept) != made && !is_said(kept))
+        .map(unsaid_line)
+        .collect()
+}
+
+/// What is known of a new file that an earlier start made of a damaged store: what the name of the old one says.
+fn unsaid_line(kept: &OldFile) -> String {
+    let lost = match kept.lost {
+        0 => "No event is known to be lost with it".to_owned(),
+        lost => format!(
+            "At least {} could not be read any more, and `hive db check` names what is left",
+            events(lost)
+        ),
+    };
+    format!(
+        "hive daemon: the file of the store was damaged, and Hive made a new one of everything that still read, at {}. No log of this home says so, as where the daemon ended before it did or ran in a terminal. {lost}. {}",
+        kept.at,
+        where_it_is(kept, false)
+    )
+}
+
+/// A number of events.
+fn events(count: u64) -> String {
+    match count {
+        1 => "1 event".to_owned(),
+        count => format!("{count} events"),
+    }
+}
+
+/// Where the old file of a damaged store is, with its journal, and what the person may do with it. It may go where the new file is known
+/// to have all that the old one gave.
+fn where_it_is(kept: &OldFile, has_all: bool) -> String {
+    let journal = kept.journal();
+    let (them, both) = match journal {
+        None => ("it", "it"),
+        Some(_) => ("them", "both"),
+    };
+    let journal = journal.map_or_else(String::new, |journal| {
+        format!(", and its journal as {}", journal.display())
+    });
+    let goes = match has_all {
+        true => format!(": you may delete {both}"),
+        false => format!(
+            ". A part of what the new one lacks may still be found there, so keep {both} until you know that you need none of it"
+        ),
+    };
+    format!(
+        "The damaged file is kept as {}{journal}. Hive does not use {them} any more and never removes {them}{goes}",
+        kept.file.display()
+    )
+}
+
+/// What SQLite finds wrong with a file, in brackets, by its first line.
+fn found(problems: &[String]) -> String {
+    match problems {
+        [] => String::new(),
+        [one] => format!(" ({one})"),
+        [first, rest @ ..] => format!(" ({first}; and {} more)", rest.len()),
+    }
+}
+
+/// What a start says of a damaged store of which it makes no new file, and with which it goes on. The next one tries again where the reason is
+/// one of the moment.
+fn left_line(left: &Left) -> String {
+    let again = if left.for_now {
+        " The next start tries again."
+    } else {
+        ""
+    };
+    format!(
+        "hive daemon: the file of the store is damaged{}, and Hive made no new one of it: {}.{again} It goes on with the file as it is, and ends where it needs a page that does not read. What it writes there can be lost too. `hive db check` names what is lost by now",
+        found(&left.problems),
+        left.why
+    )
+}
+
+/// What a start says of the new file that it made of a damaged store. Where its last writer did not close that one, the last events may be
+/// missing, and nothing in the file says so. Where a part of a table is lost as well, more events may be lost than are known.
+fn renewed_line(renewed: &Renewed) -> String {
+    let lost = renewed.kept.lost;
+    let what = match (lost, renewed.held.saturating_sub(lost)) {
+        (0, held) if renewed.may_lack_more() => format!(
+            "It holds {}. A page of the log did not read, and no event is known to be missing with it",
+            events(held)
+        ),
+        (0, held) if renewed.cut + renewed.unended > 0 || renewed.ends_open => {
+            format!("It holds {}", events(held))
+        }
+        (0, held) => format!("It holds every event that the damaged file names, {held} in all"),
+        (lost, held) => format!(
+            "It holds {}, and {}{} could not be read any more. `hive db check` names what is left",
+            events(held),
+            if renewed.tables.is_empty() {
+                ""
+            } else {
+                "at least "
+            },
+            events(lost)
+        ),
+    };
+    let unseen = if renewed.was_closed {
+        ""
+    } else {
+        " The last ones before the stop may be missing, and nothing would name them."
+    };
+    let beside = match &renewed.tables[..] {
+        [] => String::new(),
+        tables => format!(
+            " A part of these tables of the store is lost: {}.",
+            tables.join(", ")
+        ),
+    };
+    let cut = match renewed.cut {
+        0 => String::new(),
+        cut => format!(
+            " A part of its journal does not hold, and a commit may have been cut there. Whether it ended nobody can tell, so {} of it at the most count as no loss. No other event gets such a number.",
+            events(cut)
+        ),
+    };
+    let unended = match renewed.unended {
+        0 => String::new(),
+        unended => format!(
+            " Its journal ends in a commit without its end, of {} at the most, as a loss of power leaves one. The new file has none of them. Whoever wrote them may have been told that they were taken, as a hook is before its event is on the disk. They count as no loss, and the next events get their numbers.",
+            events(unended)
+        ),
+    };
+    // Where changes are named there, the words before say so.
+    let open = if renewed.ends_open && renewed.cut + renewed.unended == 0 {
+        " A part of its journal is of no commit that ended, or does not hold, and nobody can tell which events were in it."
+    } else {
+        ""
+    };
+    let found = found(&renewed.problems);
+    let changed = match renewed.changed {
+        0 => String::new(),
+        1 => " 1 event has another text than the one that came, and `hive db check` names it."
+            .to_owned(),
+        many => format!(
+            " {many} events have another text than the one that came, and `hive db check` names them."
+        ),
+    };
+    format!(
+        "hive daemon: the file of the store was damaged{found}, and Hive made a new one of everything that still read. {what}.{unseen}{cut}{unended}{open}{changed}{beside} {}",
+        where_it_is(&renewed.kept, renewed.has_all())
+    )
 }
 
 /// The pause of a start between two looks at a lock that it finds held.
@@ -7126,6 +7299,7 @@ mod tests {
     mod once;
     mod reads;
     mod reindexed;
+    mod renewed;
     mod scans;
     mod shut;
     mod steer_off;
