@@ -308,6 +308,11 @@ test("a surface that the night recorded and no base holds is a change, so a nigh
   const none = compareNight(root, testedOf("2.1.332 fixtures\n2.1.346 fixtures\n2.1.347 fixtures\n"), folder);
   assert.deepEqual(none.bases, { hooks: null, "status-line": null, transcript: null, telemetry: null });
   assert.deepEqual(none.changes.map((change) => [change.change, change.surface]), ["hooks", "status-line", "transcript", "telemetry"].map((surface) => ["no base", surface]));
+  // The same runs in the layout are a base, so the scratch checkout above is one that could have had one.
+  const other = scratch(t, "base");
+  for (const at of FOLDERS) written(path.join(other, ...at.split("/"), "release-2.1.346", "a-run"), night());
+  const some = compareNight(other, testedOf("2.1.332 fixtures\n2.1.346 fixtures\n2.1.347 fixtures\n"), folder);
+  assert.deepEqual(some.bases, { hooks: "2.1.346", "status-line": "2.1.346", transcript: "2.1.346", telemetry: "2.1.346" });
 });
 
 test("a night that lacks a surface of the base, or a point that the canary's script calls, is a change where the base holds no run of the canary", (t) => {
@@ -349,21 +354,12 @@ test("every fixture of the adapter in this checkout reads into shapes, and has n
   }
 });
 
-// The surfaces that no tested release of the adapter has recorded in the layout of the canary,
-// `<folder>/release-<v>/<run>/`, each with what it waits for. A night reports each as a change
-// `no base` until a fixture gives it one, which takes the surface off this list.
-const NO_BASE_YET = {
-  transcript: "the one fixture of a transcript, of release 2.1.332, lies in transcripts/first-session, outside the layout",
-  telemetry: "the adapter holds no fixture of telemetry",
-};
-
-test("every surface but those that wait for a fixture has a base among the fixtures of the tested releases, and the base has no diff against itself", (t) => {
+test("every surface has a base among the fixtures of the tested releases, and the base has no diff against itself", (t) => {
   const file = path.join(checkout, TESTED_FILE);
   if (!fs.existsSync(file)) return t.skip("the tested file of the adapter is B12's, and lands in its name");
   const lines = testedOf(fs.readFileSync(file, "utf8"));
   const bases = basesOf(checkout, lines);
   for (const [surface, base] of bases) {
-    if (base === null && Object.hasOwn(NO_BASE_YET, surface)) continue;
     assert.ok(base !== null, `no tested release holds fixtures of ${surface} in the layout <folder>/release-<v>/<run>/, so a night's ${surface} has no base`);
     // Each run of the base reads as a part of the whole, and the run of the canary as all of it.
     for (const run of base.runs) {
