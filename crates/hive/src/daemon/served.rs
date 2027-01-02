@@ -247,6 +247,7 @@ use super::inbox::serve::Shown;
 use super::inbox::unbriefed::NotBriefed;
 use super::inbox::uninterrupted::NotInterrupted;
 use super::inbox::unresumed::NotResumed;
+use super::inbox::unrotated::{GivenBack, NotRotated};
 use super::inbox::unstopped::{NotStopped, Still};
 use super::live::OwnReader;
 use super::parts::Serve;
@@ -1190,6 +1191,19 @@ pub trait Write: Send + Sync {
         Ok(())
     }
 
+    /// Says that a rotation of the person was let go after its command was answered (`inbox/unrotated.rs`), and the person
+    /// has an item about it, with the words that they gave for the next session. A writer that serves no hub keeps nothing
+    /// and says so, since whoever asks drops the words behind it. It gives whether the item has them.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept, that nobody can say now what the words hold, and that steer is off, while which no item
+    /// is raised.
+    fn not_rotated(&self, told: NotRotated) -> Result<GivenBack, NotWritten> {
+        let _ = told;
+        Err(NotWritten::Lost)
+    }
+
     /// Takes away each item about an interrupt of `session`, a session of `agent`, that waits, once `cause` records a
     /// later one that reached it. A writer that serves no hub keeps nothing.
     ///
@@ -1604,6 +1618,14 @@ where
         let tell = |hub: &mut Hub<S>| hub.not_resumed(told);
         let waiting = with_the_turn(&self.0, |_| false, tell)?;
         with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)
+    }
+
+    fn not_rotated(&self, told: NotRotated) -> Result<GivenBack, NotWritten> {
+        let tell = |hub: &mut Hub<S>| hub.not_rotated(told);
+        let (waiting, has) = with_the_turn(&self.0, |_| false, tell)?;
+        with_the_log_followed(&self.0, waiting.kept_now(), Hub::written)?;
+        let has = *has.lock().unwrap_or_else(PoisonError::into_inner);
+        has.ok_or(NotWritten::Lost)
     }
 
     fn interrupt_over(

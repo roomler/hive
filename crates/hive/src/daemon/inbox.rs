@@ -155,7 +155,7 @@ use hive_orch::inbox::rules::Spelled;
 use hive_orch::inbox::source::{
     Id, PERMISSION_OPTIONS, QUESTION_OPTIONS, Question, Raise, SECRET_OPTIONS, permissions, secrets,
 };
-use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
+use hive_store::contract::{BlobError, Blobs, NotPassed, Passed, Sanitizer};
 use hive_store::projections::tree::Tree;
 
 use self::held::{Hold, Holds};
@@ -189,6 +189,8 @@ pub enum Unwritten {
     Item(NeedsError),
     /// An event that the inbox composed breaks a rule of its kind.
     Event(EventError),
+    /// The sanitizer could not check words that stand nowhere else ([`Words::checked`]).
+    Unchecked,
 }
 
 impl std::fmt::Display for Unwritten {
@@ -198,6 +200,9 @@ impl std::fmt::Display for Unwritten {
             Self::Body(error) => write!(f, "the store did not take a body of the inbox: {error}"),
             Self::Item(error) => write!(f, "an item of the inbox breaks its rules: {error:?}"),
             Self::Event(error) => write!(f, "an event of the inbox breaks its kind: {error:?}"),
+            Self::Unchecked => {
+                f.write_str("nobody can say now what the words hold that no store may")
+            }
         }
     }
 }
@@ -219,6 +224,16 @@ impl Words {
     /// The words, as the sanitizer judged them: held where it passed them, dropped where not.
     pub fn of(sanitizer: &dyn Sanitizer, words: &str) -> Self {
         Passed::through(sanitizer, words.as_bytes().to_vec()).map_or(Self::Withheld, Self::Passed)
+    }
+
+    /// The same, for words that whoever gives them drops once an item has them. Where the sanitizer cannot check them now,
+    /// as with a vault that is closed, they are given again later and nothing is written of them.
+    pub fn checked(sanitizer: &dyn Sanitizer, words: &str) -> Result<Self, Unwritten> {
+        match Passed::through(sanitizer, words.as_bytes().to_vec()) {
+            Ok(passed) => Ok(Self::Passed(passed)),
+            Err(NotPassed::Held) => Ok(Self::Withheld),
+            Err(NotPassed::Unchecked) => Err(Unwritten::Unchecked),
+        }
     }
 
     /// Whether the sanitizer passed `words` as they are, and masked nothing in them.
@@ -1469,6 +1484,7 @@ pub mod serve;
 pub mod unbriefed;
 pub mod uninterrupted;
 pub mod unresumed;
+pub mod unrotated;
 pub mod unstopped;
 
 #[cfg(test)]

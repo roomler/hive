@@ -33,8 +33,13 @@ impl Case {
 
     /// The same before the person stops the session.
     fn not_stopped(on: bool) -> Self {
+        Self::guarded(on, Arc::new(Clean))
+    }
+
+    /// The same, where `sanitizer` says what the store may hold.
+    fn guarded(on: bool, sanitizer: Arc<dyn Sanitizer>) -> Self {
         let adapter = Arc::new(ClaudeCode::observing());
-        let (mut hubbed, clock) = hubbed_of(adapter, on, Some(Arc::new(Clean)));
+        let (mut hubbed, clock) = hubbed_of(adapter, on, Some(sanitizer));
         post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
         post(&mut hubbed, 1, 2, "UserPromptSubmit", r#","prompt":"Go.""#);
         let started = of_kind(&hubbed, "session.started").remove(0);
@@ -819,3 +824,4 @@ fn a_session_whose_stop_failed_is_held_by_its_rules_and_asks_the_person_all_the_
 mod unbriefed;
 mod uninterrupted;
 mod unresumed;
+mod unrotated;

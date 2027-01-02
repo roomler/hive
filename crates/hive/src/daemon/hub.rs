@@ -306,6 +306,7 @@ use super::inbox::serve::{CONFIRMS, Shown};
 use super::inbox::unbriefed::{self, NotBriefed};
 use super::inbox::uninterrupted::{self, NotInterrupted};
 use super::inbox::unresumed::{self, NotResumed};
+use super::inbox::unrotated::{self, NotRotated};
 use super::inbox::unstopped::{self, NotStopped, Still};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -1435,6 +1436,9 @@ pub type Gave = Arc<Mutex<Option<Observed>>>;
 
 /// What the job of [`Hub::gives_still`] found of an answer.
 pub type GivesStill = Arc<Mutex<Option<bool>>>;
+
+/// What the person has of a rotation that was let go, once the job of [`Hub::not_rotated`] is kept.
+pub type HasOfRotation = Arc<Mutex<Option<unrotated::GivenBack>>>;
 
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
 /// not, with what goes with it.
@@ -9284,6 +9288,33 @@ where
             move |_| raises,
             move |(_, inbox), blobs, around| unresumed::told(told, inbox, blobs, around),
         )
+    }
+
+    /// Writes that a rotation of the person was let go after its command was answered (`inbox/unrotated.rs`). It gives the
+    /// wait for the job, which [`Hub::written`] takes back, and what the person has once it is kept.
+    ///
+    /// # Errors
+    ///
+    /// Where the writer takes no job, and while steer is off, so that whoever holds the words of the person keeps them.
+    pub fn not_rotated(
+        &mut self,
+        told: NotRotated,
+    ) -> Result<(Waiting, HasOfRotation), NotWritten> {
+        if !self.door.steer {
+            return Err(NotWritten::Store(StoreError::new(WentOff)));
+        }
+        let has = HasOfRotation::default();
+        let says = Arc::clone(&has);
+        let waiting = self.on_a_stop(
+            (told.session, told.agent),
+            |_| true,
+            move |(_, inbox), blobs, around| {
+                let (events, had) = unrotated::told(&told, inbox, blobs, around)?;
+                *lock(&says) = Some(had);
+                Ok(events)
+            },
+        )?;
+        Ok((waiting, has))
     }
 
     /// Runs `makes` in a job of the writer, by the ends of the session, given with its agent, and the inbox as the
