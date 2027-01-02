@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { STEER_LOST, STEER_OFF, STEER_UNKNOWN, STEER_WHY, STEPS, UNPLACED, homeFiles, linesOf, notRun, unready } from "./launched.mjs";
-import { main, named } from "./main.mjs";
+import { main, named, within } from "./main.mjs";
 import { startOf } from "./fixtures/stand-in/start.mjs";
 import { TESTED_FILE, testedOf } from "./release.mjs";
 import { FINDINGS, LAUNCHED_FILE, MARKERS, artifactOf, launchedArtifactOf, launchedStep, launchedTicketsOf, reportStep } from "./report.mjs";
@@ -21,6 +21,11 @@ const release = testedOf(fs.readFileSync(path.join(checkout, TESTED_FILE), "utf8
 const system = { linux: "linux", darwin: "macos", win32: "windows" }[/** @type {"linux"} */ (process.platform)];
 /** What no file that leaves the job and no line of its log may hold: a word that the stand-in prints. */
 const PRIVATE = "a_private_word";
+/**
+ * The bound of each wait for what a good run brings, wide, since a good run does not wait for it. A runner may be slow: the first
+ * PowerShell of one took 18 s to start, and the stand-in of Hive answers nothing while it asks it for the start of a process.
+ */
+const WIDE = 300_000;
 
 const scratch = (/** @type {import("node:test").TestContext} */ t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "canary-launched-"));
@@ -44,7 +49,7 @@ const alive = (/** @type {{ id: number, start: string }} */ one) => {
  * With `linked` the temporary folder of the run is a link to the one in which the bench lies.
  * @param {import("node:test").TestContext} t
  * @param {Record<string, string>} given
- * @param {{ env?: Record<string, string>, install?: (root: string) => void, bounds?: Partial<typeof import("./launched.mjs").BOUNDS>, ends?: import("./main.mjs").Ends, settle?: number, linked?: boolean }} [how]
+ * @param {{ env?: Record<string, string>, install?: (root: string) => void, bounds?: Partial<typeof import("./launched.mjs").BOUNDS>, ends?: import("./main.mjs").Ends, settle?: () => Promise<unknown>, linked?: boolean }} [how] `settle` is waited for before the processes are looked at
  */
 async function night(t, given, how = {}) {
   const real = scratch(t);
@@ -75,8 +80,8 @@ async function night(t, given, how = {}) {
       fetch: /** @type {typeof fetch} */ (async () => assert.fail("the launched steps ask no network")),
       root: checkout,
       given: { STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_SAY: path.join(here, "fixtures", "README.txt"), ...given },
-      bounds: how.bounds,
-      ends: how.ends,
+      bounds: { turn: WIDE, running: WIDE, record: WIDE, figure: WIDE, interrupt: WIDE, stop: WIDE, ...how.bounds },
+      ends: { ask: WIDE, ...how.ends },
       programs: {
         hive: { program: process.execPath, args: [path.join(here, "fixtures", "stand-in", "hive.mjs")] },
         look: { exists: (p) => [temporary, real].some((at) => !path.relative(at, p).startsWith("..")) && fs.existsSync(p), real: (p) => fs.realpathSync.native(p) },
@@ -91,7 +96,7 @@ async function night(t, given, how = {}) {
     ours = started();
   }
   const out = path.join(root, "out");
-  if (how.settle) await new Promise((done) => setTimeout(done, how.settle));
+  await how.settle?.();
   const calls = logged();
   const left = ours.filter(alive).map(({ id }) => id);
   assert.deepEqual(calls.filter((call) => call.serves && left.includes(call.pid)), [], "no daemon is left");
@@ -177,8 +182,9 @@ test("the canary ends no process that Hive's record does not name by its id and 
   assert.equal(fs.readFileSync(path.join(stranger.root, "hive", ...project.path.split("/")), "utf8"), project.text, "the project names its folder by no link, or Hive gives it no key");
 });
 
+// The steps wait out their bounds here, since no process is the one that the record names, and the turn has to end within its own.
 test("the canary ends neither the keeper nor the harness where Hive's record names their ids with the starts of other processes, as where the system gave the ids again", async (t) => {
-  const again = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_FAULTS: "wrong-start,process-stays" }, { bounds: { stop: 3_000, turn: 5_000, interrupt: 5_000 } });
+  const again = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_FAULTS: "wrong-start,process-stays" }, { bounds: { stop: 3_000, turn: 20_000, interrupt: 5_000 } });
   assert.deepEqual(again.left, again.pids, "both run on");
   assert.deepEqual([again.found.steps[0].why, again.found.left, again.found.others], ["the keeper or the harness of the session does not run", 0, [again.pids[1]]]);
 });
@@ -226,15 +232,26 @@ test("what fails before a launch is a finding in the canary's own words, and the
 });
 
 test("a daemon that does not end changes nothing of what the steps found, and is ended by force", async (t) => {
-  const deaf = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_DAEMON_DEAF: "1" }, { ends: { daemon: { asked: 500, forced: 10_000 } } });
+  const deaf = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_DAEMON_DEAF: "1" }, { ends: { daemon: { asked: 500, forced: WIDE } } });
   assert.deepEqual([deaf.code, deaf.found.steps.map((/** @type {any} */ step) => step.ok)], [0, [true, true, true, true, true]], deaf.printed);
 });
 
 test("a daemon that outlives its end by force is let go, and changes nothing of what the steps found", async (t) => {
-  let asked = 0;
-  // The daemon that launched outlives its end by force, as the canary sees it: it is let go, and ends then.
-  const force = (/** @type {import("node:child_process").ChildProcess} */ child) => void (asked++ === 0 ? child.kill("SIGKILL") : setTimeout(() => child.kill("SIGKILL"), 1_500));
-  const stays = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_DAEMON_DEAF: "1" }, { ends: { daemon: { asked: 500, forced: 500 }, force }, settle: 3_000 });
+  /** The daemons that the canary ended by force, and the end of each. @type {Promise<unknown>[]} */
+  const ended = [];
+  // The first ends at once. The one that launched outlives its end by force, as the canary sees it: it is let go, and ends then.
+  const force = (/** @type {import("node:child_process").ChildProcess} */ child) => {
+    ended.push(new Promise((done) => child.once("exit", done)));
+    if (ended.length === 1) child.kill("SIGKILL");
+    else setTimeout(() => child.kill("SIGKILL"), 1_500);
+  };
+  const daemon = {
+    asked: 500,
+    get forced() {
+      return ended.length === 1 ? WIDE : 500;
+    },
+  };
+  const stays = await night(t, { STAND_IN_HIVE_STEER: "on", STAND_IN_HIVE_DAEMON_DEAF: "1" }, { ends: { daemon, force }, settle: () => within(Promise.all(ended), WIDE) });
   assert.deepEqual([stays.code, stays.found.steps.map((/** @type {any} */ step) => step.ok)], [0, [true, true, true, true, true]]);
   assert.match(stays.printed, /^Hive's daemon did not end, and is let go$/m);
 });
