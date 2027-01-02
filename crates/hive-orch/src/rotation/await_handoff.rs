@@ -126,8 +126,23 @@ impl fmt::Display for LetGo {
     }
 }
 
-/// What an agent writes under a heading that has nothing, as the question asks it to.
-const NONE: &str = "None.";
+/// Whether an agent wrote this under a heading that has nothing. The question asks for `None.`
+fn is_none(text: &str) -> bool {
+    let word = text.trim();
+    word.strip_suffix('.')
+        .unwrap_or(word)
+        .eq_ignore_ascii_case("none")
+}
+
+/// What the agent wrote of its work, or `None` where it wrote no handoff. One that has nothing under any heading says
+/// nothing, so it is none.
+fn written(words: &str) -> Option<Sections> {
+    let sections = answer(words)?;
+    let mut texts = Section::ALL
+        .into_iter()
+        .filter_map(|section| sections.get(section));
+    texts.any(|text| !is_none(text)).then_some(sections)
+}
 
 /// The document that comes of what was heard, or why none does. `pack` builds the pack of the session, and
 /// is called only where it is needed. Work has a goal, so an agent that writes that it has none left that
@@ -142,7 +157,7 @@ pub fn settle(
     pack: impl FnOnce() -> Sections,
 ) -> Result<Document, LetGo> {
     let written = match heard {
-        Heard::Words(words) => answer(words.as_str()),
+        Heard::Words(words) => written(words.as_str()),
         Heard::Failed | Heard::Interrupted | Heard::Runs if wanted == For::Person => None,
         Heard::Ended(cause) if cause.is_loss() => None,
         Heard::Failed => return Err(LetGo::Failed),
@@ -153,7 +168,7 @@ pub fn settle(
     };
     match (written, wanted) {
         (Some(mut sections), _) => {
-            if sections.get(Section::Goal).map(str::trim) == Some(NONE) {
+            if sections.get(Section::Goal).is_some_and(is_none) {
                 sections.set(Section::Goal, "");
             }
             let complete = sections.missing().is_empty();

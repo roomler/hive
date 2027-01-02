@@ -15,9 +15,15 @@
 //!   one of them it holds the session, whatever the word says. So does the call of a tool that may leave one
 //!   ([`Held::Left`]), until the process is gone, since the count is not known to hold it either.
 //! - **A second process on the same session**, as where a person takes it up in a terminal beside the one that Hive
-//!   started. The word is that of one process and says nothing of the other.
-//! - **A worker that the run tree holds as one that goes on**, and a question that waits in the inbox. The answer has to
-//!   reach the session that asked, whatever it did since.
+//!   started. The word is that of one process and says nothing of the other. One hook that tells of a session that the
+//!   log did not know gives a start and a return of one time: that is one process. One that ended with no word of it
+//!   counts on, as where its window was closed.
+//! - **A worker that the run tree holds as one that goes on**, where it began behind the last end of a turn. No hook
+//!   tells of a worker that an interrupt ended. What the harness says now holds each worker, also one that another
+//!   worker began, so one from before that end is over once the harness says that the session rests. It is over as well
+//!   where the harness counted no worker at that end, which is what the log has of a session that Hive only observes:
+//!   there a worker that an interrupt ended counts until the next turn finishes.
+//! - **A question that waits in the inbox.** The answer has to reach the session that asked, whatever it did since.
 //! - **An event that this build cannot read**, where it is of the session itself, of a turn or of a call of a tool.
 //!
 //! **The two orders of the log.** An event has its place in the log and its time, and the two can differ: a hook that
@@ -25,11 +31,11 @@
 //!
 //! | What | Goes by | What the other order would say |
 //! |---|---|---|
-//! | the last turn | both: the one that the log knew last and the one whose work has the last time. Each has to have an end that counted none | by its place alone the count of a turn that came late stands for the last one, and by its time alone that of a turn from before the clock was set back |
+//! | the last turn | both: each turn that no other one follows by its place and by the time of its work at once. Each of them has to have an end that counted none | by its place alone the count of a turn that came late stands for the last one, and by its time alone that of a turn from before the clock was set back |
 //! | the last end of a turn | its time. Where one comes later with an earlier time, or with the same, both have to have counted nothing | by its place alone a hook that came late hides what the last end counted |
 //! | work behind the end of its turn | its time, and both at one and the same time | by its place a hook that came late takes the word of the end back |
 //! | a start and an end of a process | their places. An end that has a time from before the last start came late and ends nothing | by their times alone a second process hides once the clock was set back |
-//! | a worker that began before the process did | its time | the tree holds no place of it |
+//! | a worker that began before the process did, or before the last end of a turn | its time. One that the clock leaves between the end of a process and the start of the next counts as one of the next | the tree holds no place of it |
 //!
 //! Where the two leave a doubt the session is held. Once the clock was set back that can last until it has caught up.
 //!
@@ -51,10 +57,14 @@
 //! the harness reports, and that leaves out the wait for a yes and for the hooks before it. Without a report the time
 //! since the agent made the call counts.
 //!
-//! [`Life`] holds no time of a look, so whoever looks again may keep it and give it what the log took since.
+//! [`Life`] holds no time of a look, so whoever looks again may keep it and give it what the log took since. An event
+//! that came again can leave it holding a session that a new one finds free. Nothing here hears that an event left the
+//! session ([`Entry::Left`](hive_store::contract::Entry::Left)) or that the log lost some: that is for whoever reads the
+//! log to see.
 //!
 //! Where one of them does not hold, [`Held`] says which, in words.
 
+use core::cmp::Reverse;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -245,6 +255,8 @@ fn workers(tree: &Tree, run: RunId, session: SessionId) -> Vec<Timestamp> {
 /// What the log says of one turn.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Turn {
+    /// How many turns of the session the log knew before it.
+    before: usize,
     /// The last time that an event of it has.
     last: Timestamp,
     /// Its end, or `None` where it has none or went on after it.
@@ -265,9 +277,7 @@ struct End {
 pub struct Life {
     /// The agent of the session, the first that the log names.
     agent: Option<AgentId>,
-    /// Its turns, and the one that the log knew last.
     turns: BTreeMap<TurnId, Turn>,
-    newest: Option<TurnId>,
     /// Every time at which a turn of it ended.
     ends: BTreeSet<Timestamp>,
     /// The starts and the ends of its processes that were taken. One can come again at a new place, and is the same one.
@@ -275,6 +285,8 @@ pub struct Life {
     /// How many processes of the harness have it, and when the last of them began.
     processes: usize,
     began: Option<Timestamp>,
+    /// When the last process began that the log has a start of, until no process is left.
+    started: Option<Timestamp>,
     /// When the last of its processes ended that left none behind.
     over: Option<Timestamp>,
     /// Whether an event of it does not read that may be of one of these.
@@ -383,9 +395,14 @@ impl Life {
                     self.leaves(at);
                 }
             }
-            Data::SessionStarted(_) | Data::SessionResumed(_) => {
+            // One hook told of both, where the log did not know the session.
+            Data::SessionResumed(_) if self.started == Some(at) => {}
+            start @ (Data::SessionStarted(_) | Data::SessionResumed(_)) => {
                 self.processes += 1;
                 self.began = Some(at);
+                if matches!(start, Data::SessionStarted(_)) {
+                    self.started = Some(at);
+                }
             }
             Data::SessionEnded(end) if is_gone(end.cause) && Some(at) >= self.began => {
                 self.processes = self.processes.saturating_sub(1);
@@ -425,6 +442,7 @@ impl Life {
     /// is not: the harness gives it back to a session that goes on.
     fn leaves(&mut self, at: Timestamp) {
         self.processes = 0;
+        self.started = None;
         self.over = Some(at);
         self.calls.clear();
         self.unnamed.clear();
@@ -433,13 +451,11 @@ impl Life {
     /// Takes work in this turn, or an end of it with what the harness counted then.
     fn works(&mut self, turn: Option<TurnId>, at: Timestamp, ends: Option<Option<&GoesOn>>) {
         let Some(id) = turn else { return };
-        let newest = &mut self.newest;
-        let turn = self.turns.entry(id).or_insert_with(|| {
-            *newest = Some(id);
-            Turn {
-                last: at,
-                end: None,
-            }
+        let before = self.turns.len();
+        let turn = self.turns.entry(id).or_insert(Turn {
+            before,
+            last: at,
+            end: None,
         });
         match (ends, &mut turn.end) {
             (Some(counted), Some(end)) if at <= end.at => {
@@ -478,21 +494,48 @@ impl Life {
         Some(self.calls.entry(id.clone()).or_insert_with(first))
     }
 
-    /// The turns that are the last one by some order: the one that the log knew last, and those whose work has the
-    /// last time.
-    fn last_turns(&self) -> impl Iterator<Item = &Turn> {
-        let last = self.turns.values().map(|turn| turn.last).max();
-        let turns = self.turns.iter();
+    /// The turns that may be the last one: each that no other one follows in the log and by the time of its work at
+    /// once.
+    fn last_turns(&self) -> Vec<&Turn> {
+        let mut turns: Vec<&Turn> = self.turns.values().collect();
+        turns.sort_unstable_by_key(|turn| Reverse(turn.before));
+        let mut latest = None;
+        turns.retain(|turn| {
+            let may_be_last = Some(turn.last) >= latest;
+            latest = latest.max(Some(turn.last));
+            may_be_last
+        });
         turns
-            .filter(move |(id, turn)| Some(turn.last) == last || Some(**id) == self.newest)
-            .map(|(_, turn)| turn)
+    }
+
+    /// Whether a worker that began at this time is over, though the run tree holds no end of it: its process is gone,
+    /// or a turn ended since and nothing says that the worker went on. `rests` is whether the harness says that the
+    /// session rests.
+    fn outlived(&self, worker: Timestamp, rests: bool) -> bool {
+        let counted_none = |count: &Option<GoesOn>| {
+            let goes_on = count.as_ref().map(|count| &count.background);
+            goes_on.is_some_and(|work| work.iter().all(|of| of.kind != BackgroundKind::Worker))
+        };
+        let is_told = |end: &End| end.at > worker && (rests || end.counts.iter().all(counted_none));
+        let last = self.last_turns();
+        let is_told = |turn: &&Turn| turn.end.as_ref().is_some_and(is_told);
+        self.is_gone(worker) || (!last.is_empty() && last.iter().all(is_told))
+    }
+
+    /// Whether the process that a worker ran in is gone, where the worker began at this time.
+    fn is_gone(&self, worker: Timestamp) -> bool {
+        // The clock was set back between the end of that process and the start of the one that lives.
+        let is_of_next =
+            self.processes > 0 && self.began <= self.over && Some(worker) >= self.began;
+        Some(worker) <= self.over && !is_of_next
     }
 
     /// Why the log does not say that nothing goes on in the session beside what its harness says now, or `None` where
     /// it does. `rests` is whether the harness says that it rests.
     fn held(&self, rests: bool) -> Option<Held> {
+        let last = self.last_turns();
         let counts = || {
-            let ends = self.last_turns().filter_map(|turn| turn.end.as_ref());
+            let ends = last.iter().filter_map(|turn| turn.end.as_ref());
             ends.flat_map(|end| &end.counts)
         };
         let mut counted = counts().flatten();
@@ -508,7 +551,7 @@ impl Life {
         if self.turns.is_empty() {
             return Some(Held::NotCounted);
         }
-        if self.last_turns().any(|turn| turn.end.is_none()) {
+        if last.iter().any(|turn| turn.end.is_none()) {
             return Some(Held::NoEnd);
         }
         if counts().any(Option::is_none) {
@@ -554,7 +597,7 @@ pub enum Held {
     /// An event of it says no time or no kind that this build reads, or is one of a turn, a call or the session itself
     /// that it cannot read.
     NotRead,
-    /// This many processes of the harness have it.
+    /// This many processes of the harness have it, by the starts and the ends that the log holds.
     Processes(usize),
     /// Nobody counted: no turn of it ended, or the last one failed or was stopped, or what told of its end does
     /// not count.
@@ -593,7 +636,7 @@ impl fmt::Display for Held {
             Self::NotRead => f.write_str("has events that this version of Hive cannot read"),
             Self::Processes(processes) => write!(
                 f,
-                "is open {processes} times, as in a terminal beside the one in which it began"
+                "may be open {processes} times, as in a terminal beside the one in which it began"
             ),
             Self::NotCounted => f.write_str(
                 "did not say at the end of its last turn whether anything goes on in it",
@@ -623,16 +666,13 @@ impl Inside {
             Doing::Waiting => return Some(Held::Asks),
             Doing::Idle => {}
         }
-        // What a worker did ended with the process that it ran in.
-        let began = self
-            .workers
-            .iter()
-            .filter(|began| Some(**began) > life.over);
-        let workers = began.count();
+        let rests = *word == Word::Rests;
+        let go_on = (self.workers.iter()).filter(|began| !life.outlived(**began, rests));
+        let workers = go_on.count();
         if workers > 0 {
             return Some(Held::Workers(workers));
         }
-        match (word, life.held(*word == Word::Rests)) {
+        match (word, life.held(rests)) {
             (Word::Not { beside, .. }, Some(held))
                 if held.beside() == Beside::Something && *beside != Beside::Something =>
             {
