@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { STEER_LOST, STEER_OFF, STEER_UNKNOWN, STEER_WHY, STEPS, UNPLACED, homeFiles, linesOf, notRun, unready } from "./launched.mjs";
 import { main, named, within } from "./main.mjs";
+import { endIfRunning, runs } from "./fixtures/kill.mjs";
 import { startOf } from "./fixtures/stand-in/start.mjs";
 import { TESTED_FILE, testedOf } from "./release.mjs";
 import { FINDINGS, LAUNCHED_FILE, MARKERS, artifactOf, launchedArtifactOf, launchedStep, launchedTicketsOf, reportStep } from "./report.mjs";
@@ -33,16 +34,6 @@ const scratch = (/** @type {import("node:test").TestContext} */ t) => {
   return folder;
 };
 
-/** Whether a process that the stand-in started runs: by its id and its start, since a system may give the id of one that ended to another program at once. */
-const alive = (/** @type {{ id: number, start: string }} */ one) => {
-  try {
-    process.kill(one.id, 0);
-    return startOf(one.id) === one.start;
-  } catch {
-    return false;
-  }
-};
-
 /**
  * Runs the command `launched` with the stand-in of Hive, and gives its code, what it printed, what it left in
  * `out/`, the calls of Hive, the releases that it installed, and which processes that the stand-in started run on.
@@ -61,10 +52,10 @@ async function night(t, given, how = {}) {
   const installs = [];
   const logged = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
   /** The processes that this test's stand-in started, its daemons with them: those of its session, and one that no record names. */
-  const started = () => logged().flatMap((call) => call.starts ?? []);
+  const started = () => logged().flatMap((call) => call.starts ?? (call.process ? [call.process] : []));
   /** Those that the run started, read before the folder of the test and its log go. */
   let ours = /** @type {{ id: number, start: string }[]} */ ([]);
-  t.after(() => ours.filter(alive).forEach(({ id }) => process.kill(id, "SIGKILL")));
+  t.after(() => ours.forEach(endIfRunning));
   /** @type {string[]} */
   const printed = [];
   const write = process.stdout.write;
@@ -79,7 +70,7 @@ async function night(t, given, how = {}) {
     code = await main(["launched", root], { ...process.env, RUNNER_TEMP: temporary, GITHUB_RUN_ATTEMPT: "1", ANTHROPIC_API_KEY: "an-invented-key", ...how.env }, {
       fetch: /** @type {typeof fetch} */ (async () => assert.fail("the launched steps ask no network")),
       root: checkout,
-      given: { STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_SAY: path.join(here, "fixtures", "README.txt"), ...given },
+      given: { STAND_IN_STARTS: "1", STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_SAY: path.join(here, "fixtures", "README.txt"), ...given },
       bounds: { turn: WIDE, running: WIDE, record: WIDE, figure: WIDE, interrupt: WIDE, stop: WIDE, ...how.bounds },
       ends: { ask: WIDE, ...how.ends },
       programs: {
@@ -98,8 +89,8 @@ async function night(t, given, how = {}) {
   const out = path.join(root, "out");
   await how.settle?.();
   const calls = logged();
-  const left = ours.filter(alive).map(({ id }) => id);
-  assert.deepEqual(calls.filter((call) => call.serves && left.includes(call.pid)), [], "no daemon is left");
+  const left = ours.filter(runs).map(({ id }) => id);
+  assert.deepEqual(calls.filter((call) => call.serves && left.includes(call.process.id)), [], "no daemon is left");
   assert.ok(calls.every((call) => call.keyed === false), "no process of Hive got a key of the runner's");
   return { code, printed: printed.join(""), files: fs.existsSync(out) ? fs.readdirSync(out) : [], found: JSON.parse(fs.readFileSync(path.join(out, LAUNCHED_FILE), "utf8")), calls, installs, root, left, pids: calls.flatMap((call) => call.pids ?? []), strangers: calls.flatMap((call) => call.strangers ?? []) };
 }

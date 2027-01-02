@@ -13,7 +13,7 @@ import { HEADERS_HELPER } from "./record.mjs";
 import { COMPARISON } from "./smoke.mjs";
 import { raised, TESTED_FILE } from "./release.mjs";
 import { baseOf, diff, fixtureAt, rulesOf, shapesBeside, render, SCRIPT_KINDS } from "./shape.mjs";
-import { killIfRunning } from "./fixtures/kill.mjs";
+import { endIfRunning, runs } from "./fixtures/kill.mjs";
 import { FORGE_LIMIT_MS } from "../ci/scope.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -609,41 +609,33 @@ test("every call of gh names the repository, carries the timeout of the scripts 
 test("a gh that ignores SIGTERM is ended by SIGKILL at its bound, and the forge fails there and holds up nothing", (t) => {
   const temporary = scratch(t, "gh");
   const pidFile = path.join(temporary, "gh.pid");
-  // A stand-in of gh that ignores SIGTERM and never ends, once it has written its own id of process.
+  // A stand-in of gh that ignores SIGTERM and never ends, once it has written its own process, by its id and its start.
   const gh = path.join(temporary, "gh.mjs");
-  fs.writeFileSync(gh, ['import fs from "node:fs";', 'process.on("SIGTERM", () => {});', "fs.writeFileSync(`${process.env.STAND_IN_GH_PID}.new`, String(process.pid));", "fs.renameSync(`${process.env.STAND_IN_GH_PID}.new`, process.env.STAND_IN_GH_PID);", "setInterval(() => {}, 1_000);", ""].join("\n"));
+  fs.writeFileSync(gh, ['import fs from "node:fs";', `import { startOf } from ${JSON.stringify(pathToFileURL(path.join(here, "fixtures", "stand-in", "start.mjs")).href)};`, 'process.on("SIGTERM", () => {});', "fs.writeFileSync(`${process.env.STAND_IN_GH_PID}.new`, JSON.stringify({ id: process.pid, start: startOf(process.pid) }));", "fs.renameSync(`${process.env.STAND_IN_GH_PID}.new`, process.env.STAND_IN_GH_PID);", "setInterval(() => {}, 1_000);", ""].join("\n"));
   // gh runs under a process of its own, so that a bound that does not hold fails the test at the
   // test's own bound, and holds up no runner of the tests.
   const driver = path.join(temporary, "driver.mjs");
   fs.writeFileSync(driver, [`import { ghForge, ghRunner } from ${JSON.stringify(pathToFileURL(path.join(here, "report.mjs")).href)};`, 'const forge = ghForge("an-owner/a-name", ghRunner({ program: process.execPath, before: [process.argv[2]], limit: Number(process.argv[3]) }));', "try {", `  await forge.open(${JSON.stringify(LABEL)});`, '  process.stdout.write("it answered within its bound\\n");', "} catch (error) {", "  process.stdout.write(`${error.code}\\n`);", "}", ""].join("\n"));
-  const alive = (/** @type {number} */ pid) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
   // A bound that passes before a loaded machine has started the stand-in, and the stand-in its
   // handler of SIGTERM, tells nothing: the test goes again with a longer one.
   /** @type {ReturnType<typeof spawnSync> | undefined} */
   let ran;
-  /** @type {number | undefined} */
-  let pid;
+  /** @type {import("./fixtures/kill.mjs").One | undefined} */
+  let one;
   for (const limit of [5_000, 20_000, 60_000]) {
     fs.rmSync(pidFile, { force: true });
     ran = spawnSync(process.execPath, [driver, gh, String(limit)], { env: { ...process.env, STAND_IN_GH_PID: pidFile }, encoding: "utf8", timeout: limit + 60_000, killSignal: "SIGKILL", windowsHide: true });
-    const written = fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8") : "";
-    pid = /^[1-9]\d*$/.test(written) ? Number(written) : undefined;
-    if (pid !== undefined || ran.error !== undefined) break;
+    one = fs.existsSync(pidFile) ? JSON.parse(fs.readFileSync(pidFile, "utf8")) : undefined;
+    if (one !== undefined || ran.error !== undefined) break;
   }
   ran = /** @type {ReturnType<typeof spawnSync>} */ (ran);
   try {
     assert.equal(ran.error, undefined, "gh was ended at its bound, so the report went on");
-    assert.ok(pid !== undefined, "the stand-in of gh had started, and ignored SIGTERM");
+    assert.ok(one !== undefined, "the stand-in of gh had started, and ignored SIGTERM");
     assert.equal(ran.stdout, "ETIMEDOUT\n", "and the forge failed on gh's bound");
-    assert.equal(alive(pid), false, "nothing of it runs on");
+    assert.equal(runs(one), false, "nothing of it runs on");
+    one = undefined;
   } finally {
-    if (pid !== undefined && alive(pid)) killIfRunning(pid);
+    if (one !== undefined) endIfRunning(one);
   }
 });

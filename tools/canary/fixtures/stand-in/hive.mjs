@@ -49,13 +49,14 @@
 //
 // Each command appends a line of JSON to the file STAND_IN_HIVE_LOG with its words and whether it
 // got the key of the harness, and the daemon a line for each request with its path and whether it
-// carried the token, and one with its own id of process once it serves, and never a value.
+// carried the token, and one once it serves, and never a value. With
+// STAND_IN_STARTS=1 that line names its own process, by its id and its start, as a command that never ends always does.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { Launching } from "./launching.mjs";
-import { startOf } from "./start.mjs";
+import { named, startOf } from "./start.mjs";
 
 const words = process.argv.slice(2);
 const keyed = Object.keys(process.env).some((name) => name.toUpperCase() === "ANTHROPIC_API_KEY");
@@ -70,10 +71,10 @@ const homeOf = () => {
 /** The token and the proof key of the stand-in: invented, 43 characters of base64url each. */
 const TOKEN = "standInTokenOfHive0000000000000000000000001";
 const PROOF = "standInProofKeyOfHive000000000000000000001";
-/** A command that ignores SIGTERM and never ends, once it has logged its own id of process. */
+/** A command that ignores SIGTERM and never ends, once it has logged its own process. */
 const unending = () => {
   process.on("SIGTERM", () => {});
-  log({ deaf: true, pid: process.pid });
+  log({ deaf: true, process: { id: process.pid, start: startOf(process.pid) } });
   setInterval(() => {}, 1_000);
 };
 
@@ -150,7 +151,6 @@ if (words.join(" ") === "daemon keep") {
   const served = path.join(home, "served");
   const again = fs.existsSync(served);
   if (process.env.STAND_IN_HIVE_STEER === "lost") fs.writeFileSync(served, "");
-  const starts = process.env.STAND_IN_HIVE_STEER ? [{ id: process.pid, start: startOf(process.pid) }] : [];
   const server = http.createServer((request, answer) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
@@ -178,9 +178,11 @@ if (words.join(" ") === "daemon keep") {
   });
   server.listen(Number(process.env.STAND_IN_HIVE_PORT ?? "0"), "127.0.0.1", () => {
     const address = /** @type {import("node:net").AddressInfo} */ (server.address());
+    // Before it says that it serves, since a test may look at the log as soon as it does.
+    const own = named();
     fs.writeFileSync(`${file}.new`, JSON.stringify({ api: 1, port: address.port, token: TOKEN, proof: PROOF }));
     fs.renameSync(`${file}.new`, file);
-    log({ serves: true, pid: process.pid, first: (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)[0], updates: process.env.DISABLE_AUTOUPDATER !== "1", starts });
+    log({ serves: true, process: own, first: (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)[0], updates: process.env.DISABLE_AUTOUPDATER !== "1" });
     process.stdout.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     process.stderr.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     const later = process.env.STAND_IN_HIVE_DAEMON_LATER;

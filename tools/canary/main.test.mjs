@@ -15,7 +15,7 @@ import { benchAt, benchIn, data, FOLDERS, KEY_VARIABLE, holdsValue } from "./ben
 import { shellWord } from "./record.mjs";
 import { COMPARISON, federationOf } from "./smoke.mjs";
 import { SAID } from "./report.mjs";
-import { killIfRunning } from "./fixtures/kill.mjs";
+import { endIfRunning, endedAll, runs } from "./fixtures/kill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -433,21 +433,6 @@ const standIn = (/** @type {string} */ name) => path.join(here, "fixtures", "sta
 const KEY = "hive-canary-invented-key-0003-ghijklmnopqrstuv";
 /** The lines of a file of JSON lines, or none where it is not there. */
 const linesOf = (/** @type {string} */ file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
-/** Whether a process still runs. */
-const alive = (/** @type {number} */ pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-/** Waits until every process of the list has ended, within a bound, and gives those that still run. */
-async function endedAll(/** @type {number[]} */ pids, /** @type {number} */ bound = 60_000) {
-  const until = Date.now() + bound;
-  while (pids.some(alive) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
-  return pids.filter(alive);
-}
 /** A port of 127.0.0.1 that nothing holds now. */
 const freePort = () =>
   new Promise((/** @type {(port: number) => void} */ done) => {
@@ -713,13 +698,16 @@ test("a step of the session that is cut leaves nothing that Hive printed in out/
   // OOM kill or a crash would end it: its finally does not run.
   const daemon = path.join(temporary, "daemon.txt");
   fs.writeFileSync(daemon, `a line of Hive's daemon, and the key: ${KEY}\n`);
-  const given = { ...io.given, STAND_IN_HIVE_DAEMON_SAY: daemon };
+  const given = { ...io.given, STAND_IN_STARTS: "1", STAND_IN_HIVE_DAEMON_SAY: daemon };
   const step = spawn(node, [stepDriver(temporary), bench.root], { env: { ...env, CANARY_TEST_IO: JSON.stringify({ root: io.root, given }) }, stdio: "ignore", windowsHide: true, detached: process.platform !== "win32" });
   const gone = new Promise((done) => step.on("exit", done));
   const said = saidIn(bench).daemon;
   const until = Date.now() + 120_000;
   while (Date.now() < until && !(fs.existsSync(said) && holdsValue(fs.readFileSync(said, "latin1"), KEY))) await new Promise((done) => setTimeout(done, 50));
-  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(step.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 60_000, killSignal: "SIGKILL" });
+  // By the handle of the step, and elsewhere by its group, which is its own while the test has not seen it end. On
+  // Windows the job in which Node starts processes ends with the step, and what is in it.
+  assert.deepEqual([step.exitCode, step.signalCode], [null, null], "the step runs when it is cut");
+  if (process.platform === "win32") step.kill("SIGKILL");
   else process.kill(-(/** @type {number} */ (step.pid)), "SIGKILL");
   let cut = false;
   const cutBy = Date.now() + 60_000;
@@ -727,8 +715,8 @@ test("a step of the session that is cut leaves nothing that Hive printed in out/
   while (!cut && Date.now() < cutBy) await new Promise((done) => setTimeout(done, 50));
   assert.ok(cut, "the step ended within a minute of its end by force");
   // What the step started ends with it, or once its input is gone.
-  const pids = [...linesOf(logs.harness).filter((line) => line.event === "start"), ...linesOf(logs.hive).filter((line) => line.serves)].map((line) => line.pid);
-  assert.deepEqual(await endedAll(pids), [], "no process of the bench outlives the cut step");
+  const ones = [...linesOf(logs.harness).filter((line) => line.event === "start"), ...linesOf(logs.hive).filter((line) => line.serves)].map((line) => line.process);
+  assert.deepEqual(await endedAll(ones), [], "no process of the bench outlives the cut step");
   assert.ok(holdsValue(fs.readFileSync(said, "latin1"), KEY), "the daemon printed the key before the step was cut");
   assert.deepEqual(fs.readdirSync(bench.out).filter((name) => Object.values(SAID).includes(name)), [], "nothing that Hive printed is in out/");
   for (const file of everyFile(bench.out)) assert.ok(!holdsValue(fs.readFileSync(file, "latin1"), KEY), `${path.relative(bench.root, file)} holds no key`);
@@ -791,23 +779,25 @@ test("an earlier copy in out/ of a file of what Hive printed that the search doe
 test("the step stops Hive's daemon and waits for its end, by force where it does not end when asked, so that it prints nothing after the search", async (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "canary-daemon-"));
   const log = path.join(temporary, "hive.jsonl");
-  /** @type {number | undefined} */
-  let pid;
-  t.after(async () => {
-    if (pid !== undefined && (await endedAll([pid], 0)).length > 0) killIfRunning(pid);
+  /** @type {import("./fixtures/kill.mjs").One | undefined} */
+  let left;
+  t.after(() => {
+    if (left !== undefined) endIfRunning(left);
     fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const home = path.join(temporary, "hive");
   fs.mkdirSync(home);
   const said = path.join(temporary, SAID.daemon);
   const plain = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(CLAUDE|ANTHROPIC|OTEL|HIVE)/i.test(name)));
-  const env = { ...plain, HIVE_HOME: home, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_PORT: String(await freePort()), STAND_IN_HIVE_DAEMON_DEAF: "1" };
+  const env = { ...plain, HIVE_HOME: home, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_PORT: String(await freePort()), STAND_IN_HIVE_DAEMON_DEAF: "1", STAND_IN_STARTS: "1" };
   const daemon = await daemonOn({ program: node, args: [standIn("hive.mjs")] }, env, home, said, { end: { asked: 500, forced: 30_000 } });
-  pid = linesOf(log).find((line) => line.serves)?.pid;
-  assert.ok(Number.isInteger(pid));
+  const one = linesOf(log).find((line) => line.serves)?.process;
+  assert.ok(one, "the daemon serves");
+  left = one;
   const ended = await daemon.stop();
   assert.ok(ended !== undefined && ended !== null && (ended.code !== null || ended.signal !== null), "stop returns once the daemon has ended, and says how");
-  assert.deepEqual(await endedAll([/** @type {number} */ (pid)], 0), [], "the daemon has ended when stop returns");
+  assert.deepEqual(await endedAll([one], 0), [], "the daemon has ended when stop returns");
+  left = undefined;
   const size = fs.statSync(said).size;
   assert.ok(size > 0, "the daemon printed while it ran");
   await new Promise((done) => setTimeout(done, 300));
@@ -824,16 +814,16 @@ test("a daemon that does not end even when ended by force is let go: nothing of 
   const first = path.join(temporary, "daemon.txt");
   fs.writeFileSync(first, `a line of Hive's daemon, and the key: ${KEY.slice(0, cut)}`);
   const later = path.join(temporary, "later.txt");
-  const given = { ...io.given, STAND_IN_HIVE_DAEMON_SAY: first, STAND_IN_HIVE_DAEMON_DEAF: "1", STAND_IN_HIVE_DAEMON_LATER: later };
+  const given = { ...io.given, STAND_IN_STARTS: "1", STAND_IN_HIVE_DAEMON_SAY: first, STAND_IN_HIVE_DAEMON_DEAF: "1", STAND_IN_HIVE_DAEMON_LATER: later };
   const part = KEY.slice(0, 12);
-  /** @type {number | undefined} */
-  let pid;
+  /** @type {import("./fixtures/kill.mjs").One | undefined} */
+  let one;
   try {
     const ran = spawnSync(node, [stepDriver(temporary), bench.root], { env: { ...env, CANARY_TEST_IO: JSON.stringify({ root: io.root, given, ends: { daemon: { asked: 300, forced: 500 } }, unended: true }) }, encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", windowsHide: true });
-    pid = linesOf(logs.hive).find((line) => line.serves)?.pid;
+    one = linesOf(logs.hive).find((line) => line.serves)?.process;
     assert.equal(ran.error, undefined, "the step ended within its bound, though it did not see the daemon end");
     assert.equal(ran.status, 1, "and failed, so that the run is red");
-    assert.ok(pid !== undefined);
+    assert.ok(one !== undefined);
     const printed = `${ran.stdout}${ran.stderr}`;
     assert.match(printed, new RegExp(`${literally(SAID.daemon)} of the bench is not searched: Hive's daemon, which writes it, did not end even when ended by force, so nothing of it is in out/\n`));
     assert.match(printed, /canary session: Hive's daemon did not end within 0\.5 s of being ended by force, and is let go\n/);
@@ -844,10 +834,11 @@ test("a daemon that does not end even when ended by force is let go: nothing of 
     assert.ok(fs.readFileSync(said, "latin1").includes(`key: ${KEY.slice(0, cut)}`), "the daemon's file at the root of the bench, where the job keeps nothing, held the first part of the key while the step ran");
     if (process.platform === "win32") {
       // Node starts its processes on Windows in a job of the system that ends them with it.
-      assert.deepEqual(await endedAll([/** @type {number} */ (pid)]), [], "the daemon ends with the process of the step that let it go");
+      assert.deepEqual(await endedAll([one]), [], "the daemon ends with the process of the step that let it go");
+      one = undefined;
     } else {
       // The daemon, which the step let go, runs on and writes the rest: its file held the key cut in two.
-      assert.ok(alive(/** @type {number} */ (pid)), "the daemon was let go, and runs on");
+      assert.ok(runs(one), "the daemon was let go, and runs on");
       fs.writeFileSync(`${later}.new`, `${KEY.slice(cut)}\n`);
       fs.renameSync(`${later}.new`, later);
       const until = Date.now() + 60_000;
@@ -855,9 +846,9 @@ test("a daemon that does not end even when ended by force is let go: nothing of 
       assert.ok(holdsValue(fs.readFileSync(said, "latin1"), KEY), "the daemon wrote the key whole after the step ended");
     }
   } finally {
-    if (pid !== undefined && alive(pid)) killIfRunning(pid);
+    if (one !== undefined) endIfRunning(one);
   }
-  if (pid !== undefined) assert.deepEqual(await endedAll([pid]), [], "the daemon that the step let go ends once the test ends it");
+  if (one !== undefined) assert.deepEqual(await endedAll([one]), [], "the daemon that the step let go ends once the test ends it");
 });
 
 test("a harness whose pseudo-terminal does not end even when ended by force is let go: its recording is searched by nothing and reaches no later step, and the step fails", async (t) => {
@@ -871,12 +862,12 @@ test("a harness whose pseudo-terminal does not end even when ended by force is l
   fs.copyFileSync(path.join(here, "fixtures", "cost", "empty.json"), cost);
   const capped = JSON.parse(fs.readFileSync(path.join(here, "fixtures", "cost", "filed.json"), "utf8"));
   capped.total.cost.money = Number(env.CAP);
-  const given = { ...io.given, STAND_IN_PTY_DEAF: "1", STAND_IN_HIVE_COST: cost };
+  const given = { ...io.given, STAND_IN_STARTS: "1", STAND_IN_PTY_DEAF: "1", STAND_IN_HIVE_COST: cost };
   const textOf = (/** @type {string} */ file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
   /** How often the step has asked Hive's cost so far. */
   const asked = () => textOf(logs.hive).split('"request":"GET /v1/cost"').length - 1;
-  /** @type {number[]} */
-  let pids = [];
+  /** @type {import("./fixtures/kill.mjs").One[]} */
+  let ones = [];
   /** @type {number | null | undefined} */
   let code;
   /** How often the step had asked Hive's cost when the harness's start was seen, before the cap. */
@@ -897,10 +888,10 @@ test("a harness whose pseudo-terminal does not end even when ended by force is l
     }
     const start = linesOf(logs.harness).find((line) => line.event === "start");
     // The harness, and the pseudo-terminal that started it.
-    pids = start ? [start.pid, start.ppid] : [];
+    ones = start ? [start.process, start.terminal] : [];
     assert.notEqual(code, undefined, "the step ended within the test's deadline, though it did not see the pseudo-terminal end");
     assert.equal(code, 1, "and failed, so that the run is red");
-    assert.equal(pids.length, 2, "the harness had started");
+    assert.equal(ones.length, 2, "the harness had started");
     assert.ok(before !== null && asked() > before, `the step asked Hive's cost after the harness had logged its start, so that its session ended after the start, through the guard: ${before} and ${asked()} asks`);
     assert.ok(fs.existsSync(path.join(bench.recording, "recording.json")), "the recording stays where the recorder writes, unsearched");
     assert.equal(fs.existsSync(bench.searched), false, "and nothing of it is moved to searched");
@@ -913,9 +904,9 @@ test("a harness whose pseudo-terminal does not end even when ended by force is l
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(bench.out, "scrub.json"), "utf8")), { passed: false, why: "no searched recording" });
   } finally {
     if (code === undefined) step.kill("SIGKILL");
-    for (const pid of pids.filter(alive)) killIfRunning(pid);
+    ones.forEach(endIfRunning);
   }
-  assert.deepEqual(await endedAll(pids), [], "what the step let go ends, by its screen gone or by the test");
+  assert.deepEqual(await endedAll(ones), [], "what the step let go ends, by its screen gone or by the test");
 });
 
 test("a command of Hive's that outlives its bound is ended by force at the bound, though it ignores SIGTERM, and the step goes on", (t) => {
@@ -931,22 +922,23 @@ test("a command of Hive's that outlives its bound is ended by force at the bound
   // handler of SIGTERM, tells nothing: the test goes again with a longer one.
   /** @type {ReturnType<typeof spawnSync> | undefined} */
   let ran;
-  /** @type {number | undefined} */
-  let pid;
+  /** @type {import("./fixtures/kill.mjs").One | undefined} */
+  let one;
   for (const limit of [5_000, 20_000, 60_000]) {
     fs.rmSync(log, { force: true });
     ran = spawnSync(node, [driver, path.join(temporary, "said.txt"), String(limit)], { env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, encoding: "utf8", timeout: limit + 60_000, killSignal: "SIGKILL", windowsHide: true });
-    pid = linesOf(log).find((line) => line.deaf)?.pid;
-    if (pid !== undefined || ran.error !== undefined) break;
+    one = linesOf(log).find((line) => line.deaf)?.process;
+    if (one !== undefined || ran.error !== undefined) break;
   }
   ran = /** @type {ReturnType<typeof spawnSync>} */ (ran);
   try {
     assert.equal(ran.error, undefined, "the command was ended at its bound, so the step went on");
-    assert.ok(Number.isInteger(pid), "the command had started, and ignored SIGTERM");
+    assert.ok(one !== undefined, "the command had started, and ignored SIGTERM");
     assert.match(String(ran.stdout), /did not run: spawnSync .+ ETIMEDOUT\n$/, "and the step says that it did not run");
-    assert.equal(alive(/** @type {number} */ (pid)), false, "nothing of it runs on");
+    assert.equal(runs(one), false, "nothing of it runs on");
+    one = undefined;
   } finally {
-    if (pid !== undefined && alive(pid)) killIfRunning(pid);
+    if (one !== undefined) endIfRunning(one);
   }
 });
 

@@ -6,15 +6,14 @@
 // It starts the program with pipes in place of a terminal, in the folder `--cwd`, passes its own
 // standard input on as keys, and copies what the program writes, on either stream, to its own
 // standard output, as a terminal shows both. At the end of its input it ends the program and every
-// process that the program started: their group of processes off Windows, and their tree through
-// `taskkill` on Windows, as `hive-pty` ends them through a job object. It ends with the program's
-// code, or 1 where the program was ended.
+// process that the program started: their group of processes off Windows, and on Windows the program, by the
+// handle that it holds, and with it the job in which Node starts processes, as `hive-pty` ends them through a job
+// object. It ends with the program's code, or 1 where the program was ended.
 //
-// On Windows it first asks the program to hold, over the channel of Node, and ends the tree once the
-// program says that it is held, or after `HOLD`. `taskkill` lists the tree and then ends what is on
-// the list, and the program would start others meanwhile. Git Bash makes a process suspended and wakes
-// it a moment later: where bash is ended between the two, that process never runs and never ends, no
-// list holds it, and it keeps the streams of the program open, for which the stand-in waits. The job
+// On Windows it first asks the program to hold, over the channel of Node, and ends it once the program says that
+// it is held, or after `HOLD`. What a shell of the program started is in no job of Node's, and would run on. Git
+// Bash makes a process suspended and wakes it a moment later: where bash is ended between the two, that process
+// never runs and never ends, and it keeps the streams of the program open, for which the stand-in waits. The job
 // object of `hive-pty` needs no hold: it ends every process in it, those that were never woken too.
 //
 // With STAND_IN_PTY_DEAF=1 in its environment it ignores the end of its input, so that a test sees
@@ -24,7 +23,7 @@
 // (`LATE`) and its guard ends without ending the group. On Windows the job in which Node starts the
 // program ends them with the stand-in, as the job object of `hive-pty` ends them with it. Either way
 // a test sees the canary hold such an end as one that it did not see end the harness.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
 const cut = argv.indexOf("--");
@@ -52,10 +51,11 @@ child.stdin.on("error", () => {});
 process.stdin.on("data", (keys) => child.stdin.write(keys));
 let ended = false;
 const endTree = () => {
-  if (ended || child.exitCode !== null || child.pid === undefined) return;
+  // Of a child that it did not see end the system keeps the id, so neither end hits another process.
+  if (ended || child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   ended = true;
   clearTimeout(holding);
-  if (windows) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 60_000, killSignal: "SIGKILL" });
+  if (windows) child.kill("SIGKILL");
   else {
     try {
       process.kill(-child.pid, "SIGKILL");

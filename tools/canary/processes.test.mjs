@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ending, listing, naming, knownOf, running, runs, startInStat, starts, startsIn } from "./processes.mjs";
 import { startOf } from "./fixtures/stand-in/start.mjs";
 
@@ -92,4 +93,38 @@ test("the processes that name the bench are those with a folder of it in their c
   assert.deepEqual(naming(text, ["/x/bench", "D:/t/bench"], 18), [{ id: 17, line: "/x/bench/harness/bin/claude -p" }, { id: 19, line: "D:\\T\\Bench\\harness\\bin\\claude.exe" }]);
   assert.equal(listing("win32").program, "powershell");
   assert.deepEqual(listing("darwin"), listing("linux"));
+});
+
+/** A line that sends a signal to a process by its id, or has the system end one by its id or its name. A child is ended by its handle, `child.kill`. */
+const SIGNALS = /\bprocess\??\.kill\b|\bprocess\[|\btaskkill\b|\bStop-Process\b|\bp?kill(?:all)?\s+-|\bGetProcessById\([^)]*\)\.Kill|import\s*\{[^}]*\bkill\b[^}]*\}\s*from\s*"(?:node:)?process"/;
+/**
+ * The lines of the scripts and the tests under `tools/` that may, each with why no foreign process is hit, by its file
+ * from there.
+ * @type {Record<string, string[]>}
+ */
+const MAY_SIGNAL = {
+  // The signal 0 asks and ends nothing. The other line stands behind the look at the id and the start.
+  "canary/fixtures/kill.mjs": ["process.kill(id, 0);", 'process.kill(one.id, "SIGKILL");'],
+  // Behind the look at the id and the start, as in a night.
+  "canary/main.mjs": ['if (running([one]).length > 0) process.kill(one.id, "SIGKILL");'],
+  // The group of a child that the program holds and has not seen end, whose id the system keeps till then.
+  "canary/fixtures/stand-in/pty.mjs": ['process.kill(-child.pid, "SIGKILL");'],
+  "canary/main.test.mjs": ['else process.kill(-(/** @type {number} */ (step.pid)), "SIGKILL");'],
+};
+
+test("no script and no test under tools/ ends a process by its id alone, which the system gives to another program once the process has ended", () => {
+  const tools = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const files = fs.readdirSync(tools, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && /\.(?:[cm]?[jt]s|sh|ps1)$/.test(entry.name)).map((entry) => path.join(entry.parentPath, entry.name));
+  /** @type {Record<string, string[]>} */
+  const found = {};
+  for (const file of files) {
+    const name = path.relative(tools, file).replace(/\\/g, "/");
+    if (name.split("/").includes("node_modules") || name === "canary/processes.test.mjs") continue;
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => SIGNALS.test(line) && !/^(?:\/\/|\*|\/\*\*|#)/.test(line));
+    if (lines.length > 0) found[name] = lines;
+  }
+  assert.ok(files.length > 50, "the folder was read");
+  assert.deepEqual(found, MAY_SIGNAL, "a process is ended by the handle that the program holds, or by fixtures/kill.mjs, by its id and its start");
+  for (const line of ['process.kill(pid, "SIGKILL");', "process.kill(started)", 'spawnSync("taskkill", ["/PID", id]);', "kill -9 $pid", "Stop-Process -Id $id", 'import { kill } from "node:process";']) assert.match(line, SIGNALS);
+  for (const line of ['child.kill("SIGKILL");', "endIfRunning(one);"]) assert.doesNotMatch(line, SIGNALS);
 });

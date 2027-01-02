@@ -44,8 +44,9 @@
 // | `rising` | the session, whose status line reports a cost that rises, beside a process that it started and that never ends |
 // | `leak` | the session, whose transcript holds the key in base64, as a harness that leaked it would |
 //
-// It appends a line of JSON to the file STAND_IN_LOG for each thing that it does, with its own id
-// of process and, at its start, that of the pseudo-terminal that started it, the names of the
+// It appends a line of JSON to the file STAND_IN_LOG for each thing that it does. With STAND_IN_STARTS=1 its first
+// line names its own process and that of the pseudo-terminal that started it, each by its id and its start, and so
+// does the line of a process that it starts. The first line holds the names of the
 // variables of the harness, of telemetry and of Hive that it got, and the names of all that it got,
 // and never a value of one. Each time that it has nothing left to do but to wait for a key it logs
 // `rests`, with the count of the characters that it took so far and of those that it wrote: a test that
@@ -59,6 +60,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { filled, screens, textOf } from "./shows.mjs";
+import { named } from "./start.mjs";
 
 const mode = process.env.STAND_IN_MODE ?? "script";
 const log = (/** @type {object} */ line) => {
@@ -86,7 +88,7 @@ const drawLate = Number(process.env.STAND_IN_DRAW_LATE ?? "0");
 const moves = process.env.STAND_IN_MOVES === "1";
 const stuck = process.env.STAND_IN_STUCK === "1";
 
-log({ event: "start", pid: process.pid, ppid: process.ppid, args, mode, keyed: key !== "", names: Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC|OTEL|HIVE)/i.test(name)).sort(), all: Object.keys(process.env).sort(), home: process.env.HOME, userprofile: process.env.USERPROFILE, autoupdater: process.env.DISABLE_AUTOUPDATER });
+log({ event: "start", process: named(), terminal: named(process.ppid), args, mode, keyed: key !== "", names: Object.keys(process.env).filter((name) => /^(CLAUDE|ANTHROPIC|OTEL|HIVE)/i.test(name)).sort(), all: Object.keys(process.env).sort(), home: process.env.HOME, userprofile: process.env.USERPROFILE, autoupdater: process.env.DISABLE_AUTOUPDATER });
 
 // A screen gone is the end: a write to it that fails ends the stand-in.
 process.stdout.on("error", () => process.exit(0));
@@ -349,7 +351,7 @@ if (mode === "spin") {
   }
   if (mode === "rising") {
     const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
-    log({ event: "sleeper", pid: sleeper.pid });
+    log({ event: "sleeper", process: named(sleeper.pid) });
     spinner(50);
     for (;;) {
       cost += 0.01;

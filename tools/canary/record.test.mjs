@@ -9,12 +9,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { recordingFile, hookLine, callsOf, looseLine, recorder as recorderOf, ENDING, transcriptOf, FILES, wrapped, shellWord, telemetryRelay, holdsKey, clearedOfKey, sessionOf, commandEnvironment, STATUS_LINE, HEADERS_HELPER } from "./record.mjs";
 import { guard, statusLineCost, SESSION_CAP } from "./session.mjs";
 import { searched } from "./main.mjs";
 import { benchIn } from "./bench.mjs";
-import { killIfRunning } from "./fixtures/kill.mjs";
+import { endIfRunning, endedAll, runs } from "./fixtures/kill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const node = process.execPath;
@@ -32,15 +32,6 @@ const scratch = (/** @type {import("node:test").TestContext} */ t) => {
 
 /** The lines of a file of JSON lines, or none where it is not there. */
 const linesOf = (/** @type {string} */ file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
-/** Whether a process still runs. */
-const running = (/** @type {number} */ pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 /** A pause of the real clock, in a test that looks again after it. */
 const pause = (/** @type {number} */ ms) => new Promise((done) => setTimeout(done, ms));
 /** What a wait gives where what it waits for did not come within its bound. */
@@ -64,12 +55,15 @@ async function withinAMinute(promise) {
     clearTimeout(timer);
   }
 }
-/** The id of the process of the stand-in of Hive that logged that it ignores SIGTERM, once it has, within a minute. */
+/**
+ * The process of the stand-in of Hive that logged that it ignores SIGTERM, once it has, within a minute.
+ * @returns {Promise<import("./fixtures/kill.mjs").One | undefined>}
+ */
 async function deafIn(/** @type {string} */ log) {
   const until = Date.now() + 60_000;
   for (;;) {
-    const pid = linesOf(log).find((line) => line.deaf)?.pid;
-    if (pid !== undefined || Date.now() > until) return pid;
+    const one = linesOf(log).find((line) => line.deaf)?.process;
+    if (one !== undefined || Date.now() > until) return one;
     await pause(50);
   }
 }
@@ -256,41 +250,30 @@ test("a recorder that cannot write its line still passes the command on", (t) =>
 
 test("the line of the status line is written before Hive's command starts, so the guard reads a cost that a cut command never printed", async (t) => {
   const folder = scratch(t);
-  const [file, calls, pid] = ["status-line.jsonl", "calls.jsonl", "pid"].map((name) => path.join(folder, name));
+  const [file, calls, ownFile] = ["status-line.jsonl", "calls.jsonl", "process"].map((name) => path.join(folder, name));
   // A command of Hive's that never ends by itself, as one that the harness cuts when it is slow or
   // when a newer update of the status line replaces it.
-  const slow = `require("fs").writeFileSync(${JSON.stringify(pid)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const starts = pathToFileURL(path.join(here, "fixtures", "stand-in", "start.mjs")).href;
+  const slow = `import(${JSON.stringify(starts)}).then(({ startOf }) => { const fs = require("fs"); const file = ${JSON.stringify(ownFile)}; fs.writeFileSync(file + ".new", JSON.stringify({ id: process.pid, start: startOf(process.pid) })); fs.renameSync(file + ".new", file); }); setInterval(() => {}, 1000);`;
   const child = spawn(node, [recorder, "status-line", file, calls, "--", node, "-e", slow], { stdio: ["pipe", "ignore", "inherit"], windowsHide: true });
-  /** @type {number | null} */
-  let started = null;
-  // The folder of the test, and the file of the pid with it, is removed by a hook registered
-  // before this one, so the pid is kept here.
+  /** @type {import("./fixtures/kill.mjs").One | undefined} */
+  let started;
+  // The folder of the test, and the file with the process in it, is removed by a hook registered
+  // before this one, so the process is kept here, until it is seen to end.
   t.after(() => {
-    try {
-      if (started !== null) process.kill(started);
-    } catch {
-      // It has ended.
-    }
+    if (started !== undefined) endIfRunning(started);
   });
   child.stdin.end(JSON.stringify({ cost: { total_cost_usd: 0.5 } }));
   const until = Date.now() + 60_000;
-  while (!fs.existsSync(pid) && Date.now() < until) await new Promise((done) => setTimeout(done, 50));
-  assert.ok(fs.existsSync(pid), "Hive's command started");
-  started = Number(fs.readFileSync(pid, "utf8"));
+  while (!fs.existsSync(ownFile) && Date.now() < until) await new Promise((done) => setTimeout(done, 50));
+  assert.ok(fs.existsSync(ownFile), "Hive's command started");
+  const slowOne = (started = /** @type {import("./fixtures/kill.mjs").One} */ (JSON.parse(fs.readFileSync(ownFile, "utf8"))));
   child.kill();
   const how = await withinAMinute(new Promise((done) => (child.exitCode === null && child.signalCode === null ? child.on("exit", done) : done(undefined))));
   assert.notEqual(how, NOT_WITHIN, "the recorder ended within a minute of SIGTERM");
   // The harness ended the recorder, and the recorder's command ended with it.
-  const alive = () => {
-    try {
-      process.kill(/** @type {number} */ (started), 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  while (alive() && Date.now() < until) await new Promise((done) => setTimeout(done, 50));
-  assert.equal(alive(), false, "Hive's command does not outlive the recorder that the harness ended");
+  assert.deepEqual(await endedAll([slowOne]), [], "Hive's command does not outlive the recorder that the harness ended");
+  started = undefined;
   const reading = { statusLine: statusLineCost(fs.readFileSync(file, "utf8")), hive: null };
   assert.equal(reading.statusLine, 500_000, "the cost that the harness gave is there though the command never ended");
   assert.deepEqual(guard(reading, SESSION_CAP), { end: true, by: "status line" }, "so the guard ends the session at its cap");
@@ -303,25 +286,25 @@ test("a recorder that the harness ends ends Hive's command first, by SIGKILL pas
   const child = spawn(node, [recorder, "hook", "Stop", hooks, calls, "--", node, hive, "hook", "claude-code"], { env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, stdio: ["pipe", "ignore", "inherit"], windowsHide: true });
   const exited = new Promise((/** @type {(how: { code: number | null, signal: string | null }) => void} */ done) => child.on("exit", (code, signal) => done({ code, signal })));
   child.stdin.end(JSON.stringify({ session_id: "s1", hook_event_name: "Stop" }));
-  const pid = await deafIn(log);
+  const one = await deafIn(log);
+  let left = one;
   t.after(() => {
-    if (pid !== undefined && running(pid)) killIfRunning(pid);
+    if (left !== undefined) endIfRunning(left);
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   });
-  assert.ok(Number.isInteger(pid), "Hive's command started, and ignores SIGTERM");
+  assert.ok(one, "Hive's command started, and ignores SIGTERM");
   child.kill("SIGTERM");
   const how = await withinAMinute(exited);
   assert.notEqual(how, NOT_WITHIN, "the recorder ended within a minute of SIGTERM");
-  const runsOn = running(/** @type {number} */ (pid));
+  const runsOn = runs(one);
   if (process.platform === "win32") {
     // The system ends the recorder, and the job in which Node started Hive's command ends that too.
-    const until = Date.now() + 60_000;
-    while (running(/** @type {number} */ (pid)) && Date.now() < until) await pause(50);
-    assert.equal(running(/** @type {number} */ (pid)), false, "Hive's command does not outlive the recorder");
+    assert.deepEqual(await endedAll([one]), [], "Hive's command does not outlive the recorder");
   } else {
     assert.deepEqual(how, { code: ENDING.SIGTERM, signal: null }, "the recorder ends with the code of the signal");
     assert.equal(runsOn, false, "only once Hive's command, which ignored SIGTERM, has ended by SIGKILL");
   }
+  left = undefined;
   assert.equal(fs.existsSync(hooks), false, "a call that was cut has no line of a hook");
   assert.equal(fs.existsSync(calls), false, "and says nothing of how it ended");
 });
@@ -344,11 +327,11 @@ test("a command of Hive's that does not end even when the recorder ended it by f
   // The end by force is a stand-in that does nothing, as for a process that SIGKILL does not end.
   const input = Readable.from([Buffer.from(JSON.stringify({ session_id: "s1", hook_event_name: "Stop" }))]);
   const ending = recorderOf(["hook", "Stop", hooks, calls, "--", node, hive, "hook", "claude-code"], { input, output, env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, ends, clock, end: { asked: 1_000, forced: 300 }, force: (child) => void forced.push(child.pid) });
-  const pid = await deafIn(log);
+  const one = await deafIn(log);
   t.after(() => {
-    if (pid !== undefined && running(pid)) killIfRunning(pid);
+    if (one !== undefined) endIfRunning(one);
   });
-  assert.ok(Number.isInteger(pid), "Hive's command started, and ignores SIGTERM");
+  assert.ok(one, "Hive's command started, and ignores SIGTERM");
   ends.emit("SIGTERM");
   ends.emit("SIGTERM");
   const ended = await withinAMinute(ending);
@@ -358,8 +341,8 @@ test("a command of Hive's that does not end even when the recorder ended it by f
     // SIGTERM ends a process on Windows, which cannot ignore it.
     assert.equal(fs.existsSync(calls), false, "a command seen to end is named nothing");
   } else {
-    assert.deepEqual(forced, [pid], "the recorder ended it by force once it outlived the bound of SIGTERM");
-    assert.ok(running(/** @type {number} */ (pid)), "and let it go when that did not end it");
+    assert.deepEqual(forced, [one.id], "the recorder ended it by force once it outlived the bound of SIGTERM");
+    assert.ok(runs(one), "and let it go when that did not end it");
     assert.deepEqual(linesOf(calls), [{ at: "Stop", code: null, parsed: false, loose: true }], "the recorder named it loose");
   }
   assert.deepEqual(ends.eventNames(), [], "and listens for no signal once it has ended");
@@ -385,11 +368,11 @@ test("a helper of the headers that the recorder's mode pass let go is named loos
   // The harness gives the helper no input, and ends it where it is slow. The end by force is a
   // stand-in that does nothing, as for a process that SIGKILL does not end.
   const ending = recorderOf(["pass", calls, "--", node, hive, "telemetry", "headers", "--port", "47011"], { input: Readable.from([]), output, env: { ...process.env, STAND_IN_HIVE_LOG: log, STAND_IN_HIVE_DEAF: "1" }, ends, clock, end: { asked: 1_000, forced: 300 }, force: (child) => void forced.push(child.pid) });
-  const pid = await deafIn(log);
+  const one = await deafIn(log);
   t.after(() => {
-    if (pid !== undefined && running(pid)) killIfRunning(pid);
+    if (one !== undefined) endIfRunning(one);
   });
-  assert.ok(Number.isInteger(pid), "the helper started, and ignores SIGTERM");
+  assert.ok(one, "the helper started, and ignores SIGTERM");
   ends.emit("SIGTERM");
   const ended = await withinAMinute(ending);
   assert.notEqual(ended, NOT_WITHIN, "the recorder ended within a minute of SIGTERM");
@@ -398,8 +381,8 @@ test("a helper of the headers that the recorder's mode pass let go is named loos
     // SIGTERM ends a process on Windows, which cannot ignore it.
     assert.equal(fs.existsSync(calls), false, "a helper seen to end is named nothing");
   } else {
-    assert.deepEqual(forced, [pid], "the recorder ended it by force once it outlived the bound of SIGTERM");
-    assert.ok(running(/** @type {number} */ (pid)), "and let it go when that did not end it");
+    assert.deepEqual(forced, [one.id], "the recorder ended it by force once it outlived the bound of SIGTERM");
+    assert.ok(runs(one), "and let it go when that did not end it");
     assert.deepEqual(linesOf(calls), [{ at: HEADERS_HELPER, code: null, parsed: false, loose: true }], "the recorder named it loose with the calls");
     assert.deepEqual(callsOf(fs.readFileSync(calls, "utf8")), { ran: 1, failed: [{ at: HEADERS_HELPER, code: null, parsed: false, count: 1, loose: true }] }, "as the step of the session reads them into the night");
   }
