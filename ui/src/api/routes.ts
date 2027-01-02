@@ -42,6 +42,7 @@ export const ROUTES = {
   "open.redeem": { method: "POST", path: "/v1/open" },
   "sessions.launch": { method: "POST", path: "/v1/sessions" },
   "sessions.prompt": { method: "POST", path: "/v1/sessions/{session}/prompt" },
+  "sessions.continue": { method: "POST", path: "/v1/sessions/{session}/continue" },
   "sessions.stop": { method: "POST", path: "/v1/sessions/{session}/stop" },
   "sessions.interrupt": { method: "POST", path: "/v1/sessions/{session}/interrupt" },
   "inbox.answer": { method: "POST", path: "/v1/inbox/{item}/answer" },
