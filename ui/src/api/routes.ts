@@ -4,7 +4,8 @@
 // graph of B18 before it asks them, and `sessions.get`, `inbox.get` and the four commands for the actions
 // of the Cockpit, B38, before it sends them, as do the two of `inbox.rules`, and `sessions.launch`,
 // `sessions.prompt` and `events.get`, which says what a launch became. The two of `transcripts`
-// are for the view of a conversation, and `titles.list` is for its head.
+// are for the view of a conversation, and `titles.list` is for its head. `caps.list`, `budgets.set` and `runs.get`,
+// which names the run of a budget, are for the budgets of the Cockpit, B38.
 
 import type { Accepted, Operations } from "./generated.ts";
 
@@ -23,6 +24,7 @@ export const ROUTES = {
   "projects.list": { method: "GET", path: "/v1/projects" },
   "nodes.list": { method: "GET", path: "/v1/nodes" },
   "runs.list": { method: "GET", path: "/v1/runs" },
+  "runs.get": { method: "GET", path: "/v1/runs/{run}" },
   "runs.tree": { method: "GET", path: "/v1/runs/{run}/tree" },
   "agents.uses": { method: "GET", path: "/v1/agents/{agent}/uses" },
   "events.list": { method: "GET", path: "/v1/events" },
@@ -35,6 +37,7 @@ export const ROUTES = {
   "inbox.rules.declared": { method: "GET", path: "/v1/inbox/rules/declared" },
   "accounts.list": { method: "GET", path: "/v1/accounts" },
   "cost.get": { method: "GET", path: "/v1/cost" },
+  "caps.list": { method: "GET", path: "/v1/caps" },
   "events.live": { method: "GET", path: "/v1/events/live" },
   "transcripts.get": { method: "GET", path: "/v1/transcripts/{session}" },
   "transcripts.live": { method: "GET", path: "/v1/transcripts/{session}/live" },
@@ -46,6 +49,7 @@ export const ROUTES = {
   "sessions.interrupt": { method: "POST", path: "/v1/sessions/{session}/interrupt" },
   "inbox.answer": { method: "POST", path: "/v1/inbox/{item}/answer" },
   "inbox.defer": { method: "POST", path: "/v1/inbox/{item}/defer" },
+  "budgets.set": { method: "POST", path: "/v1/budgets" },
   "inbox.rules.confirm": { method: "POST", path: "/v1/inbox/rules/confirm" },
 } as const satisfies { [K in OperationId]?: Route<K> };
 
