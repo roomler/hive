@@ -8,10 +8,12 @@
 //! | Module | What it does |
 //! |---|---|
 //! | [`carry`] | the carrying of the work: the document, the question to the agent, and the job that records it |
+//! | [`join`] | the joining to the daemon, called by the part that holds the launched sessions |
 //! | [`part`] | the thread that waits for the handoffs |
 //! | [`plan`] | a rotation as it was decided, with what its document says above the text |
 //! | [`policy`] | what is done to a session with nobody asking: its rotation, and the handoff of an idle one |
 //! | [`scheduled`] | the handoff of an idle session, as a job of the scheduler asks for it |
+//! | [`serve`] | the answers to a rotation by hand and to the return to a session |
 //! | [`shown`] | what the daemon shows of a session, copied under the lock of the hub |
 //! | [`stays`] | why a session is not ended unasked, by its harness and by the keeper of its processes |
 //! | [`view`] | what a rotation would do now and what it would cost |
@@ -21,12 +23,14 @@
 //! | [`word`] | what the harness says of the rest of a session, and whether the spool holds a hook of it |
 
 pub mod carry;
+pub mod join;
 pub mod part;
 pub mod plan;
 pub mod policy;
 #[cfg(test)]
 mod read;
 pub mod scheduled;
+pub mod serve;
 pub mod shown;
 pub mod stays;
 pub mod transcript;

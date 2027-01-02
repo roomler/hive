@@ -303,6 +303,11 @@ impl Carrying {
     ///
     /// The answer to a wish that is not carried out, which says what the person can do.
     pub fn wished(&self, wish: Wish, shown: Shown) -> Result<Goes, Answer> {
+        // The end that stands says that it was ended to rotate. Until the daemon lets it go it may run all the same, as where
+        // nobody knows whether the end was carried out, and then it takes its prompt itself or says why not.
+        if matches!(wish, Wish::Prompt) && self.held().contains(&shown.plan.session) {
+            return Ok(Goes::InItsPlace);
+        }
         let (mut looked, now) = self.read(&shown)?;
         if cuts(wish, &shown) {
             looked.saw.cuts();

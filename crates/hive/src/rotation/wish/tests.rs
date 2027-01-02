@@ -350,6 +350,9 @@ fn what_is_not_known_needs_a_yes_that_is_asked_for_last() {
         (says(of_nobody(rotates(None)), 1), None),
     ] {
         let rig = of_two();
+        // A session that the daemon holds takes its prompt itself.
+        let holds = !matches!(wished.wish, Wish::Prompt);
+        rig.sessions.holds.store(holds, Ordering::SeqCst);
         let (words, takes_it_away) = refused(&rig, wished);
         assert!(
             words.contains("What 2 events of Hive's log said is lost"),
@@ -570,7 +573,8 @@ fn nobody_but_the_person_carries_on_a_session_that_was_started_by_hand() {
         prompts(continues(EndCause::Closed {})),
     ] {
         let rig = Rig::new("rotation-by-hand");
-        rig.sessions.holds.store(true, Ordering::SeqCst);
+        let lives = wished.shown.plan.end.is_none();
+        rig.sessions.holds.store(lives, Ordering::SeqCst);
         let words = refusal(&rig, of_nobody(wished.clone()));
         assert!(words.contains("started the session"), "{words}");
         assert!(!words.contains(WITH_A_PACK), "{words}");
