@@ -64,6 +64,33 @@ fn a_handoff_that_lacks_one_section_is_not_whole() {
     }
 }
 
+/// An agent that answers "None." under every heading leaves the goal to the pack, and its word on the rest
+/// stands: a handoff that says nothing at all does not take the place of what the transcript knows.
+#[test]
+fn a_handoff_without_a_goal_takes_it_from_the_pack() {
+    let none = Section::ALL.map(|section| format!("## {}\nNone.\n", section.heading()));
+    for wanted in WANTED {
+        let (document, built) = settled(wanted, &Heard::Words(Words::said(&none.concat())));
+        let document = document.expect("a handoff");
+        assert!(built && !document.complete);
+        for section in Section::ALL {
+            let expected = if section == Section::Goal {
+                "from the pack"
+            } else {
+                "None."
+            };
+            assert_eq!(document.sections.get(section), Some(expected));
+        }
+    }
+}
+
+/// A wait that was kept on the disk is read by the next version of Hive.
+#[test]
+fn what_a_handoff_is_for_keeps_its_name_on_the_disk() {
+    let names = WANTED.map(|wanted| serde_json::to_value(wanted).expect("a name"));
+    assert_eq!(names, ["person", "policy", "later"]);
+}
+
 /// The agent is not asked twice: what it left out comes from the pack, and what it wrote stands.
 #[test]
 fn a_handoff_with_gaps_is_filled_from_the_pack() {

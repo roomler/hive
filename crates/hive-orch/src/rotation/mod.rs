@@ -16,6 +16,7 @@
 //! - [`price`]: the two numbers that Hive shows with each decision, what a resume would cost and
 //!   what the rotation costs.
 //! - `question`: which turn answers a question of Hive, which no id says.
+//! - [`read`]: what runs in a session that lives, which no rotation ends unasked.
 //! - [`record`]: the events of a rotation, which leave the run and the agent as they are.
 //! - [`settings`]: the file with which the person switches policy on and sets its bounds.
 
@@ -26,5 +27,6 @@ pub mod listen;
 pub mod policy;
 pub mod price;
 mod question;
+pub mod read;
 pub mod record;
 pub mod settings;
