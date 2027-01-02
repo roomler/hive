@@ -1,12 +1,17 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::iter;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
 
 use hive_adapter::HarnessVersion;
 use hive_adapter::suite::StandIn;
 
 use super::*;
-use crate::fake::args::live::{Process, Scratch, the_program};
+use crate::fake::args::live::{Process, Scratch, WAIT, the_program};
 use crate::fake::args::{DIALECT, HOME};
+use crate::fake::catch::Catcher;
+use crate::fake::claude::Asking;
 use crate::fake::engine::{Engine, Next};
 use crate::fake::install::{Folder, Install};
 use crate::fake::script::example::{START_MS, script};
@@ -90,7 +95,12 @@ fn one_turn() -> Script {
 fn played(script: Script, flags: &[&str], key: KeySource, going_on: u64) -> (Vec<Value>, usize) {
     let stream = Stream::new(started(flags), key);
     let surfaces = Surfaces(vec![Surface::HookCommand, Surface::Stream]);
-    let mut engine = Engine::new(script, Box::new(stream), surfaces).going_on_at(going_on);
+    lines_of(Engine::new(script, Box::new(stream), surfaces).going_on_at(going_on))
+}
+
+/// What the session of this engine writes on its stream until it waits or ends, and the count of what it said on
+/// its hooks.
+fn lines_of(mut engine: Engine) -> (Vec<Value>, usize) {
     let mut lines = Vec::new();
     let mut hooks = 0;
     while let Next::Say(emitted) = engine.step() {
@@ -148,10 +158,10 @@ fn the_flags_of_the_stream_are_taken_and_held_to_the_rules_of_claude_code() {
             taken.print,
             taken.input_format.as_deref(),
             taken.verbose,
-            taken.replay,
+            (taken.replay, taken.hook_events),
             taken.prompt_tool.as_deref(),
         ),
-        (true, Some(FORMAT), true, true, Some(PROMPT_TOOL))
+        (true, Some(FORMAT), true, (true, false), Some(PROMPT_TOOL))
     );
     assert_eq!(
         (
@@ -196,6 +206,7 @@ fn the_flags_of_the_stream_are_taken_and_held_to_the_rules_of_claude_code() {
             "--verbose",
         ],
         vec!["-p", "--input-format", "stream-json", "--session-id", "s1"],
+        vec!["-p", "--include-hook-events", "--session-id", "s1"],
         vec![
             "--output-format",
             "stream-json",
@@ -247,6 +258,658 @@ fn the_flags_of_the_stream_are_taken_and_held_to_the_rules_of_claude_code() {
             Claude.started(&args(&refused)).is_err(),
             "{refused:?} is taken"
         );
+    }
+}
+
+/// What each line says of what goes on in the session: a state, the kinds of the set in the background, or a hook
+/// with its name and how it ended, and of every other line its kind.
+fn goes_on(lines: &[Value]) -> Vec<String> {
+    let word = |value: &Value| value.as_str().unwrap_or("?").to_owned();
+    let of = |(line, kind): (&Value, String)| match kind.as_str() {
+        "system/session_state_changed" => word(&line["state"]),
+        "system/background_tasks_changed" => {
+            let tasks = line["tasks"].as_array().expect("a list");
+            let kinds: Vec<String> = tasks.iter().map(|task| word(&task["task_type"])).collect();
+            format!("[{}]", kinds.join(" "))
+        }
+        "system/hook_started" => format!("{} begins", word(&line["hook_name"])),
+        "system/hook_response" => {
+            let (name, outcome) = (word(&line["hook_name"]), word(&line["outcome"]));
+            format!("{name} {outcome} {}", line["exit_code"])
+        }
+        _ => kind,
+    };
+    lines.iter().zip(kinds(lines)).map(of).collect()
+}
+
+/// A prompt, which nobody typed where `nobody` says so.
+fn prompt(text: &str, nobody: bool) -> Step {
+    Step::Prompt {
+        text: text.into(),
+        nobody,
+    }
+}
+
+/// A call of this tool which ran, and which has what it starts run on in the background where `on` says so.
+fn call(id: &str, tool: &str, on: bool) -> Step {
+    Step::Tool {
+        id: id.into(),
+        name: tool.into(),
+        input: json!({ "run_in_background": on }).to_string(),
+        takes_ms: 10,
+        ends: ToolEnd::Result {
+            text: "Done.".into(),
+        },
+    }
+}
+
+/// These steps as a script whose session starts first and ends with 0, each step 10 ms behind the one before it.
+fn steps(steps: Vec<Step>) -> Script {
+    let start = Step::Start { resumed_from: None };
+    let steps = iter::once(start)
+        .chain(steps)
+        .chain([Step::End { exit: 0 }]);
+    of_claude((0..).step_by(10).zip(steps).collect())
+}
+
+/// What the session of these steps writes, with these flags beside those of a headless start, where it is asked for
+/// what it does and where it is not.
+fn asked_and_not(script: &Script, flags: &[&'static str]) -> [Vec<Value>; 2] {
+    [true, false].map(|tells| {
+        let stream = Stream::new(started(&headless(flags)), KeySource::None).telling(tells);
+        let surfaces = Surfaces(vec![Surface::HookCommand, Surface::Stream]);
+        lines_of(Engine::new(script.clone(), Box::new(stream), surfaces)).0
+    })
+}
+
+/// A session says that it works, waits for the person and rests where it is asked to, and each state once. One that
+/// is asked for nothing says the rest alone, line for line.
+#[test]
+fn a_session_says_what_goes_on_in_it_where_it_is_asked_to() {
+    let (id, tool) = ("call-1".to_owned(), "Bash".to_owned());
+    let script = steps(vec![
+        // A request outside a turn is no work of the agent's.
+        request(1, 1, 1),
+        prompt("Run it.", false),
+        Step::Permission {
+            id: id.clone(),
+            tool: tool.clone(),
+            input: "{}".into(),
+        },
+        Step::Decided {
+            id,
+            tool,
+            verdict: Decision::Allow,
+        },
+        call("call-1", "Bash", false),
+        Step::Question {
+            id: "question-1".into(),
+            text: "Which one?".into(),
+        },
+        Step::Stop,
+    ]);
+    let [lines, unasked] = asked_and_not(&script, &[]);
+    assert_eq!(
+        goes_on(&lines),
+        [
+            "system/init",
+            "assistant",
+            "running",
+            "user",
+            "control_request",
+            "requires_action",
+            "running",
+            "assistant",
+            "user",
+            "control_request",
+            "requires_action",
+            "result/success",
+            "idle",
+        ]
+    );
+    // Each has the time of the step that says it.
+    let times: Vec<&Value> = (lines.iter())
+        .filter(|line| line["state"].is_string())
+        .map(|line| &line["written_at"])
+        .collect();
+    let at = |ms: i64| {
+        let at = Timestamp::from_unix_millis(script.start_ms + ms).expect("a time");
+        json!(at.to_string())
+    };
+    assert_eq!(
+        times,
+        [20, 30, 40, 60, 70].map(at).iter().collect::<Vec<_>>()
+    );
+    let rest = |lines: &[Value]| -> Vec<Value> {
+        let is_state = |line: &&Value| line["subtype"] == json!("session_state_changed");
+        (lines.iter().filter(|line| !is_state(line)))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(unasked, rest(&lines));
+    // Without the prompt tool it asks nobody on its stream, so it waits for nobody there.
+    let alone = Stream::new(
+        started(&["-p", "--output-format", FORMAT, "--verbose"]),
+        KeySource::None,
+    );
+    let surfaces = Surfaces(vec![Surface::Stream]);
+    let engine = Engine::new(script.clone(), Box::new(alone.telling(true)), surfaces);
+    let states: Vec<String> = (goes_on(&lines_of(engine).0).into_iter())
+        .filter(|said| ["idle", "running", "requires_action"].contains(&said.as_str()))
+        .collect();
+    assert_eq!(states, ["running", "idle"]);
+}
+
+/// A worker and a command go on behind the end of their turn, as in a live session: no `idle` comes while the worker
+/// runs, and one comes beside the command. Each leaves the set by itself, a prompt that nobody typed changes nothing
+/// of it, and a call that failed left nothing.
+#[test]
+fn what_runs_in_the_background_is_named_until_it_is_over() {
+    let over = |id: &str| Step::Over { id: id.into() };
+    let mut failed = call("call-3", "Bash", true);
+    if let Step::Tool { ends, .. } = &mut failed {
+        *ends = ToolEnd::Failure {
+            text: "No such folder.".into(),
+        };
+    }
+    let script = steps(vec![
+        prompt("Run them.", false),
+        call("call-1", "Bash", true),
+        call("call-2", "Agent", true),
+        failed,
+        Step::Stop,
+        over("call-2"),
+        over("call-2"),
+        prompt("The worker is over.", true),
+        Step::Stop,
+        prompt("A hook woke the session.", true),
+        Step::Stop,
+        over("call-1"),
+        prompt("The command is over.", true),
+        Step::Stop,
+    ]);
+    let [lines, unasked] = asked_and_not(&script, &[]);
+    assert_eq!(
+        goes_on(&lines),
+        [
+            "system/init",
+            "running",
+            "user",
+            "assistant",
+            "[local_bash]",
+            "user",
+            "assistant",
+            "[local_bash local_agent]",
+            "user",
+            "assistant",
+            "user",
+            "result/success",
+            "[local_bash]",
+            "user",
+            "result/success",
+            "idle",
+            "running",
+            "user",
+            "result/success",
+            "idle",
+            "[]",
+            "running",
+            "user",
+            "result/success",
+            "idle",
+        ]
+    );
+    assert!(unasked.iter().all(|line| line.get("tasks").is_none()));
+    let set = lines.iter().find(|line| line["tasks"].is_array());
+    assert_eq!(
+        set.expect("a set")["tasks"],
+        json!([{
+            "task_id": "call-1", "run_id": "call-1", "task_type": "local_bash", "description": "Bash",
+            "start_time": script.start_ms,
+        }])
+    );
+}
+
+/// A script has the harness say a state where the stand-in would not: `idle` before the `result` of its turn, which
+/// then has none behind it, and a state once more.
+#[test]
+fn a_script_can_say_a_state_before_the_end_of_its_turn_and_again() {
+    let script = steps(vec![
+        prompt("Run it.", false),
+        Step::State(State::Running),
+        Step::State(State::Idle),
+        Step::Stop,
+        Step::State(State::Idle),
+        Step::State(State::RequiresAction),
+    ]);
+    let [lines, unasked] = asked_and_not(&script, &[]);
+    assert_eq!(
+        goes_on(&lines),
+        [
+            "system/init",
+            "running",
+            "user",
+            "running",
+            "idle",
+            "result/success",
+            "idle",
+            "requires_action",
+        ]
+    );
+    assert_eq!(goes_on(&unasked), ["system/init", "user", "result/success"]);
+}
+
+/// A hook for which the session does not wait ends where its script says so: behind the end of its turn, before the
+/// turn that the session begins by itself, or never. At a point at which the harness never says that one began, its
+/// end alone has a line.
+#[test]
+fn a_hook_that_the_session_does_not_wait_for_ends_behind_the_turn() {
+    let hook = |id: &str, point: &str, exit| Step::Hook {
+        id: id.into(),
+        point: point.into(),
+        exit,
+    };
+    let script = steps(vec![
+        prompt("Run it.", false),
+        hook("first", "PostToolUse:Bash", None),
+        hook("other", "PreCompact", None),
+        Step::Stop,
+        hook("other", "PreCompact", Some(0)),
+        hook("first", "PostToolUse:Bash", Some(2)),
+        prompt("The hook woke the session.", true),
+        hook("second", "Stop", None),
+        Step::Stop,
+    ]);
+    let [lines, _] = asked_and_not(&script, &["--include-hook-events"]);
+    assert_eq!(
+        goes_on(&lines),
+        [
+            "system/init",
+            "running",
+            "user",
+            "PostToolUse:Bash begins",
+            "result/success",
+            "idle",
+            "PreCompact success 0",
+            "PostToolUse:Bash error 2",
+            "running",
+            "user",
+            "Stop begins",
+            "result/success",
+            "idle",
+        ]
+    );
+    let of_hooks: Vec<String> = (lines.iter())
+        .filter(|line| line.get("hook_id").is_some())
+        .map(|line| format!("{} {}", line["hook_id"], line["hook_event"]))
+        .collect();
+    let expected = [
+        r#""first" "PostToolUse""#,
+        r#""other" "PreCompact""#,
+        r#""first" "PostToolUse""#,
+        r#""second" "Stop""#,
+    ];
+    assert_eq!(of_hooks, expected);
+    let [unasked, _] = asked_and_not(&script, &[]);
+    assert!(unasked.iter().all(|line| line.get("hook_id").is_none()));
+}
+
+/// The line on a command that a hook of the settings runs, by the input of the hook.
+fn of_a_hook_at(input: &Value, nth: u64, ran: Option<&Ran>) -> Option<Value> {
+    let text = input.to_string();
+    let line = of_a_hook((text.as_bytes(), 4, nth, START_MS), ran)?;
+    assert_eq!((line.surface, line.answered), (Surface::Stream, false));
+    assert!(line.bytes.ends_with(b"\n"));
+    Some(serde_json::from_slice(&line.bytes).expect("a line is JSON"))
+}
+
+/// The two lines on one command name it by one id and no other command has it, and the last one says how it ended.
+/// A hook at the end of the session has none, and neither has one of a worker or of an input that is none.
+#[test]
+fn a_command_of_a_hook_is_said_to_begin_and_to_end_as_it_did() {
+    let input = json!({ "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash" });
+    let ran = |answer: Option<&str>, exit| Ran {
+        answer: answer.map(|text| text.as_bytes().to_vec()),
+        exit,
+    };
+    for (ran, expected) in [
+        (ran(Some("{}"), Some(0)), "PreToolUse:Bash success 0"),
+        (ran(Some(""), Some(2)), "PreToolUse:Bash error 2"),
+        // It did not start, a signal ended it, or its wait was over.
+        (ran(None, Some(1)), "PreToolUse:Bash error 1"),
+        (ran(Some(""), None), "PreToolUse:Bash error null"),
+        (ran(None, None), "PreToolUse:Bash cancelled null"),
+    ] {
+        let ended = of_a_hook_at(&input, 0, Some(&ran)).expect("a line");
+        assert_eq!(ended.get("exit_code").is_some(), ran.exit.is_some());
+        assert_eq!(goes_on(&[ended]), [expected]);
+    }
+    let well = ran(Some(""), Some(0));
+    let lines: Vec<Value> = [(0, None), (0, Some(&well)), (1, None), (1, Some(&well))]
+        .into_iter()
+        .filter_map(|(nth, ran)| of_a_hook_at(&input, nth, ran))
+        .collect();
+    let ids: Vec<&Value> = lines.iter().map(|line| &line["hook_id"]).collect();
+    assert_eq!((ids[0], ids[2]), (ids[1], ids[3]));
+    assert_ne!(ids[0], ids[2]);
+    let own: BTreeSet<String> = lines.iter().map(|line| line["uuid"].to_string()).collect();
+    assert_eq!(own.len(), 4);
+    let with = |key: &str, value: &str| {
+        let mut input = input.clone();
+        input[key] = json!(value);
+        input
+    };
+    for (input, lines) in [
+        (with("hook_event_name", "SessionStart"), true),
+        (with("hook_event_name", "SessionEnd"), false),
+        (with("agent_id", "worker"), false),
+        (json!([]), false),
+    ] {
+        for ran in [None, Some(&well)] {
+            let line = of_a_hook_at(&input, 0, ran);
+            assert_eq!(line.is_some(), lines, "{input}");
+        }
+    }
+}
+
+/// The keys of a line, each with the type of a value that is no text.
+fn keys(line: &Value) -> String {
+    let fields = line.as_object().expect("an object");
+    let mut keys: Vec<String> = (fields.iter())
+        .map(|(key, value)| match value {
+            Value::String(text) => {
+                assert!(!text.is_empty(), "{key}");
+                key.clone()
+            }
+            Value::Number(_) => format!("{key}: number"),
+            Value::Array(_) => format!("{key}: list"),
+            _ => format!("{key}: another"),
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.join(" ")
+}
+
+/// The keys of each of the lines and the type of each value, as a live session of Claude Code 2.1.354 had them.
+#[test]
+fn the_lines_on_what_goes_on_have_the_keys_of_claude_code() {
+    let script = steps(vec![prompt("Run it.", false), call("call-1", "Bash", true)]);
+    let [mut lines, _] = asked_and_not(&script, &[]);
+    let input = json!({ "session_id": "s1", "hook_event_name": "Stop" });
+    let well = Ran {
+        answer: Some(Vec::new()),
+        exit: Some(0),
+    };
+    lines.extend([None, Some(&well)].map(|ran| of_a_hook_at(&input, 0, ran).expect("a line")));
+    for (subtype, expected) in [
+        (
+            "session_state_changed",
+            "session_id state subtype type uuid written_at",
+        ),
+        (
+            "background_tasks_changed",
+            "session_id subtype tasks: list type uuid written_at",
+        ),
+        (
+            "hook_started",
+            "hook_event hook_id hook_name session_id subtype type uuid written_at",
+        ),
+        (
+            "hook_response",
+            "exit_code: number hook_event hook_id hook_name outcome output session_id stderr stdout subtype type uuid written_at",
+        ),
+    ] {
+        let line = lines.iter().find(|line| line["subtype"] == json!(subtype));
+        assert_eq!(keys(line.expect("a line")), expected, "{subtype}");
+    }
+}
+
+/// An interrupt ends the turn, and the session comes to rest, but where a worker goes on in the background. A session
+/// says each state once, where it changes.
+#[test]
+fn an_interrupted_session_comes_to_rest() {
+    for (tool, expected) in [
+        ("Bash", &["running", "idle", "running", "idle"][..]),
+        ("Agent", &["running"]),
+    ] {
+        assert_eq!(states_of_an_interrupt(tool), expected, "{tool}");
+    }
+}
+
+/// The states that a session says which starts a call of `tool` in the background, is interrupted, is given another
+/// prompt and ends its turn.
+fn states_of_an_interrupt(tool: &str) -> Vec<String> {
+    let script = of_claude(vec![
+        (0, Step::Start { resumed_from: None }),
+        (
+            0,
+            Step::Prompt {
+                text: "Count.".into(),
+                nobody: false,
+            },
+        ),
+        (1, call("call-1", tool, true)),
+        (2, Step::Await(Awaited::Interrupt)),
+        (3, Step::Await(Awaited::FollowUp)),
+        (4, Step::Stop),
+        (5, Step::End { exit: 0 }),
+    ]);
+    let stream = Stream::new(started(&headless(&[])), KeySource::None).telling(true);
+    let mut engine = Engine::new(script, Box::new(stream), Surfaces(vec![Surface::Stream]));
+    engine.came(Came::Interrupt);
+    engine.came(Came::FollowUp("Go on.".into()));
+    (goes_on(&lines_of(engine).0).into_iter())
+        .filter(|said| ["idle", "running", "requires_action"].contains(&said.as_str()))
+        .collect()
+}
+
+/// A turn is named by an id of the harness's own. The hooks of one turn have one, those of another turn another, and
+/// none has the id under which a prompt came. No line of the stream names it. A prompt that comes while a turn runs
+/// joins that turn, and the end of the session has the id of the last one.
+#[test]
+fn no_hook_names_its_turn_by_the_id_under_which_the_prompt_came() {
+    let script = of_claude(
+        (0..)
+            .zip([
+                Step::Start { resumed_from: None },
+                Step::Await(Awaited::FollowUp),
+                call("call-1", "Bash", false),
+                call("call-2", "Bash", false),
+                Step::Stop,
+                Step::Await(Awaited::FollowUp),
+                call("call-3", "Bash", false),
+                Step::Await(Awaited::FollowUp),
+                call("call-4", "Bash", false),
+                Step::Await(Awaited::Interrupt),
+                prompt("Nobody typed it.", true),
+                call("call-5", "Bash", false),
+                Step::Stop,
+                Step::End { exit: 0 },
+            ])
+            .collect(),
+    );
+    let stream = Stream::new(started(&headless(&[])), KeySource::None).telling(true);
+    let reader = stream.reader();
+    let surfaces = Surfaces(vec![Surface::HookCommand, Surface::Stream]);
+    let mut engine = Engine::new(script, Box::new(Asking(Box::new(stream))), surfaces);
+    let given = ["given-1", "given-2", "given-3"];
+    for id in given {
+        let line =
+            json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": id } });
+        engine.came(reader.takes(line.to_string().as_bytes()).expect("a prompt"));
+    }
+    engine.came(Came::Interrupt);
+    let (mut named, mut lines) = (Vec::new(), String::new());
+    while let Next::Say(emitted) = engine.step() {
+        for one in emitted {
+            let text = String::from_utf8(one.bytes).expect("a text");
+            if one.surface == Surface::Stream {
+                lines.push_str(&text);
+                continue;
+            }
+            engine.answered(one.surface, b"{}");
+            let input: Value = serde_json::from_str(&text).expect("the input of a hook");
+            named.extend(input["prompt_id"].as_str().map(str::to_owned));
+        }
+    }
+    assert!(given.iter().all(|id| lines.contains(id)), "{lines}");
+    let turns: BTreeSet<&String> = named.iter().collect();
+    assert_eq!(turns.len(), 3, "{named:?}");
+    for id in &turns {
+        assert!(
+            !given.contains(&id.as_str()) && !lines.contains(*id),
+            "{id}"
+        );
+    }
+    let [first, second, third] = [0, 2, 4].map(|at| &named[at]);
+    assert_eq!(
+        named.iter().collect::<Vec<_>>(),
+        [first, first, second, second, third, third],
+        "the five calls and the end of the session"
+    );
+}
+
+/// A worker does not know which turn of its parent started it: its hooks name the first, in each turn of its own.
+#[test]
+fn the_hooks_of_a_worker_name_the_first_turn_of_its_parent() {
+    let script = Script {
+        session: "explore".into(),
+        parent: Some("coordinator".into()),
+        ..steps(vec![
+            prompt("Look.", false),
+            Step::Stop,
+            prompt("Look again.", false),
+            call("call-1", "Bash", false),
+            Step::Stop,
+        ])
+    };
+    let surfaces = Surfaces(vec![Surface::HookCommand]);
+    let mut engine = Engine::new(script, Box::new(Asking(Box::new(Claude))), surfaces);
+    let mut named = Vec::new();
+    while let Next::Say(emitted) = engine.step() {
+        for one in emitted {
+            engine.answered(one.surface, b"{}");
+            let input: Value = serde_json::from_slice(&one.bytes).expect("the input of a hook");
+            let word = |key: &str| input[key].as_str().unwrap_or("?").to_owned();
+            named.push((word("hook_event_name"), word("prompt_id")));
+        }
+    }
+    let expected = [
+        "SubagentStart",
+        "SubagentStop",
+        "PreToolUse",
+        "SubagentStop",
+    ]
+    .map(|point| (point.to_owned(), "coordinator.prompt".to_owned()));
+    assert_eq!(named, expected);
+}
+
+/// The `result` of a turn is that of the whole turn, from the prompt that began it, also where another prompt joined
+/// it. The next turn counts for itself.
+#[test]
+fn the_result_of_a_turn_that_a_prompt_joined_counts_from_its_first_prompt() {
+    let script = steps(vec![
+        prompt("One.", false),
+        request(1, 1, 1),
+        Step::Decided {
+            id: "call-1".into(),
+            tool: "Bash".into(),
+            verdict: Decision::Deny,
+        },
+        prompt("Two.", false),
+        request(2, 1, 1),
+        Step::Stop,
+        prompt("Three.", false),
+        request(4, 1, 1),
+        Step::Stop,
+    ]);
+    let [_, lines] = asked_and_not(&script, &[]);
+    let results: Vec<_> = (lines.iter())
+        .filter(|line| line["type"] == "result")
+        .map(|line| {
+            (
+                line["num_turns"].as_u64(),
+                line["duration_ms"].as_u64(),
+                line["usage"]["input_tokens"].as_u64(),
+                line["permission_denials"].as_array().map(Vec::len),
+            )
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (Some(2), Some(50), Some(3), Some(1)),
+            (Some(1), Some(20), Some(4), Some(0)),
+        ]
+    );
+}
+
+/// A prompt that came under an id is named as the session takes it up, behind the word that it works, and once. One
+/// that came without an id is not, and neither is any where nobody asked for what goes on.
+#[test]
+fn a_prompt_that_came_under_an_id_is_named_as_it_is_taken_up() {
+    let script = || {
+        of_claude(vec![
+            (0, Step::Start { resumed_from: None }),
+            (1, Step::Await(Awaited::FollowUp)),
+            (2, Step::Stop),
+            (3, Step::Await(Awaited::FollowUp)),
+            (4, Step::Stop),
+            (5, Step::Await(Awaited::FollowUp)),
+            (6, Step::Stop),
+            (7, Step::End { exit: 0 }),
+        ])
+    };
+    let line = |text: &str, id: Option<&str>| {
+        let mut line = json!({ "type": "user", "message": { "role": "user", "content": text } });
+        if let Some(id) = id {
+            line["uuid"] = json!(id);
+        }
+        line.to_string().into_bytes()
+    };
+    for tells in [true, false] {
+        let stream = Stream::new(started(&headless(&[])), KeySource::None).telling(tells);
+        let reader = stream.reader();
+        let mut engine = Engine::new(script(), Box::new(stream), Surfaces(vec![Surface::Stream]));
+        for (text, id) in [
+            ("Count.", Some("prompt-1")),
+            ("Go on.", None),
+            ("Count.", Some("prompt-3")),
+        ] {
+            engine.came(reader.takes(&line(text, id)).expect("a prompt"));
+        }
+        let lines = lines_of(engine).0;
+        let named: Vec<(&Value, &Value, &Value)> = (lines.iter().zip(&lines[1..]))
+            .filter(|(_, line)| line["type"] == json!("command_lifecycle"))
+            .map(|(before, line)| (&before["state"], &line["state"], &line["command_uuid"]))
+            .collect();
+        // As the record of the line in `hive_claude::launch::stream` has them, which names no `uuid` of its own.
+        let told = lines
+            .iter()
+            .find(|line| line["type"] == json!("command_lifecycle"));
+        assert!(
+            told.is_none_or(|line| keys(line) == "command_uuid session_id state type written_at"),
+            "{told:?}"
+        );
+        let (works, begins) = (&json!("running"), &json!("started"));
+        let (first, third) = (&json!("prompt-1"), &json!("prompt-3"));
+        let expected = [(works, begins, first), (works, begins, third)];
+        assert_eq!(named, if tells { &expected[..] } else { &[] });
+        assert!(reader.takes(&line("", Some("prompt-4"))).is_none());
+    }
+}
+
+/// The one value of the variable that the page of the harness names asks for the state.
+#[test]
+fn the_state_is_asked_for_by_the_variable() {
+    for (value, asks) in [
+        (Some("1"), true),
+        (Some("true"), false),
+        (Some("0"), false),
+        (Some(""), false),
+        (None, false),
+    ] {
+        assert_eq!(tells_states(value.map(OsStr::new)), asks, "{value:?}");
     }
 }
 
@@ -650,6 +1313,178 @@ fn harness(scratch: &Scratch, script: &Script) -> Folder {
     folder.install(Some(version));
     folder.script(script.clone());
     folder
+}
+
+/// The program says each command that the hooks of `--settings` run, with the exit code that it had, where the flag
+/// asks for it, and its state where the variable does. It says no hook that it does not run, as the one at the end of
+/// a turn, and none at the end of the session.
+#[test]
+fn the_program_says_the_hooks_that_it_runs_and_its_state_where_it_is_asked_to() {
+    let scratch = Scratch::new();
+    let script = steps(vec![
+        prompt("Run it.", false),
+        call("call-1", "Bash", false),
+        Step::Stop,
+    ]);
+    let folder = harness(&scratch, &script);
+    // The program itself as the command of a hook: it ends with 2 where its words say nothing to it, and as a shim
+    // with 1 where nobody can be at the address.
+    let command = |words: &[&str]| {
+        let program = the_program().display().to_string();
+        json!({ "type": "command", "command": program, "args": words, "timeout": 60 })
+    };
+    let (one, two) = (["shim", "hook", "--to", "nowhere"], ["shim"]);
+    let settings = json!({ "hooks": {
+        "SessionStart": [{ "hooks": [command(&one)] }],
+        "PreToolUse": [{ "hooks": [command(&two), command(&one)] }],
+        "Stop": [{ "hooks": [command(&one)] }],
+        "SessionEnd": [{ "hooks": [command(&one)] }],
+    } });
+    let file = scratch.path().join("given.json");
+    std::fs::write(&file, settings.to_string()).expect("the settings of the test");
+    let file = file.display().to_string();
+    let at_the_start = ["SessionStart begins", "SessionStart error 1"];
+    let before_the_call = [
+        "PreToolUse:Bash begins",
+        "PreToolUse:Bash error 2",
+        "PreToolUse:Bash begins",
+        "PreToolUse:Bash error 1",
+    ];
+    let plain = ["system/init", "user", "assistant", "user", "result/success"];
+    for (given, flag, tells) in [
+        (true, true, true),
+        (true, true, false),
+        (true, false, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let mut flags = HEADLESS.to_vec();
+        if given {
+            flags.extend(["--settings", &file]);
+        }
+        if flag {
+            flags.push("--include-hook-events");
+        }
+        let mut vars: Vec<(&str, OsString)> = vec![
+            (HOME, folder.installed().folder().as_os_str().to_owned()),
+            (DIALECT, HARNESS.into()),
+        ];
+        if tells {
+            vars.push((STATES, "1".into()));
+        }
+        let (written, code) = Process::start(&flags, &vars).rest();
+        let lines: Vec<Value> = (written.iter())
+            .map(|line| serde_json::from_str(line).expect("a line of the stream is JSON"))
+            .collect();
+        let mut expected = plain.map(str::to_owned).to_vec();
+        if tells {
+            expected.push("idle".into());
+            expected.insert(1, "running".into());
+        }
+        if given && flag {
+            // Before the call, which stands behind the prompt.
+            let call = expected.iter().position(|word| word == "assistant");
+            let call = call.expect("a call");
+            expected.splice(call..call, before_the_call.map(str::to_owned));
+            expected.splice(0..0, at_the_start.map(str::to_owned));
+        }
+        assert_eq!(
+            (goes_on(&lines), code),
+            (expected, 0),
+            "settings {given}, flag {flag}, variable {tells}: look at Session::place in crates/hive-testkit/src/fake/program.rs"
+        );
+    }
+}
+
+/// The line that a hook began stands on the stream while its command runs, and its end follows. A command that outlasts
+/// its wait is ended, and its hook is said to be cancelled, without an exit code. The hooks of each call have an id of
+/// their own and the time of the call.
+#[test]
+fn a_hook_is_said_to_begin_before_its_command_ends_and_to_be_cancelled_where_it_outlasts_its_wait()
+{
+    let scratch = Scratch::new();
+    let script = steps(vec![
+        prompt("Run them.", false),
+        call("call-1", "Bash", false),
+        call("call-2", "Edit", false),
+        Step::Stop,
+    ]);
+    let folder = harness(&scratch, &script);
+    // The command of the first call is held until the test lets it go, and that of the second for good.
+    let (lets_go, let_go) = mpsc::channel::<()>();
+    let (let_go, asked) = (Mutex::new(let_go), AtomicUsize::new(0));
+    let catcher = Catcher::start(move |_| {
+        if asked.fetch_add(1, Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let let_go = let_go.lock().unwrap_or_else(PoisonError::into_inner);
+        let_go.recv_timeout(WAIT).ok().map(|()| Vec::new())
+    })
+    .unwrap_or_else(|error| panic!("the catcher did not start: {error}"));
+    let (program, to) = (
+        the_program().display().to_string(),
+        catcher.address().to_string(),
+    );
+    let hook = |tool: &str, wait: f64| {
+        json!({ "matcher": tool, "hooks": [{
+            "type": "command", "command": program, "args": ["shim", "hook", "--to", to], "timeout": wait,
+        }] })
+    };
+    let settings = json!({ "hooks": { "PreToolUse": [hook("Bash", 60.0), hook("Edit", 0.25)] } });
+    let file = scratch.path().join("given.json");
+    std::fs::write(&file, settings.to_string()).expect("the settings of the test");
+    let file = file.display().to_string();
+    let flags = headless(&["--include-hook-events"]);
+    let flags: Vec<&str> = flags.into_iter().chain(["--settings", &file]).collect();
+    let vars: Vec<(&str, OsString)> = vec![
+        (HOME, folder.installed().folder().as_os_str().to_owned()),
+        (DIALECT, HARNESS.into()),
+    ];
+    let mut process = Process::start(&flags, &vars);
+    // Where the line came behind the command, none would come here: the command waits for this test.
+    let mut written: Vec<String> = (0..3).map(|_| process.line()).collect();
+    lets_go.send(()).expect("the command waits");
+    let (rest, code) = process.rest();
+    written.extend(rest);
+    let lines: Vec<Value> = (written.iter())
+        .map(|line| serde_json::from_str(line).expect("a line of the stream is JSON"))
+        .collect();
+    assert_eq!(
+        (goes_on(&lines), code),
+        (
+            [
+                "system/init",
+                "user",
+                "PreToolUse:Bash begins",
+                "PreToolUse:Bash success 0",
+                "assistant",
+                "user",
+                "PreToolUse:Edit begins",
+                "PreToolUse:Edit cancelled null",
+                "assistant",
+                "user",
+                "result/success",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            0
+        ),
+        "look at Session::place in crates/hive-testkit/src/fake/program.rs and at Commands::run in crates/hive-testkit/src/fake/carry.rs"
+    );
+    let of_hooks: Vec<(&Value, &Value)> = (lines.iter())
+        .filter(|line| line.get("hook_id").is_some())
+        .map(|line| (&line["hook_id"], &line["written_at"]))
+        .collect();
+    let [first, first_end, second, second_end] = of_hooks[..] else {
+        panic!("two hooks with two lines each: {of_hooks:?}");
+    };
+    assert_eq!((first, second), (first_end, second_end));
+    assert_ne!(first.0, second.0, "two calls, and two hooks");
+    let at = |ms: i64| {
+        let at = Timestamp::from_unix_millis(script.start_ms + ms).expect("a time");
+        json!(at.to_string())
+    };
+    assert_eq!((first.1, second.1), (&at(20), &at(30)));
 }
 
 #[test]

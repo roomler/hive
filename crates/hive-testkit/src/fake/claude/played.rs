@@ -1523,9 +1523,11 @@ fn a_case_writes_its_transcripts_and_posts_its_telemetry_where_its_variables_say
     assert_eq!(lines[1]["type"], "permission-mode");
     let prompt = &played.inputs_of("UserPromptSubmit")[0];
     assert!(
-        lines.iter().any(
-            |line| line["promptId"] == prompt["prompt_id"] && line["origin"]["kind"] == "human"
-        ),
+        lines
+            .iter()
+            .any(|line| line["promptId"] == prompt["prompt_id"]
+                && line["uuid"] != line["promptId"]
+                && line["origin"]["kind"] == "human"),
         "{lines:#?}"
     );
     let mut requests = Vec::new();

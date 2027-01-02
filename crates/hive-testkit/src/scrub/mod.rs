@@ -285,6 +285,11 @@ const NATIVE_LINE: &[(&str, Class)] = &[
     ("step.await", Class::Keep),
     ("step.end.exit", Class::Keep),
     ("step.orphan.new_session", Class::Keep),
+    ("step.hook.id", Class::Id),
+    ("step.hook.point", Class::Keep),
+    ("step.hook.exit", Class::Keep),
+    ("step.over.id", Class::Id),
+    ("step.state", Class::Keep),
 ];
 
 impl Rules {
@@ -1503,7 +1508,7 @@ mod tests {
     use super::*;
     use crate::fake::dialect::Moment;
     use crate::fake::native::{HARNESS, LINE, Line, Reply};
-    use crate::fake::script::{Awaited, Decision, Step, ToolEnd, Usage};
+    use crate::fake::script::{Awaited, Decision, State, Step, ToolEnd, Usage};
 
     /// A folder of a test's own under the folder of temporary files, gone at its end.
     struct Scratch(PathBuf);
@@ -3209,6 +3214,13 @@ mod tests {
             Step::Await(Awaited::FollowUp),
             Step::Stop,
             Step::Orphan { new_session: true },
+            Step::Hook {
+                id: text("i"),
+                point: text("p"),
+                exit: Some(0),
+            },
+            Step::Over { id: text("i") },
+            Step::State(State::Idle),
             Step::End { exit: 0 },
         ]);
         // A step that the dialect gains is a step that this list and the rules gain.
@@ -3228,6 +3240,9 @@ mod tests {
                 | Step::Await(_)
                 | Step::Stop
                 | Step::Orphan { .. }
+                | Step::Hook { .. }
+                | Step::Over { .. }
+                | Step::State(_)
                 | Step::End { .. } => {}
             }
         }

@@ -30,6 +30,7 @@
 //! | `HIVE_FAKE_END_WAIT_MS` | how long the end of a session that its conductor ended waits for its standard output and to say why it ends, in milliseconds, 1000 where it is not set |
 //! | `HIVE_FAKE_CASE` | a case of Claude Code that the session plays in the place of a script, by its name (`claude/case.rs`) |
 //! | `HIVE_FAKE_ORDER` | the order in which the points of a case that the harness fires side by side arrive: `harness`, where it is not set, or `reversed` |
+//! | `ANTHROPIC_API_KEY`, `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` | Claude Code's own: where the stream says that its key comes from, and whether it says what the session does (`claude/stream.rs`) |
 //!
 //! **A program that something else starts by itself**, as a daemon that finds it on its path, gets the
 //! variables that this one gives, and Hive gives a session that it launches none of its own. So a test puts
@@ -80,6 +81,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::carry::Ends;
+use super::claude::{settings, stream};
 use super::engine::{Surface, Surfaces};
 use super::orphan;
 use crate::runner::process::{Ended, Group};
@@ -116,7 +118,13 @@ pub const CASE: &str = "HIVE_FAKE_CASE";
 /// side.
 pub const ORDER: &str = "HIVE_FAKE_ORDER";
 
-/// Every variable that a session reads, for a runner that starts one with none that it inherited.
+/// The variables that say what a session does and writes, for a runner that starts one with none of them that it
+/// inherited: those of the kit, and those of Claude Code's own that change what its stream says.
+///
+/// A session reads these beside them, and a runner that wants none inherited takes them away by name:
+/// `CLAUDE_CONFIG_DIR`, the folder of the configuration, which a case needs its runner to name, and where a command of
+/// a hook may need a shell, `PATH` and `CLAUDE_CODE_GIT_BASH_PATH`, by which the shells of the node are found. A case
+/// passes the variables of the system on to its hooks as well (`claude/hooks.rs`, `SYSTEM`).
 pub const VARIABLES: &[&str] = &[
     HOME,
     DIALECT,
@@ -130,6 +138,8 @@ pub const VARIABLES: &[&str] = &[
     END_WAIT_MS,
     CASE,
     ORDER,
+    stream::KEY,
+    stream::STATES,
 ];
 
 /// What follows the name of the program in the name of the file of its variables.
@@ -150,7 +160,9 @@ pub fn put_beside(program: &Path, vars: &[(&str, &str)]) -> io::Result<()> {
 }
 
 /// The variables of a session: each as the environment of the process has it, and one that it does not have
-/// as the file beside the program says (the module words).
+/// as the file beside the program says (the module words). A variable that says what a session does or writes is read here
+/// and nowhere else. One that [`VARIABLES`] does not name stops the program at once, but for the folder of the
+/// configuration, so that no runner leaves out one that it does not know of.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Vars(BTreeMap<String, String>);
 
@@ -184,7 +196,7 @@ impl Vars {
 
     /// The text of the variable `name`.
     pub fn get(&self, name: &str) -> Option<String> {
-        match std::env::var_os(name) {
+        match std::env::var_os(listed(name)) {
             Some(value) => value.into_string().ok(),
             None => self.0.get(name).cloned(),
         }
@@ -192,8 +204,17 @@ impl Vars {
 
     /// The value of the variable `name`, which may be a path.
     pub fn os(&self, name: &str) -> Option<OsString> {
-        std::env::var_os(name).or_else(|| self.0.get(name).map(OsString::from))
+        std::env::var_os(listed(name)).or_else(|| self.0.get(name).map(OsString::from))
     }
+}
+
+/// This name of a variable, which a runner knows of.
+fn listed(name: &str) -> &str {
+    assert!(
+        VARIABLES.contains(&name) || name == settings::CONFIG_DIR,
+        "a session reads the variable {name}, which no runner takes away from it: name it in VARIABLES in crates/hive-testkit/src/fake/args.rs"
+    );
+    name
 }
 
 /// The wait for a hook where its variable is not set, in milliseconds.
@@ -2106,6 +2127,88 @@ mod tests {
         assert!(
             folder.running().is_empty() && folder.installed().said(SESSION) == 0,
             "--version played a session"
+        );
+    }
+
+    /// The code of a file of the sources before its tests. Its tests begin where the line behind `#[cfg(test)]` opens a
+    /// body: a line that names the file of a module of tests ends nothing. No code stands behind the first body of
+    /// tests, as clippy has it.
+    fn code_of(text: &str) -> &str {
+        let mark = "\n#[cfg(test)]\n";
+        let mut tests = text.match_indices(mark).map(|(at, _)| at).filter(|at| {
+            let behind = text[at + mark.len()..].lines().next();
+            behind.is_some_and(|line| line.ends_with('{'))
+        });
+        &text[..tests.next().unwrap_or(text.len())]
+    }
+
+    /// The files of the sources in this folder and below it, each with its code before its tests. A file of which the
+    /// cut leaves nothing that opens a body, though one stands in it, was cut too early.
+    fn code_below(folder: &Path, files: &mut Vec<(String, String)>) {
+        for entry in fs::read_dir(folder).expect("a folder of the sources") {
+            let path = entry.expect("an entry of the folder").path();
+            if path.is_dir() {
+                code_below(&path, files);
+            } else if path.extension().is_some_and(|ending| ending == "rs") {
+                let text = fs::read_to_string(&path).expect("a file of the sources");
+                let text = text.replace("\r\n", "\n");
+                let code = code_of(&text);
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let a_body = |text: &str| {
+                    (text.lines()).any(|line| line.ends_with('{') && !line.trim().starts_with("//"))
+                };
+                assert_eq!(
+                    a_body(code),
+                    a_body(&text),
+                    "no code of {} is looked at: look at code_of",
+                    path.display()
+                );
+                files.push((name.into_owned(), code.to_owned()));
+            }
+        }
+    }
+
+    /// A runner that takes [`VARIABLES`] away takes away every variable that says what a session does and writes:
+    /// [`Vars`] gives no other but the folder of the configuration, and what else of the fake harness reads the
+    /// environment is named here with its reason.
+    #[test]
+    fn no_session_reads_a_variable_that_no_runner_knows_of() {
+        for name in VARIABLES.iter().chain([&settings::CONFIG_DIR]) {
+            let _ = (Vars::default().get(name), Vars::default().os(name));
+        }
+        for read in [
+            |vars: Vars| vars.get("HIVE_FAKE_OF_NOBODY").is_some(),
+            |vars: Vars| vars.os("HIVE_FAKE_OF_NOBODY").is_some(),
+        ] {
+            let gave = std::panic::catch_unwind(|| read(Vars::default()));
+            assert!(
+                gave.is_err(),
+                "a session read a variable that VARIABLES does not name"
+            );
+        }
+        let mut files = Vec::new();
+        code_below(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fake"),
+            &mut files,
+        );
+        let mut reads: Vec<(&str, usize)> = (files.iter())
+            .map(|(name, code)| (name.as_str(), code.matches("env::var").count()))
+            .filter(|(_, reads)| *reads > 0)
+            .collect();
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                // Two of Vars, and three of a test that looks for the program and builds it.
+                ("args.rs", 5),
+                // What a hook gets of the system, by the names of hooks::SYSTEM.
+                ("hooks.rs", 2),
+                // The shim that reports the environment of a hook.
+                ("program.rs", 1),
+                // Where the shells of the node are: PATH and CLAUDE_CODE_GIT_BASH_PATH.
+                ("settings.rs", 2),
+            ],
+            "the fake harness reads the environment beside Vars: read a variable of a session through Vars in crates/hive-testkit/src/fake/args.rs"
         );
     }
 
