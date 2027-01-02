@@ -49,9 +49,9 @@ owners *args:
 # `suite` of `hive-adapter`), since cargo turns a feature on for every crate of one build.
 rust:
     cargo fmt --all --check
-    cargo clippy --workspace --all-targets -- -D warnings
     cargo build --workspace --exclude hive-testkit
-    cargo test --workspace
+    cargo test --workspace --no-fail-fast
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # The build plan: its pages, the tests of its scripts, and the ownership map against the plan and the tree.
 plan: docs-check
