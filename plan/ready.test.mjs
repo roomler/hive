@@ -340,3 +340,26 @@ test("the blocks of phase 3 are built from the freeze on, and nothing is accepte
     assert.equal(builtFromFreezeProblems([wrong]).length, 1, JSON.stringify(wrong));
   }
 });
+
+test("five blocks of phase 3 join the blocks of phase 2 that they started after, and are finished after them", () => {
+  const p = loadPlan("ahead");
+  const joined = { B43: ["B32", "B36"], B45: ["B31"], B48: ["B29", "B30"], B49: ["B37"], B50: ["B38"] };
+  for (const [id, others] of Object.entries(joined)) {
+    for (const other of others) {
+      assert.ok(p.byId[id].after.includes(other), `${id} joins ${other}`);
+      // It may start while that block is open, whatever it starts after itself.
+      assert.ok(!earlier(p, id).has(other), `${id} does not wait for ${other}`);
+      // It is not finished before it, in any calendar.
+      for (const opts of [...WIDTHS.map((width) => ({ width })), PROFILE, { width: 999 }]) {
+        const s = schedule(p, opts);
+        assert.ok(s.end[id] > s.end[other], `${JSON.stringify(opts)}: ${id} is finished after ${other}`);
+      }
+    }
+  }
+  // No block of phase 3 but these, and B70 and B71 before them, was given another order: B41 starts after B14.
+  const starts = Object.fromEntries(p.blocks.filter((b) => b.phase === 3 && !b.accept).map((b) => [b.id, b.deps]));
+  assert.deepEqual(starts, { B41: ["B14"], B42: ["B08"], B43: [], B44: ["B11", "B34"], B45: ["B11"], B46: ["B11", "B28"], B47: ["B34"], B48: [], B49: ["B20"], B50: [], B51: ["B11"], B70: ["B69"], B71: ["B69"] });
+  // The acceptances wait for both sides of each join.
+  for (const id of ["B40", "B52"]) for (const other of Object.values(joined).flat()) assert.ok(before(p, p.byId[id]).includes(other), `${id} starts after ${other}`);
+  for (const id of Object.keys(joined)) assert.ok(before(p, p.byId.B52).includes(id), `B52 starts after ${id}`);
+});
