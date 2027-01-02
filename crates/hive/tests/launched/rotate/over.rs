@@ -43,7 +43,7 @@ fn refuses(
 
 /// A session whose process was lost is held on, and the person may take it up in a terminal. The log says that it goes on
 /// then, and no process of Hive is there to be stopped: the next session would work beside the terminal. So the rotation is
-/// refused in words that name the terminal. While the end stands, the words say until when it is so.
+/// refused in words that name the terminal.
 #[test]
 fn a_session_that_the_person_took_up_in_a_terminal_is_not_rotated() {
     let home = Home::new("launched-rotate-terminal").expect("a folder");
@@ -53,9 +53,6 @@ fn a_session_that_the_person_took_up_in_a_terminal_is_not_rotated() {
     let before = place(&daemon, None);
     kill(&folder);
     daemon.within("its end is recorded", || stands(&daemon, before).is_some());
-    let end = stands(&daemon, before);
-    let words = refuses(&daemon, &part, &kit, &folder, end);
-    assert!(words.contains("until the daemon starts anew"), "{words}");
 
     let (versions, resume) = (part.versions(), r#","source":"resume""#);
     tells(

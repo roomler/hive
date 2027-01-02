@@ -212,6 +212,11 @@ impl Case {
         self.daemon.within("the session is let go", || {
             self.part().held().is_empty() && !self.folder.join(KEPT).exists()
         });
+        assert_eq!(
+            self.kept(),
+            None,
+            "an end of the next process would be taken for this one"
+        );
     }
 
     /// The next session did not begin, and the agent goes on from there in one more, which is given, or the words in which

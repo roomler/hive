@@ -228,7 +228,8 @@ impl GoesOn {
         if under_way == Some(stood.session) {
             return Ok(Err(refused(COMES)));
         }
-        if under_way.is_some() {
+        // A rotation may have begun the next session of the agent since somebody looked whether there is one.
+        if under_way.is_some() || shared.holds_another(stood.agent, stood.session) {
             return Ok(Err(refused(ANOTHER_BEGINS)));
         }
         if let Err(why) = shared.makes_room(stood.session, &folder) {

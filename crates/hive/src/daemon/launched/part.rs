@@ -84,7 +84,8 @@
 //!
 //! A next generation of an agent is a stop and a launch that are recorded together, or a launch alone where the session
 //! before it had ended. The launch begins only once the part holds the session before no more: its tree ended and its
-//! stream was taken to its end, so two sessions of one agent never work in one folder at once. Where the session before
+//! stream was taken to its end, so two sessions of one agent never work in one folder at once. From its record on no
+//! process goes on with the session before either (`commands/own.rs`). Where the session before
 //! goes on, since the person prompted it after the rotation and before its keeper was asked to end it, the next one
 //! does not begin. Neither does it where the session before is stopped after the rotation, which ends the work of the
 //! agent, nor where a try to end that one failed while its harness runs or may run: the rotation is over then, the end
@@ -884,6 +885,16 @@ impl Shared {
         let unasked = self.unasked.lock();
         (unasked.unwrap_or_else(PoisonError::into_inner)).remove(&session);
         Ok(())
+    }
+
+    /// Whether the part holds another session of `agent` than `session` of which a process may run.
+    pub(super) fn holds_another(&self, agent: AgentId, session: SessionId) -> bool {
+        let running = self.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        let mut held = running.iter().flat_map(|running| running.held.values());
+        held.any(|held| {
+            held.kept.agent == agent && held.kept.session != session && !is_over(&held.folder)
+        })
     }
 
     /// The folder of each session that the part holds and whose keeper told where it is reached.
@@ -3065,7 +3076,7 @@ enum Undone {
 }
 
 /// Whether a stop or a prompt is kept in `folder` ([`PENDING`]), and so not done yet, or may be, as in a file that the
-/// system does not give now. One that no build reads is never done. A stop that was taken back counts beside its prompt
+/// system does not give now. So is a rotation that was given up until the hub was told of it. One that no build reads is never done. A stop that was taken back counts beside its prompt
 /// alone, which holds for as long as it may become a stop again.
 fn undone(folder: &Path) -> Undone {
     let place = folder.join(PENDING);
@@ -3083,8 +3094,11 @@ fn undone(folder: &Path) -> Undone {
     for (_, path) in places_of(entries) {
         match fs::read(&path) {
             Ok(kept) => {
-                if let Ok(Pending::Stop { .. } | Pending::Prompt { .. }) =
-                    serde_json::from_slice(&kept)
+                if let Ok(
+                    Pending::Stop { .. }
+                    | Pending::Prompt { .. }
+                    | Pending::GivenUp { told: false, .. },
+                ) = serde_json::from_slice(&kept)
                 {
                     return Undone::Waits;
                 }
@@ -7702,6 +7716,12 @@ fn forget(folder: &Path) {
     let _ = fs::remove_file(folder.join(SPENT));
     let _ = fs::remove_dir_all(folder.join(INTERRUPTS));
     claim::clears(folder);
+    // An end of the next process in the folder comes by no rotation of this one.
+    for (_, path) in places_in(&folder.join(PENDING)) {
+        if let Ok(Pending::GivenUp { .. }) = pending_at(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]

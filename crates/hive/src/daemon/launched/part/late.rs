@@ -481,6 +481,19 @@ fn no_process_starts_while_anything_of_the_last_one_is_at_work() {
         fs::remove_file(file).expect("it is done");
         assert_eq!(asks(), Ok(()), "behind {waits:?}");
     }
+    // The hub takes back the end of a rotation that was given up, as that of the last process. Once it was told, nothing of it
+    // stays: it would name an end of the next process in the folder as its own.
+    let given_up = |told| Pending::GivenUp {
+        event: event(),
+        at: at(),
+        told,
+    };
+    let file = pending(&case, &given_up(false));
+    assert_eq!(asks(), Err(NOT_FINISHED), "given up, and nobody was told");
+    fs::remove_file(file).expect("it is done");
+    let file = pending(&case, &given_up(true));
+    assert_eq!(asks(), Ok(()), "given up, and the hub was told");
+    assert!(absent(&file), "it says nothing of the next process");
     // None of these is ever done: one that no build reads, and a stop that was taken back, whose prompt is over.
     let unread = case.first.folder.join(PENDING).join("1-unread.json");
     fs::write(unread, "{").expect("a file that does not read");

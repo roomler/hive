@@ -9,7 +9,8 @@
 //! Where the session before lives, the command is a stop and a launch. Both are kept for the next start of
 //! the part before the record is written, and handed to the part together. The launch begins only once the
 //! session before has left its folder (`part.rs`). Where the session before had ended, the command is the
-//! launch alone.
+//! launch alone. Where it ended by itself the part holds it on, and lets go of it here, once nothing of its last process is
+//! at work ([`Shared::makes_room`]).
 //!
 //! A session that rests ends alone where policy rotates it ([`Commands::rest`]). It is ended as rotated, and
 //! the command of its next one comes once somebody speaks to the agent. That session had ended then.
@@ -60,7 +61,7 @@ use hive_store::contract::{
 use super::super::keeper::{REACH, TREE};
 use super::super::part::{
     Act, After, EVENTS_PAGE, How, KEPT, Kept, Launching, Onward, Pending, Rests, Shared, What,
-    absent, each_after, has_stop, keep_launching, keep_pending, keeps_a_prompt,
+    absent, each_after, has_stop, is_over, keep_launching, keep_pending, keeps_a_prompt,
 };
 use super::{
     Asks, Commands, Recorded, Recording, RunsAt, ToPlace, append, drawn, kept_text, not_kept,
@@ -337,14 +338,20 @@ pub(super) struct ToCarry {
 }
 
 impl Commands {
-    /// The sessions that the part holds now, as Hive launched them, but for those that somebody is stopping.
+    /// The sessions of Hive whose process may run now, but for those that somebody is stopping. One that ended by itself is
+    /// none of them, though the part holds it on until another process or another session goes on with its work
+    /// ([`Shared::makes_room`]).
     pub fn held(&self) -> Vec<SessionId> {
-        let running = self.shared.running.lock();
-        let running = running.unwrap_or_else(PoisonError::into_inner);
-        let held = running.iter().flat_map(|running| running.held.iter());
-        held.filter(|(_, holding)| !holding.stopped)
-            .map(|(session, _)| *session)
-            .collect()
+        let held: Vec<(SessionId, PathBuf)> = {
+            let running = self.shared.running.lock();
+            let running = running.unwrap_or_else(PoisonError::into_inner);
+            let held = running.iter().flat_map(|running| running.held.iter());
+            held.filter(|(_, holding)| !holding.stopped)
+                .map(|(session, holding)| (*session, holding.folder.clone()))
+                .collect()
+        };
+        let may_run = held.into_iter().filter(|(_, folder)| !is_over(folder));
+        may_run.map(|(session, _)| session).collect()
     }
 
     /// Why the harness of `session` does not say that the session rests, or `None` where it does.
@@ -907,9 +914,13 @@ fn left_nothing(session: SessionId, named: &ExternalId, shared: &Shared) -> Resu
 
 /// Where the stop of the session `before` is kept, where it lives, and `None` where it had ended, or the refusal
 /// where it cannot be stopped. `returns` is [`Rotating::returns`].
+///
+/// One that ended by itself, as where its process was lost, is let go here, by the same gate as where Hive goes on with it
+/// in its place ([`Shared::makes_room`]). So its next session begins once nothing of the last process runs, each line of it was
+/// read and its end is written, and until then the rotation is refused.
 fn stops(before: &Before, returns: bool, shared: &Shared) -> Result<Option<PathBuf>, Answer> {
     let session = before.session;
-    let (folder, pending) = {
+    let (folder, pending, ended) = {
         let running = shared.running.lock();
         let running = running.unwrap_or_else(PoisonError::into_inner);
         let running = running.as_ref().ok_or_else(does_not_run)?;
@@ -922,19 +933,23 @@ fn stops(before: &Before, returns: bool, shared: &Shared) -> Result<Option<PathB
                     "The process that Hive ran in the session {session} is over, and the log says that the session goes on. Where you went on with it in a terminal, close it there first. Else ask again in a moment."
                 )));
             }
-            (None, Some(holding)) => (holding.folder.clone(), holding.pending()),
+            (end, Some(holding)) => (holding.folder.clone(), holding.pending(), end.is_some()),
             (None, None) => {
                 return Err(refused(&format!(
                     "This daemon holds no session {session}: it ended, or Hive did not launch it."
                 )));
             }
-            (Some(_), Some(_)) => {
-                return Err(refused(&format!(
-                    "The session {session} ended, and what it wrote last may still be read. Ask again in a moment. Where it ended by itself, this stays so until the daemon starts anew."
-                )));
-            }
         }
     };
+    if ended {
+        // One that ended by itself is held on, as its harness may run where it was only told to have ended.
+        let room = shared.makes_room(session, &folder).map(|()| None);
+        return room.map_err(|_| {
+            refused(&format!(
+                "The session {session} ended, and Hive has not finished with its last process. Ask again in a minute."
+            ))
+        });
+    }
     if has_stop(&folder) {
         return Err(refused(&format!(
             "The session {session} is being stopped already."

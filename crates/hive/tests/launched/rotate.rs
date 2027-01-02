@@ -15,6 +15,7 @@ use super::unbriefed::{Hears, left, unprompted};
 use super::*;
 
 mod ends;
+mod gate;
 mod given_up;
 mod over;
 mod starts;
