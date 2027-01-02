@@ -10,7 +10,8 @@
 //! # What this rests on
 //!
 //! - **The record is Hive's.** An event counts where its source is Hive and its node this one, and where
-//!   it is of a session that Hive launched here. No harness, no import and no other node adds one.
+//!   it is of a session that Hive launched here, or went on with at somebody's word (`session.resumed` of Hive with an
+//!   actor). No harness, no import and no other node adds one.
 //! - **The id is asked for in the session it was given to.** So a line that a fork, a resume under
 //!   another id or a program copied into the file of another session is the person's in none but the one.
 //! - **No text and no time is compared.** The same words under another id are of nobody named.
@@ -28,8 +29,9 @@
 //!
 //! The log is asked only for a line that is of nobody named and has an id. The events of the session are
 //! read on a reader of the part's own through the index of their session, once from the first and then
-//! from where the last reading stopped. Of a session that Hive did not launch no more than the first
-//! [`PAGE`] events are ever read: the launch stands before all that the harness says.
+//! from where the last reading stopped. So are those of a session that the person started: Hive may go on with it at any
+//! time, so nothing at its begin says that it did not. The harness says in most lines that were typed in a terminal that a
+//! human gave them, and not in each, so the log of a session of a terminal is read once as well where such a line is shown.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -69,8 +71,8 @@ struct Held {
 struct Handed {
     /// Up to where its events were read.
     until: Option<Position>,
-    /// Whether Hive launched it, once an event of it was read.
-    launched: Option<bool>,
+    /// Whether Hive launched it or went on with it.
+    is_held: bool,
     /// The id of each prompt, and whether the person asked for it, by the id of its event.
     prompts: BTreeMap<Uuid, (ExternalId, bool)>,
 }
@@ -136,7 +138,7 @@ impl Prompts {
         }
         let mut asked = (handed.prompts.values()).filter(|(id, _)| id == prompt);
         let first = asked.next().is_some_and(|(_, person)| *person);
-        first && asked.all(|(_, person)| *person)
+        handed.is_held && first && asked.all(|(_, person)| *person)
     }
 }
 
@@ -150,7 +152,7 @@ impl Handed {
     ) -> Result<(), ReadError> {
         let scope = Scope::Session(session);
         let mut anew = false;
-        while self.launched != Some(false) {
+        loop {
             let page = match reader.read(&scope, self.until.as_ref(), PAGE) {
                 Ok(page) => page,
                 // The log was put back or made shorter: what was read of it may stand no more.
@@ -161,18 +163,19 @@ impl Handed {
                 }
                 Err(error) => return Err(error),
             };
-            if self.launched.is_none() && !page.entries.is_empty() {
-                self.launched = Some(page.entries.iter().any(|entry| {
-                    matches!(of_hive(entry, here), Some((Data::SessionLaunched(_), _)))
-                }));
-            }
             for entry in &page.entries {
                 self.prompts.remove(&entry.id());
-                if let Some((Data::SessionPrompted(prompted), actor)) = of_hive(entry, here)
-                    && let Some(prompt) = &prompted.prompt
-                {
-                    let person = matches!(actor, Some(Actor::Person { .. }));
-                    self.prompts.insert(entry.id(), (prompt.clone(), person));
+                match of_hive(entry, here) {
+                    Some((Data::SessionLaunched(_), _) | (Data::SessionResumed(_), Some(_))) => {
+                        self.is_held = true;
+                    }
+                    Some((Data::SessionPrompted(prompted), actor)) => {
+                        if let Some(prompt) = &prompted.prompt {
+                            let person = matches!(actor, Some(Actor::Person { .. }));
+                            self.prompts.insert(entry.id(), (prompt.clone(), person));
+                        }
+                    }
+                    _ => {}
                 }
             }
             let stands = page.until == self.until;
@@ -180,9 +183,6 @@ impl Handed {
             if !page.more || stands {
                 break;
             }
-        }
-        if self.launched != Some(true) {
-            self.prompts.clear();
         }
         Ok(())
     }
@@ -204,7 +204,7 @@ mod tests {
     use std::sync::Arc;
 
     use hive_adapter::{Raw, Said, What};
-    use hive_core::event::session::{Launched, Prompted};
+    use hive_core::event::session::{Launched, Prompted, Resumed};
     use hive_core::event::{Event, EventFields, EventId};
     use hive_core::id::{ProjectId, RANDOM_BYTES, RunId};
     use hive_core::name::RunName;
@@ -266,6 +266,19 @@ mod tests {
                     continues: None,
                 }
                 .into(),
+            }
+        }
+
+        /// That Hive goes on with the session `session` here at the asking of `actor`, or of nobody.
+        fn goes_on(event: u32, session: u32, actor: Option<Actor>) -> Self {
+            Self {
+                actor,
+                data: Resumed {
+                    rotation: None,
+                    placement: None,
+                }
+                .into(),
+                ..Self::launched(event, session)
             }
         }
 
@@ -359,6 +372,20 @@ mod tests {
             (
                 "one of a session that Hive did not launch",
                 vec![theirs.clone()],
+            ),
+            (
+                "one of a session of which a stop was not carried out",
+                vec![Says::goes_on(1, 10, None), theirs.clone()],
+            ),
+            (
+                "one of a session that a harness took up again",
+                vec![
+                    Says {
+                        source: Source::Hook,
+                        ..Says::goes_on(1, 10, person())
+                    },
+                    theirs.clone(),
+                ],
             ),
             (
                 "one of another node",
@@ -526,25 +553,34 @@ mod tests {
         assert_eq!(took(), [(true, 1), (true, 0)]);
     }
 
+    /// The person started the session, and Hive goes on with it long after. The record of their words stands right before the
+    /// one of the return, and the log is read from its first event once.
     #[test]
-    fn of_a_session_that_hive_did_not_launch_one_page_is_read_and_once() {
+    fn a_prompt_is_the_persons_in_a_session_with_which_hive_goes_on() {
         let mut log = log();
-        let many = u32::try_from(PAGE.get()).expect("a small number") + 1;
-        write(
-            &mut log,
-            (1..=many).map(|n| Says::prompted(n, 10, "p", person())),
-        );
-        write(&mut log, [Says::launched(many + 1, 10)]);
+        let many = u32::try_from(PAGE.get()).expect("a small number");
+        let by_hand = |n| Says {
+            source: Source::Hook,
+            ..Says::prompted(n, 10, "by-hand", None)
+        };
+        write(&mut log, (1..many).map(by_hand));
         let read = Arc::new(Mutex::default());
         let counting = Counting {
             of: Box::new(log.reader()),
             read: Arc::clone(&read),
         };
         let prompts = Prompts::new(here(), Some(Box::new(counting)));
-        for _ in 0..3 {
-            assert!(!prompts.of_the_person(id(10), &prompt("p")));
-        }
-        assert_eq!(*read.lock().expect("the readings"), [(false, PAGE.get())]);
+        assert!(!prompts.of_the_person(id(10), &prompt("by-hand")));
+        // The record of their words ends one page, and that of the return begins the next.
+        write(&mut log, [Says::prompted(many, 10, "p", person())]);
+        assert!(!prompts.of_the_person(id(10), &prompt("p")));
+        write(&mut log, [Says::goes_on(many + 1, 10, person())]);
+        assert!(prompts.of_the_person(id(10), &prompt("p")));
+        assert!(!prompts.of_the_person(id(10), &prompt("by-hand")));
+        let read = read.lock().expect("the readings");
+        let whole = usize::try_from(many + 1).expect("a small number");
+        assert_eq!(read.iter().map(|(_, took)| took).sum::<usize>(), whole);
+        assert_eq!(read.iter().filter(|(goes_on, _)| !goes_on).count(), 1);
     }
 
     #[test]
