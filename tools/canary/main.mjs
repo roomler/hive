@@ -7,6 +7,8 @@
 //   node tools/canary/main.mjs shapes <root>       the diff against the adapter's fixtures, to out/
 //   node tools/canary/main.mjs provider <folder>   Hive's totals of earlier days against the provider's
 //   node tools/canary/main.mjs report <folder>     the verdict, the tickets and the raise
+//   node tools/canary/main.mjs launched <root>     a session that Hive launches and steers, in a job of its own
+//   node tools/canary/main.mjs launched-report <folder>   the tickets of those steps
 //
 // Each command is a step of its own in the workflow, so that the key of the API account is in the
 // environment of `session` alone, and no build, no scrub and no report runs where it is.
@@ -63,11 +65,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../ci/main.mjs";
 import { CLOCK } from "./clock.mjs";
-import { benchAt, benchIn, environment, data, keyOf, FOLDERS, DROPPED, READ_FILE, COUNTED_FILE } from "./bench.mjs";
+import { benchAt, benchIn, defaultProfile, environment, data, keyOf, FOLDERS, DROPPED, READ_FILE, COUNTED_FILE } from "./bench.mjs";
+import { homeFiles, isFinding, launched, linesOf, notRun, steerOf, unready, STEER_OFF, WRITTEN } from "./launched.mjs";
+import { ending, knownOf, listing, naming, running as runningOf, startInStat, starts, startsIn, RECORDS } from "./processes.mjs";
 import { commands, setupStaysOnTheBench, scrub, costOf, checkOf } from "./hive.mjs";
 import { callsOf, clearedOfKey, holdsKey, recordingFile, sessionOf, SURFACES, telemetryRelay, transcriptOf, wrapped } from "./record.mjs";
 import { PACKAGE, TESTED_FILE, newest, testedOf, standing, platformPackage, binaryIn } from "./release.mjs";
-import { reportStep, shapesStep, SAID } from "./report.mjs";
+import { launchedStep, reportStep, shapesStep, LAUNCHED_FILE, SAID } from "./report.mjs";
 import { byForce, capOfEach, flags, letGo, prompts, refusalWords, run, screenWords, statusLineCost, NIGHT_CAP, SESSION_CAP } from "./session.mjs";
 import { providerStep } from "./smoke.mjs";
 
@@ -131,7 +135,7 @@ export const SCRUB_LIMIT_MS = 2_400_000;
 export const RECORDER = path.join(path.dirname(fileURLToPath(import.meta.url)), "record.mjs");
 
 /** The usage of the program. */
-export const USAGE = "usage: node tools/canary/main.mjs plan | install <root> | session <root> | scrub <root> | shapes <root> | provider <folder> | report <folder>\n";
+export const USAGE = "usage: node tools/canary/main.mjs plan | install <root> | session <root> | scrub <root> | shapes <root> | provider <folder> | report <folder> | launched <root> | launched-report <folder>\n";
 
 /** The root of the checkout that this module lies in. */
 const CHECKOUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -293,13 +297,13 @@ export function within(promise, ms) {
  * the bound on every system; the step fails then.
  * @param {import("./hive.mjs").Command} command
  * @param {{ env: Record<string, string>, cwd?: string, limit: number, input?: string, said?: string }} how
- * @returns {{ code: number, out: string }}
+ * @returns {{ code: number, out: string, err: string }} `err` is what it printed on its standard error where `said` names a file
  */
 export function runOnce(command, how) {
   const ran = spawnSync(command.program, command.args, { env: how.env, cwd: how.cwd, timeout: how.limit, killSignal: "SIGKILL", encoding: "utf8", input: how.input, stdio: ["pipe", "pipe", how.said === undefined ? "inherit" : "pipe"], windowsHide: true, maxBuffer: 1 << 26 });
   if (how.said !== undefined) fs.appendFileSync(how.said, ran.stderr ?? "");
   if (ran.error) throw new Error(`${path.basename(command.program)} ${command.args[0] ?? ""} did not run: ${ran.error.message}`);
-  return { code: ran.status ?? 1, out: ran.stdout ?? "" };
+  return { code: ran.status ?? 1, out: ran.stdout ?? "", err: ran.stderr ?? "" };
 }
 
 /**
@@ -946,10 +950,199 @@ async function scrubbed(root, env) {
 }
 
 /**
+ * What a test gives the launched steps in place of the programs, Hive and the install of the release, and
+ * of how the bench looks for the folders above it.
+ * @typedef {{ hive: import("./hive.mjs").Command, look: import("./bench.mjs").Look, install: (bench: import("./bench.mjs").Bench, release: string) => void }} Programs
+ */
+
+/** Installs a release into the bench, with its program under the name by which Hive finds it, in `harness/bin`. */
+function harnessInto(/** @type {import("./bench.mjs").Bench} */ bench, /** @type {string} */ release, /** @type {Record<string, string>} */ env) {
+  const installed = runOnce(npmInstall({ node: process.execPath, platform: process.platform, arch: process.arch, harness: bench.harness, release }), { env, cwd: bench.harness, limit: INSTALL_LIMIT_MS });
+  process.stdout.write(installed.out);
+  if (installed.code !== 0) throw new Error(`npm ended with ${installed.code}`);
+  const folder = path.join(bench.harness, "node_modules", ...platformPackage(process.platform, process.arch).split("/"));
+  const program = path.join(folder, ...binaryIn(filesUnder(folder), process.platform).split("/"));
+  fs.mkdirSync(path.join(bench.harness, "bin"));
+  fs.linkSync(program, path.join(bench.harness, "bin", path.basename(program).toLowerCase()));
+}
+
+/**
+ * `launched`: the launched steps (`launched.mjs`) on a bench and under a daemon of their own, and what they
+ * found in `out/launched.json`, in the canary's own words. It ends with 0 whatever they found, with a warning
+ * of the run for a finding, and what Hive printed stays on the runner: the log holds a count of its lines.
+ * Hive is asked first whether steer is on, and where it is off nothing is installed.
+ * @param {string} root
+ * @param {Record<string, string | undefined>} env
+ * @param {{ root: string, given?: Record<string, string>, ends?: Ends, programs?: Programs, bounds?: Partial<typeof import("./launched.mjs").BOUNDS> }} io
+ * @returns {Promise<number>}
+ */
+async function launchedNight(root, env, io) {
+  const day = new Date(CLOCK.now()).toISOString().slice(0, 10);
+  const release = testedOf(fs.readFileSync(path.join(io.root, TESTED_FILE), "utf8")).at(-1)?.version ?? "";
+  const made = benchAt(root, env.RUNNER_TEMP || os.tmpdir(), io.programs?.look ?? { exists: (p) => fs.existsSync(p), real: (p) => fs.realpathSync.native(p) });
+  // Hive launches in the default profile of the home that it runs in, and that home is the bench's own.
+  const bench = { ...made, profile: defaultProfile(made) };
+  for (const folder of [bench.root, bench.workspace, bench.home, bench.profile, path.join(bench.profile, "projects"), bench.hive, bench.harness, bench.out]) fs.mkdirSync(folder, { recursive: true });
+  const attempt = attemptOf(env);
+  const found = attempt > 1 ? notRun(`this is attempt ${attempt} of the run, a re-run of a night, so the launched steps did not run`) : await launchedOn(bench, release, day, env, io);
+  put(bench, LAUNCHED_FILE, { release, system: systemOf(process.platform), day, ...found });
+  const said = saidIn(bench);
+  countSaid([[`the bench's ${SAID.commands}`, said.commands], [`the bench's ${SAID.daemon}`, said.daemon]]);
+  for (const line of linesOf(found)) process.stdout.write(`${line}\n`);
+  if (isFinding(found)) process.stdout.write(annotation("warning", `a launched step on Claude Code ${release} did not go as it has to: ${linesOf(found).filter((line) => !line.endsWith("as it has to be")).join("; ")}`));
+  return 0;
+}
+
+/**
+ * What looks at the processes that Hive names, and ends one of them, always by its id and its start together.
+ * @param {(command: import("./hive.mjs").Command, given?: Record<string, string>) => { out: string }} asked runs a command of the system
+ */
+export function named(asked) {
+  const running = (/** @type {import("./processes.mjs").Known[]} */ known) => {
+    const ids = [process.pid, ...known.map(({ id }) => id)];
+    const now = process.platform === "linux" ? new Map(ids.map((id) => [id, startInStat(read(`/proc/${id}/stat`) ?? "")])) : startsIn(process.platform, asked(starts(process.platform, ids), { LC_ALL: "C", TZ: "UTC" }).out);
+    return runningOf(process.platform, known, now, process.pid);
+  };
+  const end = (/** @type {import("./processes.mjs").Known} */ one) => {
+    if (process.platform === "win32") return void asked(ending(one));
+    try {
+      if (running([one]).length > 0) process.kill(one.id, "SIGKILL");
+    } catch {
+      // It ended by itself, or does not end: the next look at the processes says which.
+    }
+  };
+  return { running, end };
+}
+
+/**
+ * The launched steps on a bench that is made: the daemon, the question whether steer is on, the release and
+ * Hive's setup, and the steps. What fails before a launch is a finding, and never throws.
+ * @param {import("./bench.mjs").Bench} bench
+ * @param {string} release
+ * @param {string} day
+ * @param {Record<string, string | undefined>} env
+ * @param {Parameters<typeof launchedNight>[2]} io
+ * @returns {Promise<import("./launched.mjs").Launched>}
+ */
+async function launchedOn(bench, release, day, env, io) {
+  const said = saidIn(bench);
+  const workspace = fs.realpathSync.native(bench.workspace);
+  const hive = io.programs?.hive ?? built("hive");
+  const plain = { ...environment(env, bench, { harness: false }), DISABLE_AUTOUPDATER: "1", ...io.given };
+  const name = Object.keys(plain).find((one) => one.toUpperCase() === "PATH") ?? "PATH";
+  plain[name] = [path.join(bench.harness, "bin"), plain[name]].filter(Boolean).join(path.delimiter);
+  const ask = async (/** @type {{ port: number, token: string }} */ daemon, /** @type {string} */ at) => {
+    const answer = await fetch(`http://127.0.0.1:${daemon.port}${at}`, { headers: { authorization: `Bearer ${daemon.token}`, accept: "application/json" }, signal: AbortSignal.timeout(COST_LIMIT_MS) });
+    return { status: answer.status, body: answer.ok ? await answer.json() : null };
+  };
+  const hived = (/** @type {string[]} */ words) => {
+    const ran = runOnce(underHive(hive, { program: hive.program, args: words }), { env: plain, cwd: bench.workspace, limit: HIVE_LIMIT_MS, said: said.commands });
+    fs.appendFileSync(said.commands, ran.out);
+    return ran;
+  };
+  const asked = (/** @type {import("./hive.mjs").Command} */ command, given = {}) => runOnce(command, { env: { ...plain, ...given }, limit: HIVE_LIMIT_MS, said: said.commands });
+  const listed = () => {
+    const ran = asked(listing(process.platform));
+    if (ran.code !== 0) throw new Error("the processes of the system were not listed");
+    return naming(ran.out, [bench.root, fs.realpathSync.native(bench.root)], process.pid);
+  };
+  /** @type {Awaited<ReturnType<typeof daemonOn>> | null} */
+  let daemon = null;
+  let doing = "Hive's daemon did not start or answer";
+  /** @type {import("./launched.mjs").Launched} */
+  let found;
+  try {
+    for (const file of homeFiles(workspace, bench.profile)) {
+      const at = path.join(bench.hive, ...file.path.split("/"));
+      fs.mkdirSync(path.dirname(at), { recursive: true });
+      fs.writeFileSync(at, file.text);
+    }
+    daemon = await daemonOn(hive, plain, bench.hive, said.daemon, { end: io.ends?.daemon, force: io.ends?.force });
+    const steer = steerOf((await ask(daemon, "/daemon/steer")).body);
+    if (steer.stands !== "on") {
+      found = steer.stands === "off" ? notRun(STEER_OFF) : unready(steer.why);
+    } else {
+      // A daemon looks for the harness with the path that it started with, so the next one starts once it is there.
+      await daemon.stop();
+      daemon = null;
+      doing = `Claude Code ${release} was not installed`;
+      (io.programs?.install ?? ((at, version) => harnessInto(at, version, plain)))(bench, release);
+      doing = "Hive's daemon did not start or answer";
+      const serves = (daemon = await daemonOn(hive, plain, bench.hive, said.daemon, { end: io.ends?.daemon, force: io.ends?.force }));
+      doing = "hive setup claude did not end with 0";
+      const setup = ["setup", "claude", "--config-dir", bench.profile];
+      if (hived(setup).code !== 0) throw new Error(doing);
+      doing = "hive import transcripts did not end with 0";
+      if (hived(["import", "transcripts", path.join(bench.profile, "projects"), "--no-wait"]).code !== 0) throw new Error(doing);
+      found = await launched({
+        ask: (at) => ask(serves, at),
+        run: hived,
+        recorded: () => recordedIn(bench.hive),
+        ...named(asked),
+        naming: listed,
+        was: true,
+        transcript: (id) => transcriptLines(bench.profile, id),
+        written: () => {
+          const at = path.join(bench.workspace, ...WRITTEN.file.split("/"));
+          return fs.existsSync(at) ? fs.readFileSync(at, "utf8") : null;
+        },
+        workspace,
+        day,
+        clock: CLOCK,
+        bounds: io.bounds,
+      });
+    }
+  } catch {
+    found = unready(doing);
+  }
+  try {
+    await daemon?.stop();
+  } catch {
+    // The daemon is let go, and the runner ends with the job: what the steps found stands.
+    process.stdout.write("Hive's daemon did not end, and is let go\n");
+  }
+  return found;
+}
+
+/** The text of a file, or null where it does not read. */
+function read(/** @type {string} */ file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** The processes that Hive's records of the sessions of a home name now (`processes.mjs`): the numbers alone leave the two files. */
+function recordedIn(/** @type {string} */ home) {
+  const folder = path.join(home, RECORDS.folder);
+  const sessions = fs.existsSync(folder) ? fs.readdirSync(folder) : [];
+  return sessions.flatMap((one) => knownOf(read(path.join(folder, one, RECORDS.keeper)), read(path.join(folder, one, RECORDS.tree))));
+}
+
+/** The lines of the harness's own file of a session in a profile, without one that is half written, or none where there is no one file. */
+function transcriptLines(/** @type {string} */ profile, /** @type {string} */ id) {
+  /** @type {string} */
+  let text;
+  try {
+    text = fs.readFileSync(path.join(profile, ...transcriptOf(filesUnder(profile), id).split("/")), "utf8");
+  } catch {
+    return [];
+  }
+  return text.split("\n").flatMap((line) => {
+    try {
+      return [JSON.parse(line)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
  * Runs one command of the canary.
  * @param {string[]} argv
  * @param {Record<string, string | undefined>} env
- * @param {{ fetch: typeof fetch, root: string, given?: Record<string, string>, ends?: Ends }} [io] what
+ * @param {{ fetch: typeof fetch, root: string, given?: Record<string, string>, ends?: Ends, programs?: Programs, bounds?: Partial<typeof import("./launched.mjs").BOUNDS> }} [io] what
  *   a test gives in place of the network and the checkout, the variables that it gives every process
  *   of a bench beside those of `environment`, for its stand-ins, and what it gives in place of the
  *   ends by force ([`Ends`]); a run of the workflow gives none
@@ -980,6 +1173,10 @@ export async function main(argv, env, io = { fetch: globalThis.fetch, root: CHEC
         return await providerStep(one(), env, { today: new Date(CLOCK.now()).toISOString().slice(0, 10), fetch: (url, init) => io.fetch(url, { ...init, signal: AbortSignal.timeout(ASK_LIMIT_MS) }) });
       case "report":
         return await reportStep(one(), env, { root: io.root, night: new Date(CLOCK.now()).toISOString().slice(0, 10) });
+      case "launched":
+        return await launchedNight(one(), env, io);
+      case "launched-report":
+        return await launchedStep(one(), env, { root: io.root, night: new Date(CLOCK.now()).toISOString().slice(0, 10) });
       default:
         process.stderr.write(USAGE);
         return 2;

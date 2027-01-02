@@ -80,6 +80,9 @@ export const PROJECT = { name: "hive", id: "01938000-0000-7000-8000-0000000c4a77
 /** The folders of a bench, below its root, that `install` makes. */
 export const FOLDERS = ["workspace", "profile", "home", "hive", "harness", "recording", "out"];
 
+/** The default profile of the harness in the home folder of a bench, in which Hive launches. No other home is given to it. */
+export const defaultProfile = (/** @type {Bench} */ bench) => path.join(bench.home, ".claude"); // the bench's own
+
 /**
  * What a folder at or above a bench may not hold: a checkout of git, and the files and the folder
  * of the harness's own that it reads in every folder above the one it starts in. These are the one

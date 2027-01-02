@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SCHEDULES } from "./main.mjs";
-import { artifactOf, PROVIDER_ARTIFACT, RAISE } from "./report.mjs";
+import { artifactOf, launchedArtifactOf, PROVIDER_ARTIFACT, RAISE } from "./report.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const text = fs.readFileSync(path.join(here, "..", "..", ".github", "workflows", "canary.yml"), "utf8").replace(/\r\n/g, "\n");
@@ -38,12 +38,14 @@ test("the canary starts on its schedules and by hand, and on no change of a bran
 test("the workflow gives no right of its own, and each job the least that it needs", () => {
   assert.match(text, /^permissions: \{\}$/m);
   const all = jobs();
-  assert.deepEqual([...all.keys()], ["plan", "session", "provider", "report"]);
+  assert.deepEqual([...all.keys()], ["plan", "session", "provider", "report", "launched", "launched-report"]);
   const rights = (/** @type {string} */ job) => block(all.get(job) ?? "", "    permissions:").split("\n").map((l) => l.trim()).filter(Boolean).sort();
   assert.deepEqual(rights("plan"), ["contents: read"]);
   assert.deepEqual(rights("session"), ["contents: read"]);
   assert.deepEqual(rights("provider"), ["actions: read", "contents: read", "id-token: write"]);
   assert.deepEqual(rights("report"), ["contents: read", "issues: write"]);
+  assert.deepEqual(rights("launched"), ["contents: read"]);
+  assert.deepEqual(rights("launched-report"), ["contents: read", "issues: write"]);
 });
 
 test("the key of the API account is in one step of one job, and that job may write nothing", () => {
@@ -110,4 +112,29 @@ test("the job provider takes the ids of federation from a variable, holds no sec
   const paths = [...provider.matchAll(/^ {10}path: (.*)$/gm)].map((m) => m[1]);
   assert.deepEqual(paths, ["${{ runner.temp }}/provider/out"]);
   assert.match(provider, /^ {10}if-no-files-found: error$/m);
+});
+
+test("the launched steps run behind the sessions in jobs on which nothing of the smoke waits, and which it does not read", () => {
+  const all = jobs();
+  const launched = all.get("launched") ?? "";
+  const report = all.get("launched-report") ?? "";
+  assert.match(launched, /^ {4}needs: \[plan, session\]$/m);
+  assert.match(report, /^ {4}needs: \[plan, launched\]$/m);
+  for (const job of [launched, report]) {
+    assert.match(job, /^ {4}if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' \}\}$/m);
+    assert.match(job, /^ {4}continue-on-error: true$/m, "a job that fails makes no red run");
+    // A step past its bound has failed, and the job with it. A job past its own would be cancelled.
+    const steps = job.split(/\n(?= {6}- )/).slice(1);
+    const bounds = steps.map((step) => Number(/^ {8}timeout-minutes: (\d+)$/m.exec(step)?.[1] ?? assert.fail(`a step without a bound: ${step.split("\n", 1)[0]}`)));
+    assert.ok(bounds.reduce((sum, one) => sum + one, 0) < Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job)?.[1]), "the steps end before the job does");
+    assert.doesNotMatch(job, /secrets\.|^ {4}environment:/m, "no key is there");
+  }
+  for (const name of ["plan", "session", "provider", "report"]) assert.doesNotMatch(all.get(name) ?? "", /launched/, name);
+  assert.match(launched, /^ {10}name: launched-\$\{\{ matrix\.system \}\}$/m);
+  assert.equal(launchedArtifactOf("linux"), "launched-linux");
+  assert.ok(!launchedArtifactOf("linux").startsWith("canary-"), "the report and the smoke take the artifacts canary-* alone");
+  assert.deepEqual([...launched.matchAll(/^ {10}path: (.*)$/gm)].map((m) => m[1]), ["${{ runner.temp }}/launched/out"]);
+  assert.match(launched, /run: node tools\/canary\/main\.mjs launched "\$RUNNER_TEMP\/launched"$/m);
+  assert.match(report, /^ {10}pattern: launched-\*$/m);
+  assert.match(report, /run: node tools\/canary\/main\.mjs launched-report "\$RUNNER_TEMP\/launched"$/m);
 });

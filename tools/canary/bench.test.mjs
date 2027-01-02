@@ -157,10 +157,12 @@ test("no module of the canary reads the home folder of the user that runs it, or
   const here = path.dirname(fileURLToPath(import.meta.url));
   // The one list of names that a bench refuses above it is only looked for, never read.
   const only = 'export const ABOVE = [".git", "CLAUDE.md", "CLAUDE.local.md", ".claude"]; // only looked for';
+  // The one profile below a home that the canary names is that of the bench's own home.
+  const own = 'export const defaultProfile = (/** @type {Bench} */ bench) => path.join(bench.home, ".claude"); // the bench\'s own';
   for (const file of fs.readdirSync(here).filter((name) => name.endsWith(".mjs") && !name.endsWith(".test.mjs"))) {
     const source = fs.readFileSync(path.join(here, file), "utf8");
-    if (file === "bench.mjs") assert.equal(source.split(only).length, 2, "bench.mjs names the list once");
-    assert.doesNotMatch(source.split(only).join(""), /homedir|process\.env\.(HOME|USERPROFILE|CLAUDE_CONFIG_DIR|APPDATA)\b|[\s"'`~/\\]\.claude\b|credentials/i, file);
+    if (file === "bench.mjs") for (const line of [only, own]) assert.equal(source.split(line).length, 2, "bench.mjs names each once");
+    assert.doesNotMatch(source.split(only).join("").split(own).join(""), /homedir|process\.env\.(HOME|USERPROFILE|CLAUDE_CONFIG_DIR|APPDATA)\b|[\s"'`~/\\]\.claude\b|credentials/i, file);
   }
   const bench = fs.readFileSync(path.join(here, "bench.mjs"), "utf8");
   assert.deepEqual(bench.match(/\bABOVE\b[^\n]*/g)?.filter((line) => !line.startsWith("ABOVE = ") && !line.startsWith("ABOVE`]")), ["ABOVE.find((one) => look.exists(path.join(at, one)));"], "the list is used to ask whether a name is there, and nothing else");
