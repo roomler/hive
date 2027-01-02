@@ -184,6 +184,11 @@ pub const WATCHES: &str = "CLAUDE_CODE_PLUGIN_DIR_WATCH";
 /// The value of [`WATCHES`] by which no mod is loaded again while the session runs.
 pub const UNWATCHED: &str = "0";
 
+/// The variable by which the harness says on the stream what the session does, each time that it changes
+/// ([`super::rest`]). Where a settings file turns it off, the session says nothing of it, and is never taken for
+/// one that rests.
+pub const STATES: &str = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS";
+
 /// The variables that take from a session what a launch puts in front of its calls, or that tell its hooks of
 /// another session. One of them refuses a launch in whatever settings it stands, those of an administrator
 /// too, who may name a model and a login of their own.
@@ -690,8 +695,8 @@ impl EnvPlan {
 /// The environment of a launch on the profile of the folder `profile`, or on the default one of the user
 /// where that is `None` ([`is_default`]): every override and every login removed, the
 /// profile named where it is not the default one, the folder of Anthropic profiles named as `anthropic`, the
-/// session's own ([`anthropic_folder`]), and no mod loaded again while the session runs ([`WATCHES`]). A key is
-/// set later ([`EnvPlan::signs_in`]).
+/// session's own ([`anthropic_folder`]), no mod loaded again while the session runs ([`WATCHES`]), and its state
+/// told on the stream ([`STATES`]). A key is set later ([`EnvPlan::signs_in`]).
 pub fn plan(profile: Option<&Path>, anthropic: &Path) -> EnvPlan {
     let mut remove: Vec<&'static str> = OVERRIDES
         .iter()
@@ -701,6 +706,7 @@ pub fn plan(profile: Option<&Path>, anthropic: &Path) -> EnvPlan {
     let mut set = vec![
         (ANTHROPIC_CONFIG, EnvValue::Path(anthropic.to_path_buf())),
         (WATCHES, EnvValue::Text(UNWATCHED.to_owned())),
+        (STATES, EnvValue::Text("1".to_owned())),
     ];
     match profile {
         Some(folder) => set.insert(0, (CONFIG_DIR, EnvValue::Path(folder.to_path_buf()))),
@@ -1071,11 +1077,12 @@ mod tests {
                 .get_envs()
                 .filter(|(_, value)| value.is_some())
                 .count(),
-            3,
-            "the profile, the folder of Anthropic profiles and the word on the mods are the \
-             variables set on the person's own login"
+            4,
+            "the profile, the folder of Anthropic profiles, the word on the mods and the one on the \
+             state are the variables set on the person's own login"
         );
         assert_eq!(of(&command, WATCHES), Some(Some(OsStr::new("0"))));
+        assert_eq!(of(&command, STATES), Some(Some(OsStr::new("1"))));
     }
 
     /// The default profile is named by no variable, and one that the daemon has does not reach the
@@ -1093,7 +1100,7 @@ mod tests {
             "{removed:?}"
         );
         let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, [ANTHROPIC_CONFIG, WATCHES]);
+        assert_eq!(names, [ANTHROPIC_CONFIG, WATCHES, STATES]);
     }
 
     #[test]

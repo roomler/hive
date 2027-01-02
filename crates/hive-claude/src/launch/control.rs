@@ -118,6 +118,7 @@ use hive_adapter::{
     Launched, Observed, Reach, Sink, Skipped, Steer, Tested, Untested,
 };
 use hive_core::account::LimitWindow;
+use hive_core::clock::Clock;
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{Data, Event, Source};
 use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
@@ -128,6 +129,7 @@ use hive_core::time::Timestamp;
 use super::args::Definition;
 use super::env::{API_KEY, KeyValue, Login, anthropic_folder, is_default, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SERVED, SETTINGS, Settings, Where};
+use super::rest::{Busy, Rest};
 use super::root::{NoRoot, repository_root, settings_file};
 use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
@@ -304,6 +306,40 @@ type Open = Arc<Mutex<BTreeMap<String, BTreeMap<String, Asked>>>>;
 /// The ids of the prompts that the control gave a session and that the harness has not taken up yet, by the
 /// harness's id of the session as its reach holds it.
 type Prompts = Arc<Mutex<BTreeMap<String, BTreeSet<ExternalId>>>>;
+
+/// What the stream of each session that the control reads said of its rest, by the harness's id of the session as
+/// its reach holds it.
+type Streams = Arc<Mutex<BTreeMap<String, Arc<Mutex<Stream>>>>>;
+
+/// What one stream said so far.
+#[derive(Default)]
+struct Stream {
+    rest: Rest,
+    /// The version that the last line of it was read with.
+    version: Option<HarnessVersion>,
+    /// Whether the reading has not come yet to the end that the stream had as the session was taken up.
+    behind: bool,
+    /// The clock of the control ([`ClaudeControl::with_clock`]).
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl Stream {
+    /// Takes the next line, read with the harness at `version`.
+    fn take(&mut self, line: &[u8], version: Option<&HarnessVersion>) {
+        let clock = self.clock.as_deref();
+        self.rest.take(line, || Some(clock?.now()));
+        self.version = version.cloned();
+    }
+
+    /// Why nobody can say now that the session rests.
+    fn busy(&mut self) -> Option<Busy> {
+        if self.behind {
+            return Some(Busy::Behind);
+        }
+        let now = self.clock.as_deref().map(Clock::now);
+        self.rest.busy(self.version.as_ref(), now)
+    }
+}
 
 /// A request that waits.
 struct Asked {
@@ -522,6 +558,9 @@ pub struct ClaudeControl {
     open: Open,
     /// The prompts of the sessions that the harness has not taken up yet.
     prompts: Prompts,
+    /// What the streams of the sessions said of their rest.
+    streams: Streams,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl ClaudeControl {
@@ -534,7 +573,68 @@ impl ClaudeControl {
             run: RandomState::new().hash_one(0_u8),
             open: Open::default(),
             prompts: Prompts::default(),
+            streams: Streams::default(),
+            clock: None,
         }
+    }
+
+    /// The same with the clock by which it counts how long ago something ended that may wake an agent
+    /// ([`super::rest`]). Without one such a session never counts as one that rests.
+    #[must_use]
+    pub fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..self
+        }
+    }
+
+    /// Why nobody can say that the session of `reach` rests, or `None` where the harness says that it does: no turn
+    /// of it runs, no hook, and nothing in its background ([`super::rest`]). It is the word of the lines that were
+    /// read: who asks holds as well that the stream was read to its end.
+    pub fn busy(&self, reach: &Reach) -> Option<Busy> {
+        let Ok(held) = held(reach) else {
+            return Some(Busy::Unheld);
+        };
+        self.in_stream(&held.session, Stream::busy)
+            .unwrap_or(Some(Busy::Unheld))
+    }
+
+    /// Notes that Hive gives the prompt `prompt` to the session of `reach` no more, after tries of which nobody knows
+    /// whether one arrived. It is on its way no longer as far as [`ClaudeControl::busy`] goes. Where one did arrive
+    /// the stream says so.
+    pub fn lets_go(&self, reach: &Reach, prompt: &ExternalId) {
+        if let Ok(held) = held(reach) {
+            self.in_stream(&held.session, |stream| stream.rest.gave_not(prompt));
+        }
+    }
+
+    /// What `look` makes of what the stream of the session `session` said, where the control reads it.
+    fn in_stream<T>(&self, session: &str, look: impl FnOnce(&mut Stream) -> T) -> Option<T> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream = streams.get(session).map(Arc::clone);
+        drop(streams);
+        let stream = stream?;
+        let mut stream = stream.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(look(&mut stream))
+    }
+
+    /// Starts what the stream of the session `session` says of its rest, which is read behind its end where `behind`
+    /// says so.
+    fn reads(&self, session: &str, behind: bool) -> Arc<Mutex<Stream>> {
+        let stream = Arc::new(Mutex::new(Stream {
+            behind,
+            clock: self.clock.clone(),
+            ..Stream::default()
+        }));
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.insert(session.to_owned(), Arc::clone(&stream));
+        stream
+    }
+
+    /// Forgets what the stream of the session `session` said of its rest: nobody reads it any more.
+    fn reads_no_more(&self, session: &str) {
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.remove(session);
     }
 
     /// A token that the declaration gives, or `Untested` naming the token's own version.
@@ -644,6 +744,8 @@ impl ClaudeControl {
             key: key.clone(),
             open: Arc::clone(&self.open),
             prompts: Arc::clone(&self.prompts),
+            stream: self.reads(&key, false),
+            streams: Arc::clone(&self.streams),
             until: AtomicU64::new(0),
             behind: AtomicBool::new(false),
             limited: Mutex::default(),
@@ -652,22 +754,26 @@ impl ClaudeControl {
             pays: guard.clone(),
         });
         if login == Login::Key {
-            (plan.env).signs_in(self.seams.logins.key(launch).map_err(harness_error)?);
+            let value = (self.seams.logins.key(launch)).inspect_err(|_| self.reads_no_more(&key));
+            (plan.env).signs_in(value.map_err(harness_error)?);
         }
         let process = self
             .seams
             .spawn
             .start(&plan, lines)
+            .inspect_err(|_| self.reads_no_more(&key))
             .map_err(harness_error)?;
         // An `init` that came before the process had a name here was heard by nobody who could end it.
         if guard.is_some_and(|guard| guard.started(&process)) {
             let _ = self.seams.spawn.end(&process);
+            self.reads_no_more(&key);
             return Err(harness_error(AnotherLogin));
         }
         if let Some(brief) = render::first_prompt(launch) {
             self.gives(&key, launch.prompt.as_ref());
             if let Err(error) = self.seams.spawn.send(&process, &brief) {
                 let _ = self.seams.spawn.end(&process);
+                self.reads_no_more(&key);
                 return Err(harness_error(error));
             }
         }
@@ -696,6 +802,7 @@ impl ClaudeControl {
     /// Keeps the id `prompt` of a prompt that goes to the session `session` now, before it goes: the harness
     /// may take it up before the sending returns.
     fn gives(&self, session: &str, prompt: Option<&ExternalId>) {
+        self.in_stream(session, |stream| stream.rest.gives(prompt));
         if let Some(prompt) = prompt {
             let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
             let given = prompts.entry(session.to_owned()).or_default();
@@ -1175,6 +1282,9 @@ struct Reader {
     open: Open,
     /// The prompts of the sessions that the harness has not taken up yet.
     prompts: Prompts,
+    /// What the stream said so far of the rest of the session, and where the control keeps it.
+    stream: Arc<Mutex<Stream>>,
+    streams: Streams,
     /// Where the stream ended as the session was taken up, by its bytes, and 0 for one that starts.
     until: AtomicU64,
     /// Whether the reading has not come to `until` yet.
@@ -1403,6 +1513,9 @@ impl Reader {
         if !self.behind.swap(false, Ordering::SeqCst) {
             return;
         }
+        (self.stream.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .behind = false;
         let waiting: Vec<(String, String, Arc<Early>)> = {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
             open.get_mut(&self.key)
@@ -1513,6 +1626,9 @@ impl Lines for Reader {
             }
             version.clone()
         };
+        (self.stream.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(line, stated.as_ref());
         self.holds_the_key(line);
         let opened = self.wait(line, of_the_past);
         let observed = if let Some(prompt) = self.begun(line) {
@@ -1583,6 +1699,13 @@ impl Lines for Reader {
     /// the reading was given up, those that it held back may wait or not, and the context hears of them
     /// ([`Observing::left`]); one that it did not hold back is still looked at.
     fn left(&self) {
+        {
+            let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            // The session may have been taken up again since, by another reader.
+            if (streams.get(&self.key)).is_some_and(|stream| Arc::ptr_eq(stream, &self.stream)) {
+                streams.remove(&self.key);
+            }
+        }
         let over = self.until.load(Ordering::SeqCst) == u64::MAX;
         if over {
             let mut prompts = self.prompts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1637,7 +1760,10 @@ impl Control for ClaudeControl {
         let held = self.reached(reach, tested)?;
         self.able(Some(steer.needs()))?;
         let line = match &steer {
-            Steer::FollowUp(text) => steer::prompt(text, None),
+            Steer::FollowUp(text) => {
+                self.gives(&held.session, None);
+                steer::prompt(text, None)
+            }
             Steer::Prompt { text, prompt } => {
                 self.gives(&held.session, Some(prompt));
                 steer::prompt(text, Some(prompt))
@@ -1660,10 +1786,13 @@ impl Control for ClaudeControl {
             }
             _ => return Err(ControlError::Cannot),
         };
-        self.seams
-            .spawn
-            .send(&held.process, &line)
-            .map_err(sent_error)
+        let sent = self.seams.spawn.send(&held.process, &line);
+        sent.map_err(sent_error).inspect_err(|error| {
+            // Of any other error nobody knows whether the prompt arrived.
+            if let (ControlError::Gone, Steer::Prompt { prompt, .. }) = (error, &steer) {
+                self.in_stream(&held.session, |stream| stream.rest.gave_not(prompt));
+            }
+        })
     }
 
     fn carry(
@@ -1682,6 +1811,7 @@ impl Control for ClaudeControl {
         self.given(tested)?;
         let held = self.reached(reach, tested)?;
         self.seams.spawn.end(&held.process).map_err(harness_error)?;
+        self.reads_no_more(&held.session);
         // Only now: a session that the stop did not end still waits for the answers that it asked.
         for (call, asked) in self.none_waits(&held.session) {
             asked.gone(&call);
@@ -1707,6 +1837,8 @@ impl Control for ClaudeControl {
             key: held.session.clone(),
             open: Arc::clone(&self.open),
             prompts: Arc::clone(&self.prompts),
+            stream: self.reads(&held.session, until > 0),
+            streams: Arc::clone(&self.streams),
             until: AtomicU64::new(until),
             behind: AtomicBool::new(until > 0),
             limited: Mutex::default(),
@@ -1717,6 +1849,7 @@ impl Control for ClaudeControl {
         self.seams
             .spawn
             .attach(&held.process, 0, lines)
+            .inspect_err(|_| self.reads_no_more(&held.session))
             .map_err(attached)
     }
 }

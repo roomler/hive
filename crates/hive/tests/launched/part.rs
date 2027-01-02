@@ -28,7 +28,7 @@ use hive::daemon::launched::keeper::{
 };
 use hive::daemon::launched::part::{
     ACT_MOST, Answers, Begins, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching,
-    Lets, NotHeld, Outcome, PENDING, Pending, SESSIONS, SPENT, Versions,
+    Lets, NotHeld, Outcome, PENDING, Pending, Rests, SESSIONS, SPENT, Versions,
 };
 use hive::daemon::launched::seeking::LOOK;
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
@@ -50,6 +50,7 @@ use hive_claude::adapter::{ClaudeCode, declaration, harness};
 use hive_claude::launch::args::Definition;
 use hive_claude::launch::control::{Definitions, Judged, Logins, Observing};
 use hive_claude::launch::env::Login;
+use hive_claude::launch::rest::{Busy, SAYS, WAKES_WITHIN};
 use hive_claude::launch::spawn::Spawn as _;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_core::account::Limit;
@@ -78,9 +79,10 @@ use hive_store::contract::{
 };
 use hive_store::ingest::Ingest;
 use hive_testkit::fake::claude::HARNESS;
+use hive_testkit::fake::claude::stream::HOOK_WROTE;
 use hive_testkit::fake::install::{Folder, Installed, Reached};
 use hive_testkit::fake::orphan::Orphans;
-use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed, Usage};
+use hive_testkit::fake::script::{Awaited, SCRIPT, Script, State, Step, Timed, ToolEnd, Usage};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 use hive_vault::matcher::{MatchKey, Matcher};
@@ -674,7 +676,7 @@ fn script(kit: &Path, session: &ExternalId, steps: Vec<Step>) {
         .put(&Script {
             script: SCRIPT,
             harness: HARNESS.into(),
-            version: Some(VERSION.into()),
+            version: Installed::at(kit.to_owned()).version(),
             session: session.as_str().to_owned(),
             parent: None,
             model: "claude-orchard-1".into(),
@@ -1133,7 +1135,7 @@ fn the_daemon_is_killed_while_three_launched_sessions_run_and_after_its_restart_
     );
     for (session, folder) in &folders {
         daemon.within("each session takes its brief", || {
-            first_taken.count(*session) > 0 && stream_lines(folder).len() >= 2
+            first_taken.count(*session) > 0 && !prompts_taken(folder).is_empty()
         });
     }
     for session in &sessions {
@@ -1363,9 +1365,26 @@ fn one_session(
     kit: &Path,
     steps: Vec<Step>,
 ) -> (Daemon, Launched, SessionId, PathBuf) {
-    let daemon = Daemon::new(home.folder()).with_kit(kit, steps);
+    one_session_in(home.folder(), kit, steps)
+}
+
+/// The same with the home in the folder `home`.
+fn one_session_in(
+    home: &Path,
+    kit: &Path,
+    steps: Vec<Step>,
+) -> (Daemon, Launched, SessionId, PathBuf) {
+    one_session_of(Daemon::new(home).with_kit(kit, steps), home, kit)
+}
+
+/// The same with what the test holds of the daemon.
+fn one_session_of(
+    daemon: Daemon,
+    home: &Path,
+    kit: &Path,
+) -> (Daemon, Launched, SessionId, PathBuf) {
     let taken = Arc::new(Taken::default());
-    let mut launched = part(every_seam(home.folder()), kit, &taken);
+    let mut launched = part(every_seam(home), kit, &taken);
     daemon.start(&mut launched);
     let session = daemon
         .ask(
@@ -1377,11 +1396,11 @@ fn one_session(
         .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
         .expect("a launch names its session");
     daemon.within("the session is launched", || launched.held() == [session]);
-    let folder = kept_folders(home.folder())
+    let folder = kept_folders(home)
         .remove(&session)
         .expect("the launched session is kept for the next start");
     daemon.within("the session takes its brief", || {
-        !taken.trees(session).is_empty() && stream_lines(&folder).len() >= 2
+        !taken.trees(session).is_empty() && !prompts_taken(&folder).is_empty()
     });
     (daemon, launched, session, folder)
 }
@@ -1856,7 +1875,7 @@ fn a_launch_keeps_its_session_before_its_keeper_starts_so_that_a_daemon_killed_a
         "the record kept before the keeper started is not the one that the launch ends with"
     );
     daemon.within("the session takes its brief", || {
-        taken.count(session) > 0 && stream_lines(&folder).len() >= 2
+        !taken.trees(session).is_empty() && !prompts_taken(&folder).is_empty()
     });
     let launch = of_kind(&daemon, "session.launched").remove(0);
     let placed = BTreeSet::from([(launch.run, launch.agent)]);
@@ -4095,7 +4114,7 @@ fn a_launch_begins_only_where_the_daemon_lets_it_go_once_it_is_recorded() {
         (daemon.memory.run(|writing| recording.record(writing))).expect("the record is written");
         if may_go {
             daemon.within("the harness starts and takes its brief", || {
-                stream_lines(&folder).len() >= 2
+                !prompts_taken(&folder).is_empty()
             });
             assert!(ends(&daemon).is_empty(), "{}", daemon.diagnosed());
             continue;
@@ -5265,7 +5284,7 @@ fn the_commands_that_a_killed_daemon_recorded_and_did_not_do_are_done_once_after
     let folders = kept_folders(home.folder());
     for (session, folder) in &folders {
         daemon.within("each session takes its brief", || {
-            first_taken.count(*session) > 0 && stream_lines(folder).len() >= 2
+            first_taken.count(*session) > 0 && !prompts_taken(folder).is_empty()
         });
     }
     drop(first);
@@ -5603,6 +5622,8 @@ fn a_stopped_session_is_let_go_only_once_each_line_of_its_stream_is_taken() {
             again.held() == [session] && folder.join(KEPT).exists() && left_pending(&folder) == 1,
             "the session is let go with lines of its stream untaken: look at stop in crates/hive/src/daemon/launched/part.rs"
         );
+        // It is held for its lines alone, and no word of them is one of a process that rests.
+        assert_eq!(again.rests().busy(session), Some(Busy::Unheld));
         intake.open.store(true, Ordering::SeqCst);
         daemon.within("the session is let go", || again.held().is_empty());
         // A line may be taken twice: the stop reads the stream itself where the part has not taken
@@ -5742,7 +5763,7 @@ fn a_stop_goes_ahead_of_the_prompts_not_yet_sent_and_ends_its_own_session_alone(
         .remove(&other)
         .expect("the other session is kept");
     daemon.within("the other session takes its brief", || {
-        stream_lines(&other_folder).len() >= 2
+        !prompts_taken(&other_folder).is_empty()
     });
     left_kept(
         &daemon,
@@ -6323,6 +6344,262 @@ fn the_part_says_the_version_and_the_tree_of_the_sessions_that_it_holds_alone() 
         again.held().is_empty()
     });
     assert_eq!(again.versions().of(HARNESS, named), None, "it ended");
+}
+
+/// The clock of the system, ahead of it by these milliseconds.
+#[derive(Default)]
+struct Ahead(AtomicU64);
+
+impl Clock for Ahead {
+    fn now(&self) -> Timestamp {
+        let ahead = hive_core::time::Duration::from_millis(self.0.load(Ordering::SeqCst));
+        let now = SystemClock.now().checked_add(ahead.expect("a duration"));
+        now.expect("a time")
+    }
+}
+
+/// A session of the part rests by the word of its harness, and so after a restart of the daemon, once its stream was read
+/// again. The stand-in plays what the harness does: a hook that runs on behind the end of a turn and wakes the agent, an
+/// `idle` before the `result` of its turn and one that comes twice, a worker in the background, beside which no `idle`
+/// comes, and a command, beside which one does and whose end may wake the agent. Where nothing follows such an end the
+/// session rests after a while by the clock of the daemon. One of a version that nobody saw say it never rests, and
+/// neither does one that the part does not hold.
+#[test]
+fn a_session_rests_by_the_word_of_its_harness() {
+    let home = Home::new("launched-part-rests").expect("a folder");
+    for (name, version) in [("said", SAYS[0]), ("unsaid", VERSION)] {
+        let home = home.folder().join(name);
+        let _ends = Ends(home.clone());
+        let kit = installed(&home);
+        Installed::at(kit.clone())
+            .install(Some(version))
+            .expect("the harness of this version");
+        let call = |id: &str, tool: &str, input: &str| Step::Tool {
+            id: id.into(),
+            name: tool.into(),
+            input: input.into(),
+            takes_ms: 0,
+            ends: ToolEnd::Result {
+                text: "Done.".into(),
+            },
+        };
+        let hook = |id: &str, exit| Step::Hook {
+            id: id.into(),
+            point: "Stop".into(),
+            exit,
+        };
+        let on = r#"{"run_in_background":true}"#;
+        let steps = vec![
+            Step::Start { resumed_from: None },
+            Step::Await(Awaited::FollowUp),
+            // Hive's own hook before a call, by which the stream shows that it tells of hooks.
+            call("call-1", "Bash", r#"{"command":"ls"}"#),
+            Step::State(State::Idle),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            hook("hook-1", None),
+            Step::Stop,
+            // The hook for which the turn did not wait wakes the session, which goes on by itself.
+            hook("hook-1", Some(2)),
+            Step::Prompt {
+                text: "Look at it once more.".into(),
+                nobody: true,
+            },
+            hook("hook-2", None),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            hook("hook-2", Some(0)),
+            Step::Stop,
+            Step::State(State::Idle),
+            Step::Await(Awaited::FollowUp),
+            call("call-2", "Agent", on),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::Over {
+                id: "call-2".into(),
+            },
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            call("call-3", "Bash", on),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::Stop,
+            Step::Over {
+                id: "call-3".into(),
+            },
+            Step::Await(Awaited::FollowUp),
+            hook("hook-3", None),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ];
+        let clock = Arc::new(Ahead::default());
+        let mut daemon = Daemon::new(&home).with_kit(&kit, steps);
+        daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        let (daemon, launched, session, folder) = one_session_of(daemon, &home, &kit);
+        // Whatever ended by now wakes nobody any more.
+        let long_after = || clock.0.fetch_add(WAKES_WITHIN, Ordering::SeqCst);
+        let never = HarnessVersion::from_reported(version)
+            .ok()
+            .filter(|_| version == VERSION);
+        let never = never.map(|version| Busy::Version(Some(version)));
+        let rests = launched.rests();
+        let becomes = |rests: &Rests, expected: Option<Busy>| {
+            let expected = never.clone().or(expected);
+            daemon.within(&format!("{name}: {expected:?}"), || {
+                rests.busy(session) == expected
+            });
+        };
+        becomes(&rests, None);
+        assert_eq!(
+            rests.busy(SessionId::new(at(), [9; RANDOM_BYTES])),
+            Some(Busy::Unheld)
+        );
+        let over_by_now = || {
+            let lines = stream_lines(&folder);
+            let over = |line: &&String| line.contains(r#""type":"result""#);
+            lines.iter().filter(over).count()
+        };
+        let prompts = |part: &Launched, words: &str| {
+            let asked = daemon.ask(part, "sessions.prompt", Some(session), &text(words));
+            asked.unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+        };
+        prompts(&launched, "Look at it.");
+        becomes(&rests, Some(Busy::Hook("Stop".into())));
+        prompts(&launched, "What did the hook say?");
+        daemon.within("the turn behind the hook ends", || over_by_now() == 4);
+        long_after();
+        becomes(&rests, None);
+        // It works by its last word, though its turn is over: no `idle` comes beside a worker.
+        prompts(&launched, "Send a worker.");
+        daemon.within("the turn beside the worker ends", || over_by_now() == 5);
+        becomes(&rests, Some(Busy::Works));
+        prompts(&launched, "What did it find?");
+        daemon.within("the turn behind the worker ends", || over_by_now() == 6);
+        long_after();
+        becomes(&rests, None);
+        prompts(&launched, "Build it.");
+        becomes(&rests, Some(Busy::Background(1)));
+
+        left_kept(&daemon, launched, &[]);
+        assert_eq!(
+            rests.busy(session),
+            Some(Busy::Unheld),
+            "the part does not run"
+        );
+        let taken = Arc::new(Taken::default());
+        let mut again = part(every_seam(&home), &kit, &taken);
+        daemon.start(&mut again);
+        becomes(&again.rests(), Some(Busy::Background(1)));
+        // The command is over behind the `idle`, and nobody can say yet whether the agent goes on with that. It does not.
+        prompts(&again, "Is it built?");
+        becomes(&again.rests(), Some(Busy::Woken));
+        long_after();
+        becomes(&again.rests(), None);
+        prompts(&again, "Go on.");
+        becomes(&again.rests(), Some(Busy::Hook("Stop".into())));
+        let stored = std::fs::read_to_string(folder.join(STREAM)).expect("the stream");
+        assert!(stored.contains("\"hook_started\""), "{stored}");
+        assert!(!stored.contains(HOOK_WROTE), "{stored}");
+        // A line that stands in the stream and that the part has not read says nothing yet, and may say anything.
+        let mut stream = std::fs::OpenOptions::new()
+            .append(true)
+            .open(folder.join(STREAM))
+            .expect("the stream");
+        io::Write::write_all(&mut stream, b"{}\n").expect("a line more");
+        assert_eq!(again.rests().busy(session), Some(Busy::Behind));
+        let stopped = daemon.ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        );
+        stopped.unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+        // Its last hook never ended, and no process is left that it could hold.
+        daemon.within("the session is over", || {
+            again.rests().busy(session) == Some(Busy::Unheld)
+        });
+    }
+}
+
+/// A session at rest is held by a prompt that Hive keeps for it, from before its record until the keeper took it, also
+/// where the keeper does not answer meanwhile. One that the keeper refuses is given up and holds it no more, and so is a
+/// file of a stop. Once its process ended by itself the session is at rest no more, though the part still holds it.
+#[test]
+fn a_session_rests_neither_before_a_prompt_that_waits_nor_after_its_process() {
+    let home = Home::new("launched-part-kept-rest").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    Installed::at(kit.clone())
+        .install(Some(SAYS[0]))
+        .expect("the harness of this version");
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        // Hive's own hook before a call, by which the stream shows that it tells of hooks.
+        Step::Tool {
+            id: "call-1".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"ls"}"#.into(),
+            takes_ms: 0,
+            ends: ToolEnd::Result {
+                text: "Done.".into(),
+            },
+        },
+        Step::Stop,
+        Step::Await(Awaited::FollowUp),
+        Step::Stop,
+        Step::Await(Awaited::FollowUp),
+        Step::Stop,
+        Step::End { exit: 0 },
+    ];
+    let (daemon, launched, session, folder) = one_session(&home, &kit, steps);
+    let rests = launched.rests();
+    let becomes = |expected: Option<Busy>| {
+        daemon.within(&format!("{expected:?}"), || rests.busy(session) == expected);
+    };
+    let prompts = |words: &str| {
+        let asked = daemon.ask(&launched, "sessions.prompt", Some(session), &text(words));
+        asked.unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    };
+    becomes(None);
+
+    let own = busy_keeper(&folder);
+    prompts(COUNT);
+    daemon.within("the prompt waits", || {
+        daemon.diagnosed().contains("is not sent yet")
+    });
+    assert_eq!(rests.busy(session), Some(Busy::Prompted));
+    std::fs::write(folder.join(REACH), &own).expect("the keeper answers again");
+    daemon.within("the prompt reaches the session", || {
+        replays(&folder, COUNT) == 1 && left_pending(&folder) == 0
+    });
+    becomes(None);
+
+    let _ = lossy_keeper(&folder, Loses::Ask);
+    prompts(CARRY);
+    daemon.within("the prompt is given up", || {
+        daemon.diagnosed().contains("failed: ") && left_pending(&folder) == 0
+    });
+    becomes(None);
+    std::fs::write(folder.join(REACH), &own).expect("the keeper answers again");
+
+    let kept = folder
+        .join(PENDING)
+        .join("00000000000000000009-by-hand.json");
+    let stop = Pending::Stop {
+        event: EventId::new(at(), [3; RANDOM_BYTES]),
+    };
+    let stop = serde_json::to_vec(&stop).expect("a command kept");
+    for (bytes, expected) in [(&stop[..], None), (b"{", Some(Busy::Prompted))] {
+        std::fs::write(&kept, bytes).expect("the command kept");
+        assert_eq!(rests.busy(session), expected);
+    }
+    std::fs::remove_file(&kept).expect("it was there");
+
+    prompts("Go on.");
+    becomes(Some(Busy::Unheld));
+    assert_eq!(launched.held(), [session], "the part holds it still");
 }
 
 /// An intake that asks the part at each line whether it may hold a session, as the daemon asks at each
@@ -7231,7 +7508,7 @@ fn a_slow_keeper_is_asked_after_a_growing_pause_in_which_another_session_goes_on
     let folders: Vec<(SessionId, PathBuf)> = kept_folders(home.folder()).into_iter().collect();
     for (_, folder) in &folders {
         daemon.within("each session takes its brief", || {
-            stream_lines(folder).len() >= 2
+            !prompts_taken(folder).is_empty()
         });
     }
     drop(launched);
@@ -8520,7 +8797,7 @@ fn a_keeper_that_says_nothing_holds_up_no_other_that_is_handed_a_value() {
     let folders: Vec<(SessionId, PathBuf)> = kept_folders(home.folder()).into_iter().collect();
     for (_, folder) in &folders {
         daemon.within("each session takes its brief", || {
-            stream_lines(folder).len() >= 2
+            !prompts_taken(folder).is_empty()
         });
     }
     drop(launched);
@@ -12213,7 +12490,7 @@ fn a_keeper_that_says_nothing_holds_back_no_other_session_after_a_start() {
             .expect("a launch names its session");
         daemon.within("the session takes its brief", || {
             let folder = kept_folders(home.folder()).remove(&session);
-            folder.is_some_and(|folder| stream_lines(&folder).len() >= 2)
+            folder.is_some_and(|folder| !prompts_taken(&folder).is_empty())
         });
     }
     drop(launched);

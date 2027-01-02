@@ -361,7 +361,7 @@ const ENDS: [&str; 4] = ["completed", "failed", "stopped", "killed"];
 /// The line with U+FFFD in place of each half of a character ([`made_whole`]), which the harness
 /// writes as an escape where a text was cut. JSON takes such an escape and no text of Rust holds
 /// one, so that without this the whole line would not read. A line that is no UTF-8 stays as it is.
-fn whole(line: &[u8]) -> Cow<'_, [u8]> {
+pub(super) fn whole(line: &[u8]) -> Cow<'_, [u8]> {
     match core::str::from_utf8(line).map(made_whole) {
         Ok(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
         Ok(Cow::Borrowed(_)) | Err(_) => Cow::Borrowed(line),

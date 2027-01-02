@@ -12,7 +12,8 @@
 //!
 //! - appends each line that the harness writes on its standard output, whole and of any length,
 //!   to the session's stream ([`STREAM`] in the session's folder, for its user alone), and what
-//!   the harness writes on its standard error to [`ERRORS`], both masked (What is stored), and keeps
+//!   the harness writes on its standard error to [`ERRORS`], both masked (What is stored), and a line that
+//!   tells of a hook without what the hook wrote ([`rest::without_output`]), and keeps
 //!   when each line of the stream came in [`ARRIVED`], since the harness states no time on them and a
 //!   daemon may read them hours later;
 //! - answers each connection, which carries one [`Ask`], as [`ask`] sends it: [`Ask::Follow`]
@@ -113,6 +114,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_claude::launch::rest;
 use hive_claude::launch::spawn::Untold;
 use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
@@ -1408,7 +1410,9 @@ impl Keep {
         // The state is held for the search too, so that one that takes long counts as a write under way
         // ([`Keep::read_out`]) and no line behind it is lost.
         let at = self.clock.now();
-        let line = &*keeping.line(line);
+        // What a hook of the person's wrote is searched by nobody and gets into no file.
+        let line = rest::without_output(line);
+        let line = &*keeping.line(&line);
         // Before the line, so that a line that is read has its time. A time that cannot be kept
         // ends no session: what reads the line finds none.
         let came = format!("{} {}\n", state.end, at.unix_millis());
@@ -2625,6 +2629,47 @@ mod tests {
             "{tell:?}"
         );
         assert_eq!(line, b"{\"n\":3}");
+    }
+
+    /// What a hook of the person's wrote stands in no file of the session and reaches no follower, and neither does its
+    /// name, which can hold what a matcher says. That the hook began and ended stays.
+    #[test]
+    fn what_a_hook_wrote_is_stored_in_no_file() {
+        const WORD: &str = "invented-word";
+        let home = hive_testkit::runner::home::Home::new("keeper-hooks").expect("a folder");
+        let (keep, reach) = kept(home.folder(), Some(Ok(Some(0))));
+        let line = |subtype: &str| {
+            let name = format!("PreToolUse:{WORD}");
+            let line = serde_json::json!({
+                "type": "system", "subtype": subtype, "hook_id": "h1", "hook_event": "PreToolUse",
+                "hook_name": name, "output": WORD, "stdout": WORD, "stderr": WORD, "exit_code": 0,
+                "outcome": "success", "uuid": "u", "session_id": "s", "written_at": "w",
+            });
+            format!("{line}\n")
+        };
+        let subtypes = ["hook_started", "hook_progress", "hook_response"];
+        keep.take_lines(subtypes.map(line).concat().as_bytes());
+        let mut told = ask(&reach, &Ask::Follow { from: 8 }).expect("a follow");
+        for subtype in subtypes {
+            let (_, line) = read_tell(&mut told).expect("it reads").expect("a line");
+            assert_eq!(
+                String::from_utf8_lossy(&line),
+                format!(
+                    "{{\"type\":\"system\",\"subtype\":\"{subtype}\",\"hook_id\":\"h1\",\"hook_event\":\"PreToolUse\",\"outcome\":\"success\",\"exit_code\":0}}"
+                )
+            );
+        }
+        for file in fs::read_dir(home.folder()).expect("the folder") {
+            let path = file.expect("a file").path();
+            let Ok(stored) = fs::read(&path) else {
+                continue;
+            };
+            assert!(
+                !String::from_utf8_lossy(&stored).contains(WORD),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     /// A harness that ends inside a line leaves the beginning of it, and with it that of a value: nobody would

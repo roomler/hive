@@ -40,6 +40,7 @@ pub mod brings;
 pub mod control;
 pub mod env;
 pub mod profile;
+pub mod rest;
 pub mod root;
 pub mod rules;
 pub mod spawn;
@@ -461,6 +462,7 @@ pub fn plan(
         Arg::OutputStreamJson,
         Arg::Verbose,
         Arg::ReplayUserMessages,
+        Arg::IncludeHookEvents,
     ];
     args.extend(start.args());
     args.extend(dials(&launch.placement));
