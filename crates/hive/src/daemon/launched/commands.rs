@@ -78,7 +78,7 @@ use hive_core::spine::{AgentRole, EndCause, Hosting, Shape, StepInstance, Trigge
 use hive_core::time::Timestamp;
 use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{
-    Appended, Blobs, Claim, Projection as _, Reader, Scope, StoreError, Stored,
+    Appended, Blobs, Claim, Position, Projection as _, Reader, Scope, StoreError, Stored,
 };
 use hive_store::ingest::ROOT;
 use hive_store::projections::tree::Tree;
@@ -90,8 +90,8 @@ use hive_claude::steer::begins_anew;
 use super::keeper::{REACH, Reach};
 use super::keys::{KeyOf, Records};
 use super::part::{
-    Act, Begins, Kept, Launching, Pending, Shared, What, each_stored, keep_interrupt,
-    keep_launching, keep_pending,
+    Act, CalledOff, Holding, How, Kept, Launching, Pending, Running, Shared, What, at_holding,
+    each_stored, keep_interrupt, keep_launching, keep_pending,
 };
 use super::spawn::left_behind;
 use crate::daemon::diagnostics::Diagnostics;
@@ -100,6 +100,8 @@ use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Writing}
 use crate::daemon::through::Appends;
 use crate::enforce::launch::Left;
 use crate::sanitizer::HomeSanitizer;
+
+pub mod rotate;
 
 /// Where a launched session runs, as the router's enforcement decides it (B36), and what started its
 /// agent.
@@ -403,6 +405,7 @@ pub struct Recorded {
 }
 
 /// The commands of the sessions, over what the part holds.
+#[derive(Clone)]
 pub struct Commands {
     shared: Arc<Shared>,
 }
@@ -420,6 +423,12 @@ pub struct Recording {
 enum Asks {
     /// A launch, whose place its job asks for.
     Launch(Box<ToLaunch>),
+    /// The next session of an agent that is there.
+    Rotate(Box<rotate::ToCarry>),
+    /// The end of a session that rests, whose next one waits for a word.
+    Rest(Box<rotate::ToRest>),
+    /// The stop of a session that waits until this one left its folder, and did not begin.
+    CallOff(SessionId),
     /// Any other, with the text of a prompt, kept as a body in the job.
     Other(What, Option<String>),
 }
@@ -761,13 +770,27 @@ impl Commands {
             }
         };
         let Some(holding) = running.held.get(&session) else {
-            return Err(not_held());
+            let Some(before) = before(running, session) else {
+                return Err(not_held());
+            };
+            let (What::Stop(_), Some(data)) = (&what, data) else {
+                return Err(refused(&format!(
+                    "The session {session} has not begun: it waits until the session {} has ended. Ask again in a moment.",
+                    before.kept.session
+                )));
+            };
+            let id = EventId::new(asked.at, random()?);
+            return Ok(Recording {
+                shared: Arc::clone(&self.shared),
+                fields: fields(id, before.kept.run, before.kept.agent, session, data),
+                asks: Asks::CallOff(before.kept.session),
+                folder: running.launching.clone(),
+            });
         };
-        // It is held for the lines of its stream alone, and would take no prompt.
-        if holding.stopped && matches!(what, What::Prompt(..)) {
-            return Err(refused(&format!(
-                "The session {session} was stopped and has ended, so it takes no prompt."
-            )));
+        if let What::Prompt(..) = &what
+            && let Some(why) = holding.ends()
+        {
+            return Err(refused(&why));
         }
         // Its harness would answer a prompt with the end of the turn, and the prompt would be lost.
         if matches!(what, What::Prompt(..)) && holding.has_spent() {
@@ -798,14 +821,31 @@ impl Recording {
     /// The id that a launch gives the harness for its new session, from which Hive's id of it is
     /// derived; `None` for a command that launches nothing.
     pub fn harness_id(&self) -> Option<&ExternalId> {
-        Some(&self.launch()?.harness_id)
+        match &self.asks {
+            Asks::Launch(launch) => Some(&launch.harness_id),
+            Asks::Rotate(carry) => Some(carry.harness_id()),
+            Asks::Rest(_) | Asks::CallOff(_) | Asks::Other(..) => None,
+        }
+    }
+
+    /// The harness's id of the prompt that the command sends, where it is one: the turn that answers it is
+    /// derived from that id.
+    pub fn prompt(&self) -> Option<&ExternalId> {
+        match &self.asks {
+            Asks::Other(What::Prompt(_, _, prompt, _), _) => Some(prompt),
+            Asks::Other(..)
+            | Asks::Launch(_)
+            | Asks::Rotate(_)
+            | Asks::Rest(_)
+            | Asks::CallOff(_) => None,
+        }
     }
 
     /// The launch that the command asks for, where it is one.
     fn launch(&self) -> Option<&ToLaunch> {
         match &self.asks {
             Asks::Launch(launch) => Some(launch),
-            Asks::Other(..) => None,
+            Asks::Rotate(_) | Asks::Rest(_) | Asks::CallOff(_) | Asks::Other(..) => None,
         }
     }
 
@@ -847,8 +887,14 @@ impl Recording {
                     Err(refusal) => return Ok(Decided::Refused(refusal)),
                 }
             }
+            Asks::Rotate(carry) => return carry.record(&shared, writing, &folder),
+            Asks::Rest(rest) => return rest.record(&shared, writing),
+            Asks::CallOff(before) => return called_off(&shared, writing, fields, before),
             Asks::Other(what, text) => {
-                if let (Some(text), What::Prompt(_, _, prompt, _)) = (text, &what) {
+                if let (Some(text), What::Prompt(session, _, prompt, _)) = (text, &what) {
+                    if let Some(why) = ends(&shared, *session) {
+                        return Ok(Decided::Refused(refused(&why)));
+                    }
                     let body = match kept_text(&shared, writing, &text)? {
                         Ok(body) => body,
                         Err(refusal) => return Ok(Decided::Refused(refusal)),
@@ -884,55 +930,45 @@ impl Recording {
         let pending = match kept.transpose() {
             Ok(pending) => pending,
             Err(error) => {
-                if let Some(running) = shared
-                    .running
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                {
-                    running.diagnostics.say(format!(
-                        "launched: a command is refused, since it is not kept in {}: {error}",
-                        folder.display()
-                    ));
-                }
+                not_kept(&shared, &folder, &error);
                 return Ok(Decided::Refused(not_taken_by_the_disk(&what, &folder)));
             }
         };
-        // Before the record, so that the log holds no launch that is not known to be under way.
         let launches = match &what {
-            What::Launch(_, kept) => Some(kept.session),
+            What::Launch(_, kept, _) => Some(kept),
             _ => None,
         };
-        if let Some(session) = launches {
-            shared.beginning().insert(session, Begins::NotYet);
-        }
         // The starts of a launch and its record in one append, so that none stands without the others.
-        let appended = writing.writer().append(texts);
-        let at = match appended.as_deref() {
-            Ok(
-                [
-                    ..,
-                    Appended::New(at) | Appended::Replaced { position: at, .. },
-                ],
-            ) => *at,
-            _ => {
-                // A command whose record is not written does nothing, at the next start too.
-                if let Some(pending) = &pending {
-                    let _ = std::fs::remove_file(pending);
-                }
-                if let Some(session) = launches {
-                    shared.beginning().remove(&session);
-                }
-                appended?;
-                return Err(StoreError::new("the store kept the record out"));
-            }
-        };
+        let record = texts.len() - 1;
+        let at = append(
+            &shared,
+            writing,
+            texts,
+            record,
+            pending.as_slice(),
+            launches,
+        )?;
         if let Some(running) = shared
             .running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
+            .as_mut()
         {
+            match &what {
+                // A stop after a rotation ends the work of the agent, so the session that waits for this one to
+                // leave does not begin.
+                What::Stop(session) => {
+                    if let Some(holding) = running.held.get_mut(*session) {
+                        holding.calls_off(CalledOff::Stopped);
+                    }
+                }
+                What::Prompt(session, ..) => {
+                    if let Some(holding) = running.held.get_mut(*session) {
+                        holding.comes(id);
+                    }
+                }
+                _ => {}
+            }
             running.hand(Act {
                 record: Recorded { event: id },
                 what,
@@ -941,6 +977,115 @@ impl Recording {
         }
         Ok(Decided::Recorded { event: id, at })
     }
+}
+
+/// What the part holds of the session before `session`, which did not begin and waits for that one to leave its folder.
+fn before(running: &Running, session: SessionId) -> Option<&Holding> {
+    let mut held = running.held.values();
+    held.find(|holding| (holding.onward.as_ref()).is_some_and(|onward| onward.session == session))
+}
+
+/// Writes the stop `fields` of a session that waits for the session `before` to leave its folder, and has it not begin:
+/// the job of the command. It is called off first, so that it cannot begin behind the record. It may have begun since the
+/// command was checked, and is refused then: a stop of a session that the part holds is another command.
+fn called_off(
+    shared: &Shared,
+    deciding: &mut dyn Deciding,
+    fields: EventFields,
+    before: SessionId,
+) -> Result<Decided, StoreError> {
+    let session = fields.session;
+    let is_off = at_holding(shared, before, |holding| {
+        let waits = (holding.onward.as_ref()).is_some_and(|of| Some(of.session) == session);
+        if waits {
+            holding.calls_off(CalledOff::Itself);
+        }
+        waits
+    });
+    if is_off != Some(true) {
+        return Ok(Decided::Refused(refused(
+            "The session began or was given up since this was asked for. Ask again.",
+        )));
+    }
+    let id = fields.id;
+    let at = append(shared, deciding, vec![text_of(fields)?], 0, &[], None)?;
+    Ok(Decided::Recorded { event: id, at })
+}
+
+/// Why the session `session` takes no prompt any more, asked in the job that records one: it may have ended, or its
+/// keeper may be asked to end it, since the prompt was checked.
+fn ends(shared: &Shared, session: SessionId) -> Option<String> {
+    let running = shared.running.lock();
+    let running = running.unwrap_or_else(PoisonError::into_inner);
+    // What a part that shut was asked for is kept for its next start.
+    match running.as_ref()?.held.get(&session) {
+        Some(holding) => holding.ends(),
+        None => Some(format!(
+            "The session {session} has ended, so it takes no prompt."
+        )),
+    }
+}
+
+/// The id that the harness is given for a new session on `node`, drawn by `random`, and the id of Hive that it gives the
+/// session.
+fn drawn(
+    declaration: &Declaration,
+    node: NodeId,
+    random: &mut dyn FnMut() -> Result<[u8; hive_core::id::RANDOM_BYTES], Answer>,
+) -> Result<(ExternalId, SessionId), Answer> {
+    let harness_id = uuid_of(random()?);
+    let scope = match declaration.session_ids {
+        IdScope::Node => Some(node),
+        IdScope::Everywhere => None,
+    };
+    let session = SessionId::derived(&declaration.harness, scope, &harness_id);
+    Ok((harness_id, session))
+}
+
+/// Says in the daemon's log that a command is refused, since the disk did not keep it in `folder`.
+fn not_kept(shared: &Shared, folder: &Path, error: &io::Error) {
+    if let Some(running) = shared
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        running.diagnostics.say(format!(
+            "launched: a command is refused, since it is not kept in {}: {error}",
+            folder.display()
+        ));
+    }
+}
+
+/// Appends `texts` in one append, and gives the position of the one at `record`, which records the
+/// command. Where it is not written, the files of `kept` are removed: a command whose record is not
+/// written does nothing, at the next start too. The launch of the session that the command `launches` is known to be
+/// under way before its record is written ([`Shared::begins`]).
+fn append(
+    shared: &Shared,
+    deciding: &mut dyn Deciding,
+    texts: Vec<String>,
+    record: usize,
+    kept: &[PathBuf],
+    launches: Option<&Kept>,
+) -> Result<Position, StoreError> {
+    if let Some(launched) = launches {
+        shared.begins(launched.session, launched.agent);
+    }
+    let appended = deciding.writer().append(texts);
+    if let Ok(Some(Appended::New(at) | Appended::Replaced { position: at, .. })) =
+        appended.as_ref().map(|appended| appended.get(record))
+    {
+        return Ok(*at);
+    }
+    for path in kept {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(launched) = launches {
+        shared.is_settled(launched.session);
+    }
+    appended?;
+    Err(StoreError::new("the store kept the record out"))
 }
 
 /// Keeps `text`, that of a prompt, as a body in the store of `deciding`, or the answer where its seam keeps
@@ -962,9 +1107,85 @@ fn kept_text(
     }
 }
 
+/// Where a launch runs, as its seams say.
+struct RunsAt {
+    placed: Placed,
+    /// The definitions that stand for the run, where the launch opens it.
+    defined: Option<run::Defined>,
+    /// The most that the harness lets the session spend.
+    cap: Option<Money>,
+    workspace: PathBuf,
+    profile: PathBuf,
+}
+
+/// Where the launch `asked` runs, asked of its seams, or the answer that refuses it. What the log keeps of
+/// a refusal is written here.
+fn runs_at(
+    shared: &Shared,
+    deciding: &mut dyn Deciding,
+    asked: &ToPlace,
+) -> Result<Result<RunsAt, Answer>, StoreError> {
+    let diagnostics = {
+        let running = shared.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        running.as_ref().map(|running| running.diagnostics.clone())
+    };
+    let refuses = |seam, error| not_launched(seam, error, diagnostics.as_ref());
+    let seams = &shared.given.seams;
+    let (Some(placing), Some(runs), Some(workspaces), Some(profiles), Some(logins)) = (
+        &seams.placement,
+        &seams.runs,
+        &seams.workspace,
+        &seams.profile,
+        &seams.logins,
+    ) else {
+        return Ok(Err(refused("A seam of the launch is missing.")));
+    };
+    let placed = match placing.place(asked, deciding) {
+        Ok(placed) => placed,
+        Err(error) => {
+            let (refusal, events) = refuses("placement", error);
+            let texts = events.iter().map(written).collect::<Result<Vec<_>, _>>()?;
+            if !texts.is_empty() {
+                deciding.writer().append(texts)?;
+            }
+            return Ok(Err(refusal));
+        }
+    };
+    let project = asked.body.project;
+    let defined = match asked.opens.then(|| runs.defined(project)).transpose() {
+        Ok(defined) => defined,
+        Err(error) => return Ok(Err(refuses("definitions of a run", error).0)),
+    };
+    let cap = match cap_of(placed.left.clone()) {
+        Ok(cap) => cap,
+        Err(no) => return Ok(Err(refuses("placement", no.into()).0)),
+    };
+    let workspace = match workspaces.workspace(project, &placed.placement) {
+        Ok(workspace) => workspace,
+        Err(error) => return Ok(Err(refuses("workspace", error).0)),
+    };
+    let profile = match profiles.profile(&placed.placement) {
+        Ok(profile) => profile,
+        Err(error) => return Ok(Err(refuses("profile", error).0)),
+    };
+    if let Some(account) = account(&placed.placement)
+        && let Err(error) = logins.stands(Some(account))
+    {
+        return Ok(Err(refuses("login", error).0));
+    }
+    Ok(Ok(RunsAt {
+        placed,
+        defined,
+        cap,
+        workspace,
+        profile,
+    }))
+}
+
 impl ToLaunch {
     /// Places the launch, whose record is `fields`, and gives what the part does and the texts that stand
-    /// before the record, or the answer that refuses it. What the log keeps of a refusal is written here.
+    /// before the record, or the answer that refuses it.
     fn placed(
         self,
         shared: &Shared,
@@ -985,59 +1206,16 @@ impl ToLaunch {
         {
             return Ok(Err(refusal));
         }
-        let diagnostics = {
-            let running = shared.running.lock();
-            let running = running.unwrap_or_else(PoisonError::into_inner);
-            running.as_ref().map(|running| running.diagnostics.clone())
+        let RunsAt {
+            placed,
+            defined,
+            cap,
+            workspace,
+            profile,
+        } = match runs_at(shared, deciding, &asked)? {
+            Ok(runs) => runs,
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        let refuses = |seam, error| not_launched(seam, error, diagnostics.as_ref());
-        let seams = &shared.given.seams;
-        let (Some(placing), Some(runs), Some(workspaces), Some(profiles), Some(logins)) = (
-            &seams.placement,
-            &seams.runs,
-            &seams.workspace,
-            &seams.profile,
-            &seams.logins,
-        ) else {
-            return Ok(Err(refused("A seam of the launch is missing.")));
-        };
-        let placed = match placing.place(&asked, deciding) {
-            Ok(placed) => placed,
-            Err(error) => {
-                let (refusal, events) = refuses("placement", error);
-                let texts = events.iter().map(written).collect::<Result<Vec<_>, _>>()?;
-                if !texts.is_empty() {
-                    deciding.writer().append(texts)?;
-                }
-                return Ok(Err(refusal));
-            }
-        };
-        let defined = match starts
-            .run
-            .as_ref()
-            .map(|_| runs.defined(project))
-            .transpose()
-        {
-            Ok(defined) => defined,
-            Err(error) => return Ok(Err(refuses("definitions of a run", error).0)),
-        };
-        let cap = match cap_of(placed.left) {
-            Ok(cap) => cap,
-            Err(no) => return Ok(Err(refuses("placement", no.into()).0)),
-        };
-        let workspace = match workspaces.workspace(project, &placed.placement) {
-            Ok(workspace) => workspace,
-            Err(error) => return Ok(Err(refuses("workspace", error).0)),
-        };
-        let profile = match profiles.profile(&placed.placement) {
-            Ok(profile) => profile,
-            Err(error) => return Ok(Err(refuses("profile", error).0)),
-        };
-        if let Some(account) = account(&placed.placement)
-            && let Err(error) = logins.stands(Some(account))
-        {
-            return Ok(Err(refuses("login", error).0));
-        }
         let brief = match kept_text(shared, deciding, &asked.body.brief)? {
             Ok(brief) => brief,
             Err(refusal) => return Ok(Err(refusal)),
@@ -1076,7 +1254,7 @@ impl ToLaunch {
         launch.role = asked.body.role;
         launch.prompt = Some(prompt);
         launch.cap = cap;
-        Ok(Ok((What::Launch(Box::new(launch), kept), texts)))
+        Ok(Ok((What::Launch(Box::new(launch), kept, How::Anew), texts)))
     }
 }
 
@@ -1170,12 +1348,7 @@ fn launch_of(
         None => RunId::new(asked.at, random()?),
     };
     let agent = AgentId::new(asked.at, random()?);
-    let harness_id = uuid_of(random()?);
-    let scope = match declaration.session_ids {
-        IdScope::Node => Some(asked.node),
-        IdScope::Everywhere => None,
-    };
-    let session = SessionId::derived(&declaration.harness, scope, &harness_id);
+    let (harness_id, session) = drawn(declaration, asked.node, random)?;
     let own = match (body.run, asked.actor) {
         (Some(_), _) => None,
         (None, Some(Actor::Person { person })) => Some(OwnRun {

@@ -31,23 +31,25 @@
 //! (`keeper_is_gone`). Only where a record tells no start are times of day put in an order, and never against a keeper
 //! that answers.
 //!
-//! A session that ends by itself, with no stop, gets its end in the log from the part (`Ender`), since a harness that
-//! is killed, or whose hook does not reach Hive, tells of none: `closed` where its process ended with the exit code
-//! 0, `crashed` with another, `killed` where a signal ended it on Linux or macOS, and `lost` where nothing says how
-//! it ended, as where it ended while no daemon ran and its keeper is gone. Where a keeper went without a word, no end
-//! is written before its harness is gone. A loss is at the last time that the session showed life, as every loss is
-//! (`Tree::lost_at`), and not at the time at which the part found it. Where an end of the session stands already, by
-//! the rule of the tree, the part writes none. One that stands no more, since the session went on after it, counts
-//! for nothing, but where it was a stop that no person prompted the session after: a line that came after the record
-//! of the stop takes that back, and the session then ends `stopped` once more, by who stopped it. So it does while
-//! the part stops it, or a stop of it is kept that no person took back, whatever came after the record of that stop:
-//! the first hook of a session that was stopped as it started, or the end that a hook of the stopped harness told,
-//! which then counts for nothing. The part lets go of no session that ended or was stopped before an end of it stands
-//! in the log, and an end that the log does not take holds up no other. A session that somebody resumed by hand in a
-//! terminal runs in a process that no keeper holds: the part writes no loss of it, and the daemon's watch of the
-//! processes that the hooks name says when it ends. Where the log holds no end of the harness that Hive started, the
-//! part writes the loss of that one at the time at which the other process took the session up. So the session goes
-//! on, and the log says whose process runs it (`Last::in_it_since` of the run tree).
+//! A session that ends by itself, with no stop, gets its end in the log from the part (`Ender`), since a harness
+//! that is killed, or whose hook does not reach Hive, tells of none: `closed` where its process ended with the
+//! exit code 0, `crashed` with another, `killed` where a signal ended it on Linux or macOS, and `lost` where
+//! nothing says how it ended, as where it ended while no daemon ran and its keeper is gone. Where a keeper went without
+//! a word, no end is written before its harness is gone. A loss is at the last
+//! time that the session showed life, as every loss is (`Tree::lost_at`), and not at the time at which the part
+//! found it. Where an end of the session stands already, by the rule of the tree, the part writes none. One that
+//! stands no more, since the session went on after it, counts for nothing, but where it was a stop that no
+//! person prompted the session after: a line that came after the record of the stop takes that back, and the
+//! session then ends `stopped` once more, by who stopped it, or `rotated` by who rotated its agent. So it does while
+//! the part stops it, or a stop of it is kept that no person took back, whatever came after the record of that stop: the
+//! first hook of a session that was stopped as it started, or the end that a hook of the stopped harness told, which then
+//! counts for nothing. A stop of the person stands over the end of a rotation that was recorded before it. The part
+//! lets go of no session that ended or was stopped before an end of it stands in the log, and an end that the log does
+//! not take holds up no other. A session that somebody resumed by hand in a terminal runs in a process that no keeper
+//! holds: the part writes no loss of it, and the daemon's watch of the processes that the hooks name says when it ends.
+//! Where the log holds no end of the harness that Hive started, the part writes the loss of that one at the time at
+//! which the other process took the session up. So the session goes on, and the log says whose process runs it
+//! (`Last::in_it_since` of the run tree).
 //!
 //! Of a session that ended before it started, as one whose harness refused an option, the log holds no start, and the
 //! run that its launch opened would stand as one that runs for ever. The part records the end `not_started` of that run
@@ -76,6 +78,19 @@
 //! such a session says that the harness was never given its brief, since the daemon ended between the two, and where
 //! neither its stream, the spool nor the log says that it works all the same, the launch did not begin: the part ends the
 //! session and tells the person (`daemon/inbox/unbriefed.rs`).
+//!
+//! A next generation of an agent is a stop and a launch that are recorded together, or a launch alone where the session
+//! before it had ended. The launch begins only once the part holds the session before no more: its tree ended and its
+//! stream was taken to its end, so two sessions of one agent never work in one folder at once. Where the session before
+//! goes on, since the person prompted it after the rotation and before its keeper was asked to end it, the next one
+//! does not begin. Neither does it where the session before is stopped after the rotation, which ends the work of the
+//! agent, nor where a try to end that one failed while its harness runs or may run: the rotation is over then, the end
+//! of the session before is taken back as that of a stop is, and the person is told. A stop of the next one while it
+//! waits calls it off as well. Where no session may begin any more once the session before is to be ended, since steer
+//! went off or another harness was installed in between, the rotation is taken back and the session before goes on
+//! (`Worker::takes_back`), so that no agent is left with none. A daemon that is killed between the two finds both kept:
+//! its next start does the stop, and says of the launch that it did not begin. That ends no run, since the agent was
+//! there before it.
 //!
 //! The commands of the sessions ([`super::commands`]) are checked under the lock of the hub and
 //! recorded on the writer of the store. What a command asks of a session is done on a thread of
@@ -111,9 +126,13 @@
 //!   is taken away before the prompt is sent, and that is said, so that no start of the part ends a
 //!   session that the person used since. Where steer goes off before that prompt went out, also over a restart, the
 //!   prompt is given up, and the stop is given back and done. So until the prompt is over, the file of the stop says that
-//!   it was taken back ([`Pending::TakenBack`]). A prompt of any other actor, as of a rule or an agent, takes
-//!   no stop away: it is said as not sent. Once a stop ended the session, a prompt is refused, also
-//!   while the session is still held for its stream.
+//!   it was taken back ([`Pending::TakenBack`]). The stop of a rotation is not given back: the rotation is over with that
+//!   prompt, and the session goes on. A prompt of any other actor, as of a rule or an agent, takes
+//!   no stop away: it is said as not sent. From the moment at which the keeper is asked to end the session
+//!   ([`Worker::asks_for_the_end`]) a prompt is refused, since the session would be given it and end: the words name the
+//!   session in which the agent goes on, where there is one. Every prompt that was recorded before that moment is
+//!   looked at first. Where the try fails the session takes prompts again. Once a stop ended the session, a prompt is
+//!   refused, also while the session is still held for its stream.
 //! - An interrupt is tried once. Where a command before it waits, it goes ahead of it, since a late
 //!   one would cut a later turn.
 //!
@@ -122,8 +141,9 @@
 //! process that holds the id now for it:
 //!
 //! - It runs: the part says so through [`Write::not_stopped`], by which the end is taken back and the person asked
-//!   (`daemon/inbox/unstopped.rs`). It says it once for each stop and each thing that it found. What it found is asked
-//!   for again in the job of the writer, so that no session is said to run that this part let go of since.
+//!   (`daemon/inbox/unstopped.rs`), also where the session was ended for the next one of its agent. It says it once for
+//!   each stop and each thing that it found. What it found is asked for again in the job of the writer, so that no
+//!   session is said to run that this part let go of since.
 //! - The record or the system does not say whether it runs: the person is told that, and the end stands.
 //! - It is gone, or was never there: an end of the session is made to stand, by the stop, and what was told goes.
 //!
@@ -256,8 +276,8 @@ use std::thread::{JoinHandle, ThreadId};
 use serde::{Deserialize, Serialize};
 
 use hive_adapter::{
-    Capability, Control, ControlError, Cx, Declaration, EndedTurn, HarnessVersion, IdScope, Known,
-    Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
+    Capability, CarryOver, Control, ControlError, Cx, Declaration, EndedTurn, HarnessVersion,
+    IdScope, Known, Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
     AsksAQuestion, Came, ClaudeControl, Definitions, HoldsASecret, Judged, Observing, Raised,
@@ -269,13 +289,13 @@ use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_claude::launch::stream;
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy};
-use hive_core::event::session::Ended;
+use hive_core::event::session::{CarryHow, Ended, Resumed};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source, run};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
 use hive_core::spine::{EndCause, RunOutcome};
 use hive_core::time::Timestamp;
-use hive_store::contract::{Entry, Projection as _, Scope, StoreError, Stored};
+use hive_store::contract::{Entry, Position, Projection as _, Scope, StoreError, Stored};
 
 use super::acts::{Acting, NotLet, by_steer};
 use super::commands::{Commands, LaunchSeams, Recorded, text_of};
@@ -413,6 +433,12 @@ pub const AGAIN_LONGEST: u64 = 60_000;
 /// keeper does not answer: ten minutes. A stop is tried on for as long as the harness may run.
 pub const ACT_MOST: u64 = 600_000;
 
+/// How often a launch looks whether the session before it left its folder, where a stop is tried for `act_most`
+/// milliseconds: for twice as long, with [`AGAIN_FIRST`] between two looks once the first few are over.
+const fn looks_most(act_most: u64) -> u64 {
+    2 * (act_most / AGAIN_FIRST) + 8
+}
+
 /// The first pause, in milliseconds by the daemon's clock, before the part looks again whether the
 /// stream of a session that it stopped was given to its end. Each pause after it is twice as long,
 /// up to [`AGAIN_FIRST`].
@@ -434,7 +460,7 @@ const LOOKS_FIRST: u64 = 50;
 
 /// How many events of a session one read of the log takes, where the part looks for the last turn or for the
 /// requests of a permission.
-const EVENTS_PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("not zero");
+pub(super) const EVENTS_PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("not zero");
 
 /// How long, in milliseconds by the daemon's clock, a request for a permission waits for the daemon to
 /// hold its call before it is raised without it: half a minute, in which a start
@@ -629,6 +655,9 @@ pub(super) struct Shared {
     lets: OnceLock<Arc<dyn Lets>>,
     /// How far each launch under way is ([`Launched::beginning`]).
     beginning: Mutex<BTreeMap<SessionId, Begins>>,
+    /// The session of each launch under way, by its agent: from before its record is written until it is done or the log
+    /// holds that it did not begin. Of one that an earlier daemon left, from the start of the part on.
+    launches: Mutex<BTreeMap<AgentId, SessionId>>,
 }
 
 impl Shared {
@@ -637,6 +666,30 @@ impl Shared {
         self.beginning
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session of the launch under way of each agent that has one.
+    fn launches(&self) -> std::sync::MutexGuard<'_, BTreeMap<AgentId, SessionId>> {
+        self.launches.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session of the launch under way of `agent`, where there is one. It is no question to the folder of the
+    /// launches: what lies there may be left over, and may not read.
+    pub(super) fn launch_of(&self, agent: AgentId) -> Option<SessionId> {
+        self.launches().get(&agent).copied()
+    }
+
+    /// The launch of `session` for `agent` is under way, which is known before its record is written: so the log holds no
+    /// launch of which that is not known.
+    pub(super) fn begins(&self, session: SessionId, agent: AgentId) {
+        self.beginning().insert(session, Begins::NotYet);
+        self.launches().insert(agent, session);
+    }
+
+    /// The launch of `session` is under way no more.
+    pub(super) fn is_settled(&self, session: SessionId) {
+        self.beginning().remove(&session);
+        self.launches().retain(|_, of| *of != session);
     }
 
     /// The interrupts that an earlier daemon left.
@@ -720,7 +773,7 @@ impl Sessions {
         self.any.store(!self.held.is_empty(), Ordering::SeqCst);
     }
 
-    fn get_mut(&mut self, session: SessionId) -> Option<&mut Holding> {
+    pub(super) fn get_mut(&mut self, session: SessionId) -> Option<&mut Holding> {
         self.held.get_mut(&session)
     }
 }
@@ -789,6 +842,12 @@ pub(super) struct Holding {
     tested: Option<Tested>,
     /// Whether a stop ended it, and it is held only until its stream was taken to its end.
     pub(super) stopped: bool,
+    /// Whether its keeper is asked to end it now ([`Worker::asks_for_the_end`]).
+    ending: bool,
+    /// The prompts that were recorded and that the thread of the session does not have yet, by their events.
+    coming: BTreeSet<EventId>,
+    /// The session of its agent that waits for it to leave its folder.
+    pub(super) onward: Option<Onward>,
     /// The record of its tree ([`TREE`]) as the part read it once the launch was done, or as it started over the
     /// session, by which it knows the harness from then on ([`harness_of`]). `None` where there was none that reads.
     harness: Option<Record>,
@@ -798,6 +857,77 @@ impl Holding {
     /// Whether the session has spent what its budget left it ([`SPENT`]).
     pub(super) fn has_spent(&self) -> bool {
         !absent(&self.folder.join(SPENT))
+    }
+
+    /// Why it takes no prompt, where a stop ended it or is ending it: the prompt would be lost with it.
+    pub(super) fn ends(&self) -> Option<String> {
+        let session = self.kept.session;
+        let words = match (self.stopped, self.ending) {
+            (true, _) => {
+                format!("The session {session} was stopped and has ended, so it takes no prompt.")
+            }
+            (_, true) => format!("The session {session} is being ended, so it takes no prompt."),
+            _ => return None,
+        };
+        Some(match &self.onward {
+            Some(onward) => format!(
+                "{words} Its agent goes on in the session {}. Give the prompt to that one once it has begun.",
+                onward.session
+            ),
+            None => words,
+        })
+    }
+
+    /// A prompt is on its way to the thread of the session, under the event that records it.
+    pub(super) fn comes(&mut self, prompt: EventId) {
+        self.coming.insert(prompt);
+    }
+
+    /// Has the session that waits for this one not begin, where one does.
+    pub(super) fn calls_off(&mut self, why: CalledOff) {
+        if let Some(onward) = self.onward.take() {
+            let _ = onward.off.set(why);
+        }
+    }
+}
+
+/// The session of an agent that waits for the one before it to leave its folder.
+#[derive(Clone, Debug)]
+pub(super) struct Onward {
+    /// The session.
+    pub(super) session: SessionId,
+    /// Why it does not begin, once it is called off.
+    pub(super) off: Arc<OnceLock<CalledOff>>,
+}
+
+/// Why a session that waits for the one before it does not begin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CalledOff {
+    /// The person stopped the one before once more after the rotation, so the work of its agent ends with it.
+    Stopped,
+    /// The person stopped the session that waits.
+    Itself,
+    /// No session may begin now, so the one before was not ended ([`Worker::takes_back`]).
+    TakenBack,
+    /// A try to end the one before failed, and its harness runs or may run: the person was told so, and a next one that
+    /// begins behind that would take them by surprise.
+    RunsOn,
+    /// The stop of the one before is left to the next start of the daemon.
+    Left,
+}
+
+impl CalledOff {
+    /// The same in words for the log of the daemon.
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Stopped => "the session before it was stopped after the rotation",
+            Self::Itself => "it was stopped before it began",
+            Self::TakenBack => "the rotation was taken back, and the session before it goes on",
+            Self::RunsOn => "the session before it was not ended, and runs on or may",
+            Self::Left => {
+                "the stop of the session before it is left to the next start of the daemon"
+            }
+        }
     }
 }
 
@@ -828,10 +958,34 @@ pub(super) struct Act {
     pub(super) pending: Option<PathBuf>,
 }
 
+/// How a launch starts its session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum How {
+    /// As a new one.
+    Anew,
+    /// As the next one of an agent that is there, whose brief is a handoff or a pack.
+    Next {
+        /// Which of the two it is.
+        how: CarryHow,
+        /// The session that is stopped first, where one runs.
+        after: Option<After>,
+    },
+}
+
+impl How {
+    /// The session that is stopped first.
+    fn after(&self) -> Option<&After> {
+        match self {
+            Self::Next { after, .. } => after.as_ref(),
+            Self::Anew => None,
+        }
+    }
+}
+
 /// What a command asks.
 pub(super) enum What {
-    /// A launch of a new session, which the part then holds.
-    Launch(Box<Launch>, Kept),
+    /// A launch of a session, which the part then holds.
+    Launch(Box<Launch>, Kept, How),
     /// A prompt under its id, and whether a person asked for it.
     Prompt(SessionId, String, ExternalId, bool),
     /// An interrupt.
@@ -848,11 +1002,58 @@ pub(super) enum What {
     Cut(SessionId),
 }
 
+/// The session that a launch takes over from, which has to leave its folder first.
+#[derive(Clone, Debug)]
+pub(super) struct After {
+    /// The session.
+    pub(super) session: SessionId,
+    /// Where its stop is kept ([`PENDING`]).
+    pub(super) stop: PathBuf,
+    /// Why the launch is called off, once it is ([`Holding::onward`]).
+    pub(super) off: Arc<OnceLock<CalledOff>>,
+}
+
+/// Two are the same where they wait for the same stop.
+impl PartialEq for After {
+    fn eq(&self, other: &Self) -> bool {
+        (self.session, &self.stop) == (other.session, &other.stop)
+    }
+}
+
+impl Eq for After {}
+
+/// Whether the session before a launch left its folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Preceding {
+    /// The part holds it no more.
+    Gone,
+    /// Its stop is not done yet.
+    NotYet,
+    /// Its stop was taken away, so it goes on.
+    Stays,
+    /// Whatever becomes of it, the launch does not begin.
+    Off(CalledOff),
+}
+
+impl Preceding {
+    /// What became of it, where the part `holds` it or does not, the launch is called `off` or is not, and its stop is
+    /// kept or is not. A part that shut holds nothing and says nothing (`None`): the harness may run on then.
+    const fn of(holds: Option<bool>, off: Option<CalledOff>, stop_is_kept: bool) -> Self {
+        match (holds, off) {
+            (None, _) => Self::NotYet,
+            (_, Some(why)) => Self::Off(why),
+            (Some(false), None) => Self::Gone,
+            (Some(true), None) if stop_is_kept => Self::NotYet,
+            (Some(true), None) => Self::Stays,
+        }
+    }
+}
+
 impl What {
     /// The session that it is asked of.
     fn session(&self) -> SessionId {
         match self {
-            Self::Launch(_, kept) => kept.session,
+            Self::Launch(_, kept, _) => kept.session,
             Self::Prompt(session, ..)
             | Self::Interrupt(session)
             | Self::Answer(session, ..)
@@ -868,7 +1069,7 @@ impl Act {
     /// never begins, or never began. The act itself, as the error, where nothing is.
     fn left(self) -> Result<Self, Box<Self>> {
         match self.what {
-            What::Launch(_, Kept { session, .. }) => Ok(Self {
+            What::Launch(_, Kept { session, .. }, _) => Ok(Self {
                 what: What::NotBegun(session),
                 ..self
             }),
@@ -959,7 +1160,7 @@ impl Versions {
 /// [`Answers`] is.
 #[derive(Clone)]
 pub struct Rests {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
 }
 
 impl Rests {
@@ -979,8 +1180,16 @@ impl Rests {
     /// says nothing of another that went on with the same session. A prompt that waits for its time, as a wakeup, is in
     /// the event of the end of the turn ([`GoesOn`](hive_core::event::turn::GoesOn)).
     pub fn busy(&self, session: SessionId) -> Option<Busy> {
+        self.shared.busy(session)
+    }
+}
+
+impl Shared {
+    /// What [`Rests::busy`] says. A job of the writer asks it too: it waits for no process and for nothing that waits for
+    /// the writer.
+    pub(super) fn busy(&self, session: SessionId) -> Option<Busy> {
         let (holding, control, spawn) = {
-            let running = self.shared.running.lock();
+            let running = self.running.lock();
             let running = running.unwrap_or_else(PoisonError::into_inner);
             let held = (running.as_ref())
                 .and_then(|running| Some((running, running.held.get(&session)?)))
@@ -1290,6 +1499,7 @@ impl Launched {
                 cut: Mutex::default(),
                 lets: OnceLock::new(),
                 beginning: Mutex::default(),
+                launches: Mutex::default(),
             }),
         }
     }
@@ -1997,6 +2207,9 @@ impl Part for Launched {
                     tested,
                     stopped,
                     harness,
+                    ending: false,
+                    coming: BTreeSet::new(),
+                    onward: None,
                 },
             );
         }
@@ -2011,7 +2224,7 @@ impl Part for Launched {
         // What the commands kept and the part did not do before the daemon went, done first.
         let launching = with.home.join(LAUNCHING);
         let log = with.log.reader()?;
-        let mut before = not_begun_in(&launching, &sessions, &*log, with.diagnostics);
+        let mut before = not_begun_in(&self.shared, &launching, &sessions, &*log, with.diagnostics);
         // Read before any command of this daemon comes.
         *self.shared.cut() = (held.iter())
             .map(|(session, holding)| (*session, interrupts_in(&holding.folder)))
@@ -2270,8 +2483,10 @@ fn not_settled(session: SessionId, why: &str) -> Tried {
 /// between the record of the end and the end of the harness. One that has a stream alone began, and is kept no longer: the
 /// session of one that failed after its keeper made the stream is not kept. Neither is one whose file the system did not let
 /// the part remove and whose session ran and ended since ([`ran_and_ended`]). What a daemon killed as it wrote one left goes
-/// as well. A file that does not read is said and left.
+/// as well. A file that does not read is said and left. Until each is settled, no other session of its agent begins
+/// ([`Shared::launch_of`]).
 fn not_begun_in(
+    shared: &Shared,
     folder: &Path,
     sessions: &Path,
     log: &dyn hive_store::contract::Reader,
@@ -2313,6 +2528,7 @@ fn not_begun_in(
             let _ = fs::remove_file(&path);
             continue;
         };
+        (shared.launches()).insert(launching.agent, launching.session);
         acts.push(Act {
             record: Recorded {
                 event: launching.event,
@@ -2355,9 +2571,13 @@ fn ended_by_a_stop(folder: &Path) -> bool {
     absent(&folder.join(REACH))
         && !absent(&folder.join(STREAM))
         && harness_in(folder) == Found::Gone
-        && places_in(&folder.join(PENDING))
-            .iter()
-            .any(|(_, path)| matches!(pending_at(path), Ok(Pending::Stop { .. })))
+        && has_stop(folder)
+}
+
+/// Whether a stop is kept in `folder` ([`PENDING`]), and so not done yet.
+pub(super) fn has_stop(folder: &Path) -> bool {
+    (places_in(&folder.join(PENDING)).iter())
+        .any(|(_, path)| matches!(pending_at(path), Ok(Pending::Stop { .. })))
 }
 
 /// The files of the commands kept in `folder` ([`PENDING`]), each with its place, in the order of
@@ -2382,7 +2602,7 @@ fn places_of(entries: impl IntoIterator<Item = fs::DirEntry>) -> Vec<(u64, PathB
 
 /// Whether a prompt is kept in `folder` ([`PENDING`]) that its session is still to be given. One that does not read may
 /// be one, and so may any in a folder that does not list. A stop is none, nor is one that was taken back.
-fn keeps_a_prompt(folder: &Path) -> bool {
+pub(super) fn keeps_a_prompt(folder: &Path) -> bool {
     let listed = fs::read_dir(folder.join(PENDING));
     match listed.and_then(Iterator::collect::<io::Result<Vec<_>>>) {
         Ok(entries) => (places_of(entries).iter()).any(|(_, path)| {
@@ -3388,6 +3608,11 @@ impl Hands {
         if hand.thread.join().is_ok() {
             return;
         }
+        // The fault may have ended it as it asked the keeper for the end. A prompt that it did not take yet is on its way
+        // still ([`Holding::coming`]): the next thread has it before it looks at a stop.
+        at_holding(&self.worker.shared, session, |holding| {
+            holding.ending = false;
+        });
         self.left.entry(session).or_default().extend(hand.first);
         self.twice.entry(session).or_default().extend(hand.again);
         self.worker.diagnostics.say(format!(
@@ -3501,6 +3726,8 @@ struct Queue {
     /// When its keeper did not answer it for the first time, by the milliseconds that the thread of
     /// the session counted.
     since: Option<u64>,
+    /// How often a launch that is the first of them was looked at while the session before it was there.
+    looks: u64,
     /// What the part last said of it, which it does not say again.
     said: Option<String>,
     /// Whether the session was stopped, and only its stream is still taken.
@@ -3645,6 +3872,7 @@ impl Worker {
                 match taken.try_recv() {
                     Ok(act) => {
                         handed += 1;
+                        self.has(session, &act);
                         queue.join(act, now);
                     }
                     Err(TryRecvError::Empty) => break,
@@ -3658,6 +3886,7 @@ impl Worker {
                 idle(handed);
                 let Ok(act) = taken.recv() else { return };
                 handed += 1;
+                self.has(session, &act);
                 queue.join(act, counted.now());
             } else if queue.again.at <= now {
                 self.step(session, &mut queue, &mut counted);
@@ -3666,6 +3895,7 @@ impl Worker {
                 match taken.recv_timeout(slice) {
                     Ok(act) => {
                         handed += 1;
+                        self.has(session, &act);
                         queue.join(act, counted.now());
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -3673,6 +3903,86 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// The thread of the session `session` has the act `act` now.
+    fn has(&self, session: SessionId, act: &Act) {
+        if matches!(act.what, What::Prompt(..)) {
+            at_holding(&self.shared, session, |holding| {
+                holding.coming.remove(&act.record.event);
+            });
+        }
+    }
+
+    /// Has the session `session` take no prompt from now on, since its keeper is asked to end it next. False, and it
+    /// takes prompts on, where one was recorded that its thread does not have yet: that one may take the stop back. `None`
+    /// where the writer does not tell.
+    ///
+    /// It is a job of the writer, as the record of each prompt is. So a prompt is recorded before it, and the stop waits
+    /// for it, or behind it, and is refused ([`Holding::ends`]).
+    fn asks_for_the_end(&self, session: SessionId) -> Option<bool> {
+        let shared = Arc::clone(&self.shared);
+        let (may, told) = mpsc::channel();
+        let written = self.writer.write(Box::new(move |_| {
+            let is_free = at_holding(&shared, session, |holding| {
+                holding.ending = holding.coming.is_empty();
+                holding.ending
+            });
+            let _ = may.send(is_free.unwrap_or(true));
+            Ok(())
+        }));
+        written.ok()?;
+        told.try_recv().ok()
+    }
+
+    /// Takes the end `end` of the session `session` back, which is to be carried out next, where its agent was to go on in
+    /// a next session and none may begin now: steer went off since the record, or the harness that is installed is none
+    /// that Hive starts. The session goes on then, and its agent is not left with none. True where that was done, and the
+    /// log of the daemon says why. A stop of the person is done whatever may begin, and so is the end of a session whose
+    /// harness is gone or may be: nothing of it goes on.
+    ///
+    /// # Errors
+    ///
+    /// Why it is not recorded. Nothing was done then.
+    fn takes_back(&self, session: SessionId, end: EventId) -> Result<bool, String> {
+        if !self.is_of_a_rotation(end) {
+            return Ok(false);
+        }
+        let why = if self.shared.lets_command() {
+            match self.control.installed() {
+                Ok(_) => return Ok(false),
+                Err(error) => error.to_string(),
+            }
+        } else {
+            "the daemon lets no launch begin now".to_owned()
+        };
+        let Some(held) = holding(&self.shared, session) else {
+            return Ok(false);
+        };
+        let Found::Runs(_) = harness_of(&held) else {
+            return Ok(false);
+        };
+        if !self.ender.takes_back(&held.kept, end)? {
+            return Ok(false);
+        }
+        at_holding(&self.shared, session, |holding| {
+            holding.calls_off(CalledOff::TakenBack);
+        });
+        self.diagnostics.say(format!(
+            "launched: the rotation of the session {session} is taken back before its keeper was asked to end it, and the session goes on: {why}"
+        ));
+        Ok(true)
+    }
+
+    /// Whether the event `event` of the log ends a session whose agent goes on in the next one.
+    fn is_of_a_rotation(&self, event: EventId) -> bool {
+        let reader = self.reader.lock();
+        let reader = reader.unwrap_or_else(PoisonError::into_inner);
+        let stored = reader.get(uuid::Uuid::from_bytes(*event.as_bytes()));
+        let Ok(Some(stored)) = stored else {
+            return false;
+        };
+        matches!(&stored.event, ReadEvent::Read(event) if matches!(&event.data, Data::SessionEnded(end) if end.cause == (EndCause::Rotated {})))
     }
 
     /// Tries what is next of the commands of the session `session`: a stop where there is one and
@@ -3745,6 +4055,42 @@ impl Worker {
                 return queue.again.after(counted.now(), AGAIN_LONGEST);
             }
         }
+        if stop.is_some() && !queue.ended {
+            match self.takes_back(session, act.record.event) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.unkept(&act);
+                    return queue.next(counted.now());
+                }
+                Err(why) => {
+                    queue.acts.insert(place, act);
+                    self.say_once(
+                        queue,
+                        format!(
+                            "launched: that the rotation of the session {session} is taken back is not recorded yet ({why}); it is tried again, and the stop waits"
+                        ),
+                    );
+                    return queue.again.after(counted.now(), AGAIN_LONGEST);
+                }
+            }
+            match self.asks_for_the_end(session) {
+                Some(true) => {}
+                Some(false) => {
+                    queue.acts.insert(place, act);
+                    return queue.again.after(counted.now(), AGAIN_FIRST);
+                }
+                None => {
+                    queue.acts.insert(place, act);
+                    self.say_once(
+                        queue,
+                        format!(
+                            "launched: whether a prompt came after the stop of the session {session} is not known yet; it is asked again, and the stop waits"
+                        ),
+                    );
+                    return queue.again.after(counted.now(), AGAIN_LONGEST);
+                }
+            }
+        }
         if stop.is_some() {
             // The stop goes ahead of what was not done before it, and of what came since.
             queue.acts = std::mem::take(&mut queue.acts)
@@ -3755,12 +4101,39 @@ impl Worker {
                 })
                 .collect();
         }
-        if let What::Launch(launch, kept) = act.what {
+        if let What::Launch(launch, kept, how) = act.what {
+            let now = counted.now();
+            if queue.looks == 0 {
+                queue.again.pause = LOOK_FIRST;
+            }
+            queue.looks += 1;
+            let why = match how.after().map(|after| self.left(after)) {
+                None | Some(Preceding::Gone) => None,
+                Some(Preceding::Stays) => Some("the session before it goes on"),
+                Some(Preceding::Off(why)) => Some(why.words()),
+                // Whoever ends the one before says what became of it ([`CalledOff`]), and has a bound of its own. This one
+                // is for a thread that never says it. It counts looks and no time, as a machine may sleep in between.
+                Some(Preceding::NotYet)
+                    if queue.looks < looks_most(self.shared.given.keeper.act_most) =>
+                {
+                    queue.acts.push_front(Act {
+                        what: What::Launch(launch, kept, how),
+                        ..act
+                    });
+                    return queue.again.after(now, AGAIN_FIRST);
+                }
+                Some(Preceding::NotYet) => Some("the session before it is not stopped"),
+            };
             let act = Act {
                 what: What::NotBegun(session),
                 ..act
             };
-            if self.launch(*launch, kept) {
+            if let Some(why) = why {
+                self.diagnostics.say(format!(
+                    "launched: the launch of the session {session} is not sent: {why}"
+                ));
+                queue.acts.push_front(act);
+            } else if self.launch(*launch, kept, &how) {
                 self.unkept(&act);
             } else {
                 queue.acts.push_front(act);
@@ -3811,6 +4184,9 @@ impl Worker {
                 if queue.ended && !before {
                     // Only the stream is waited for from now on.
                     queue.again.pause = LOOK_FIRST;
+                }
+                if !queue.ended && !matches!(tried, Tried::Done | Tried::Goes(_)) {
+                    at_holding(&self.shared, session, |holding| holding.ending = false);
                 }
                 tried
             }
@@ -3919,6 +4295,9 @@ impl Worker {
                         "{words}; it was tried for {tried} s, and is left to the next start of the daemon"
                     ));
                     if stop.is_some() {
+                        at_holding(&self.shared, session, |holding| {
+                            holding.calls_off(CalledOff::Left);
+                        });
                         queue.acts.clear();
                     }
                 } else {
@@ -4111,11 +4490,21 @@ impl Worker {
                 let over = (self.writer).stop_over(session, holding.kept.agent, act.record.event);
                 over.map_err(|error| io::Error::other(error.to_string()))?;
             }
-            let by = Some(act.record.event);
-            rewritten(&path, &Pending::TakenBack { event, by })?;
+            if self.is_of_a_rotation(event) {
+                // No session begins behind it any more, so it is never given back.
+                match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            } else {
+                let by = Some(act.record.event);
+                rewritten(&path, &Pending::TakenBack { event, by })?;
+            }
             self.diagnostics.say(format!(
                 "launched: the stop of the session {session} is given up: the person prompted the session after it"
             ));
+            // The session that waits finds the stop gone.
+            at_holding(&self.shared, session, |holding| holding.onward = None);
         }
         Ok(true)
     }
@@ -4358,10 +4747,17 @@ impl Worker {
             let reader = self.reader.lock();
             let reader = reader.unwrap_or_else(PoisonError::into_inner);
             each_event(&**reader, &Scope::Run(launching.run), &mut |event| {
-                if let Data::AgentStarted(started) = &event.data
-                    && event.agent == Some(launching.agent)
-                {
-                    brief.clone_from(&started.brief);
+                match &event.data {
+                    Data::AgentStarted(started) if event.agent == Some(launching.agent) => {
+                        brief.clone_from(&started.brief);
+                    }
+                    // A later generation starts from a document, and no longer from the brief of its agent.
+                    Data::SessionLaunched(launched) if event.id == launching.event => {
+                        if let Some(carry) = &launched.carry {
+                            brief = Some(carry.body.clone());
+                        }
+                    }
+                    _ => {}
                 }
             })
         };
@@ -4477,7 +4873,7 @@ impl Worker {
     /// not begin.
     fn unkept(&self, act: &Act) {
         if let What::Launch(..) | What::NotBegun(_) | What::Cut(_) = act.what {
-            self.shared.beginning().remove(&act.what.session());
+            self.shared.is_settled(act.what.session());
         }
         let Some(pending) = &act.pending else {
             return;
@@ -4512,13 +4908,24 @@ impl Worker {
             .map(|stored| stored.is_some())
     }
 
+    /// Whether the session that a launch takes over from left its folder: the part holds it no more, which it
+    /// does until its tree ended and its stream was taken to its end. A stop that is done removes what is
+    /// kept of the session under the lock of the part, so one whose file alone is gone was taken away. A
+    /// part that shut holds nothing, which says nothing of the session.
+    fn left(&self, after: &After) -> Preceding {
+        let running = self.shared.running.lock();
+        let running = running.unwrap_or_else(PoisonError::into_inner);
+        let holds = (running.as_ref()).map(|running| running.held.contains_key(&after.session));
+        Preceding::of(holds, after.off.get().copied(), !absent(&after.stop))
+    }
+
     /// Launches a session and holds it. What reaches the session is known before its keeper
     /// starts: the harness's id that the launch gives, the folder of that id and the version that
     /// the control tests, which the program must report for the launch to start. It is kept in the
     /// session's folder first, so that a daemon killed at any step after leaves the session to its
     /// next start, and a folder that is there already refuses the launch (the module doc). False
     /// where the launch did not begin and left nothing that may run.
-    fn launch(&self, launch: Launch, mut kept: Kept) -> bool {
+    fn launch(&self, launch: Launch, mut kept: Kept, how: &How) -> bool {
         let session = kept.session;
         let failed = |why: String| {
             self.diagnostics.say(format!(
@@ -4585,6 +4992,9 @@ impl Worker {
             tested: Some(tested.clone()),
             stopped: false,
             harness: None,
+            ending: false,
+            coming: BTreeSet::new(),
+            onward: None,
         };
         self.hold(session, Some(holding.clone()));
         let sink = SessionSink::new(
@@ -4594,8 +5004,14 @@ impl Worker {
             &self.clock,
             &self.diagnostics,
         );
-        let launches = || self.control.launch(launch, &tested, sink);
-        match by_steer(self.shared.lets.get(), session, launches) {
+        let starts = || match how {
+            How::Anew => self.control.launch(launch, &tested, sink),
+            How::Next { how, .. } => {
+                let next = CarryOver::Fresh { launch, how: *how };
+                self.control.carry(next, &tested, sink)
+            }
+        };
+        match by_steer(self.shared.lets.get(), session, starts) {
             Ok(launched) if launched.reach.as_str() != holding.kept.reach => {
                 launched.reach.as_str().clone_into(&mut holding.kept.reach);
                 if let Err(error) = keep(&holding.folder, &holding.kept) {
@@ -4603,7 +5019,8 @@ impl Worker {
                         "launched: the reach of the session {session} is not kept for the next start of the daemon: {error}"
                     ));
                 }
-                self.hold(session, Some(holding));
+                // What the commands said of it meanwhile stays.
+                at_holding(&self.shared, session, |held| held.kept = holding.kept);
                 knows_harness(&self.shared, session);
                 true
             }
@@ -5016,6 +5433,10 @@ impl Worker {
                 return false;
             }
         };
+        // The person is told that it was not ended, so nothing begins behind it.
+        at_holding(&self.shared, session, |holding| {
+            holding.calls_off(CalledOff::RunsOn)
+        });
         let told = NotStopped {
             session,
             run: kept.run,
@@ -5239,7 +5660,10 @@ impl Worker {
         }
         // What the session did after the record of the stop took the end of that record back, or a hook of its
         // harness told another, or Hive took it back since the harness ran on.
-        if let Err(why) = self.ender.settles(&holding.kept, by) {
+        // A stop of the person after the rotation is what the end was meant to be, also where this thread does not have it
+        // yet.
+        let meant = stop_meant(&holding.folder).filter(|stop| self.kept(*stop) == Some(true));
+        if let Err(why) = self.ender.settles(&holding.kept, meant.unwrap_or(by)) {
             return Tried::Unanswered(format!(
                 "launched: the session {session} is stopped, and its end is not recorded yet: {why}"
             ));
@@ -5327,7 +5751,17 @@ pub(super) fn each_stored(
     scope: &Scope,
     each: &mut dyn FnMut(&Stored),
 ) -> Result<(), hive_store::contract::ReadError> {
-    let mut after = None;
+    each_after(reader, scope, None, each).map(drop)
+}
+
+/// Hands each event of `scope` after the place `after` to `each`, in the order of the log, and gives the last
+/// place that it read.
+pub(super) fn each_after(
+    reader: &dyn hive_store::contract::Reader,
+    scope: &Scope,
+    mut after: Option<Position>,
+    each: &mut dyn FnMut(&Stored),
+) -> Result<Option<Position>, hive_store::contract::ReadError> {
     loop {
         let page = reader.read(scope, after.as_ref(), EVENTS_PAGE)?;
         page.entries
@@ -5335,7 +5769,7 @@ pub(super) fn each_stored(
             .filter_map(Entry::event)
             .for_each(&mut *each);
         if !page.more || page.until.is_none() || page.until == after {
-            return Ok(());
+            return Ok(page.until.or(after));
         }
         after = page.until;
     }
@@ -5693,6 +6127,62 @@ impl Ender {
         self.is_over(kept, by)
     }
 
+    /// Takes the end that `by` records of the session of `kept` back, which goes on, by a resume that names nobody, as that
+    /// of a stop that was not carried out (`daemon/inbox/unstopped.rs`). False, with nothing written, where a later end
+    /// was recorded.
+    fn takes_back(&self, kept: &Kept, by: EventId) -> Result<bool, String> {
+        let now = self.clock.now();
+        let random = (self.shared.given.entropy.draw())
+            .map_err(|_| "the system gave no randomness for its id".to_owned())?;
+        let (session, run, agent) = (kept.session, kept.run, kept.agent);
+        let (may, told) = mpsc::channel();
+        let written =
+            self.writer.write(Box::new(move |writing| {
+                let (mut last, mut stands, mut read) = (None, false, Ok(()));
+                writing.view(&mut |reader| {
+                    read = each_event(reader, &Scope::Session(session), &mut |event| match &event
+                        .data
+                    {
+                        Data::SessionEnded(_) => {
+                            (last, stands) = (Some((event.id, event.at, event.node)), true);
+                        }
+                        Data::SessionResumed(_) => stands = false,
+                        _ => {}
+                    });
+                });
+                read.map_err(|error| StoreError::new(format!("the log does not read: {error}")))?;
+                let Some((_, at, node)) = last.filter(|(id, ..)| *id == by) else {
+                    let _ = may.send(false);
+                    return Ok(());
+                };
+                if stands {
+                    // Of an end and a resume at one time the end may stand.
+                    let least = hive_core::time::Duration::from_millis(1).ok();
+                    let after = least.and_then(|least| at.checked_add(least));
+                    let resumed = EventFields {
+                        id: EventId::new(now, random),
+                        at: after.map_or(now, |after| after.max(now)),
+                        node,
+                        source: Source::Hive,
+                        run: Some(run),
+                        agent: Some(agent),
+                        session: Some(session),
+                        turn: None,
+                        actor: None,
+                        data: Data::SessionResumed(Resumed {
+                            rotation: None,
+                            placement: None,
+                        }),
+                    };
+                    writing.writer().append(vec![text_of(resumed)?])?;
+                }
+                let _ = may.send(true);
+                Ok(())
+            }));
+        written.map_err(|error| error.to_string())?;
+        Ok(told.try_recv().unwrap_or_default())
+    }
+
     /// Takes away what the person was told of a stop or an interrupt of the session of `kept` that was not carried out,
     /// once the end that `by` records stands. Nothing else in the daemon does, so each end that the part writes or finds
     /// comes here.
@@ -5741,17 +6231,16 @@ impl Ender {
             writing.view(&mut |reader| {
                 read = each_stored(reader, &Scope::Session(session), &mut |stored| {
                     if let ReadEvent::Read(event) = &stored.event {
-                        if meant == Some(event.id) {
-                            meant_by.clone_from(&event.actor);
-                        }
                         processes.takes(event);
                         match &event.data {
                             Data::SessionLaunched(_) => launch = Some((event.node, event.at)),
                             Data::SessionEnded(end) => {
                                 (ended, last) = (true, Some(event.id));
-                                stopped = (end.cause == EndCause::Stopped {})
-                                    .then(|| event.actor.clone())
-                                    .flatten();
+                                let by = event.actor.clone().filter(|_| is_a_command(end.cause));
+                                stopped = by.map(|actor| (end.cause, actor));
+                                if meant == Some(event.id) {
+                                    meant_by.clone_from(&stopped);
+                                }
                             }
                             // Not by hand: the harness runs under its keeper, and the stop is still meant.
                             Data::SessionResumed(_) if event.source == Source::Hive => {
@@ -5775,8 +6264,12 @@ impl Ender {
             let of_agent = tree.sessions(agent);
             let record = of_agent.iter().find(|record| record.id == session);
             let told = record.and_then(|record| record.end.as_ref());
+            // The end that is meant stands over one that the harness told, and a stop over the rotation before it.
             let told = told
-                .filter(|end| meant_by.is_some() && end.cause != EndCause::Stopped {})
+                .filter(|end| match (&meant_by, end.cause) {
+                    (Some((EndCause::Stopped {}, _)), EndCause::Rotated {}) => true,
+                    (meant, cause) => meant.is_some() && !is_a_command(cause),
+                })
                 .map(|end| end.at);
             let stands = told.is_none() && record.map_or(ended, |record| record.end.is_some());
             let stopped = meant_by.or(stopped);
@@ -5796,7 +6289,8 @@ impl Ender {
                 _ => seen,
             };
             let id = EventId::new(now, random);
-            // A stop is the word of the person on the session. Each other end is that of the process of Hive alone.
+            // A stop and a rotation are the word of whoever had the session ended. Each other end is that of the process of
+            // Hive alone.
             let at = match &stopped {
                 Some(_) => Some(seen),
                 None => processes.end(Own::Ran(seen), id),
@@ -5817,9 +6311,9 @@ impl Ender {
                 .max(taken_back)
                 .and_then(after)
                 .map_or(at, |after| at.max(after));
-            let cause = match &stopped {
-                Some(_) => EndCause::Stopped {},
-                None => cause,
+            let (cause, actor) = match stopped {
+                Some((cause, actor)) => (cause, Some(actor)),
+                None => (cause, None),
             };
             let end = EventFields {
                 id,
@@ -5830,7 +6324,7 @@ impl Ender {
                 agent: Some(agent),
                 session: Some(session),
                 turn: None,
-                actor: stopped,
+                actor,
                 data: Data::SessionEnded(Ended {
                     cause,
                     harness_id: None,
@@ -6219,6 +6713,24 @@ pub fn paused(clock: &dyn Clock, millis: u64, pauses: &Receiver<()>, open: &Atom
         last = now;
     }
     true
+}
+
+/// Hands what the part holds of the session `session` to `of`, under the lock of the part, and gives `None` where it
+/// holds it no more.
+pub(super) fn at_holding<T>(
+    shared: &Shared,
+    session: SessionId,
+    of: impl FnOnce(&mut Holding) -> T,
+) -> Option<T> {
+    let running = shared.running.lock();
+    let mut running = running.unwrap_or_else(PoisonError::into_inner);
+    running.as_mut()?.held.get_mut(session).map(of)
+}
+
+/// Whether an end of a session of this cause is one that a command of Hive records before it is done: a stop, or the end
+/// of a session whose agent goes on in the next one. No harness tells of either.
+pub(super) const fn is_a_command(cause: EndCause) -> bool {
+    matches!(cause, EndCause::Stopped {} | EndCause::Rotated {})
 }
 
 /// The session `session` as the part holds it.
@@ -6726,7 +7238,7 @@ mod tests {
             reach: String::new(),
         };
         for what in [
-            What::Launch(Box::new(launch), kept),
+            What::Launch(Box::new(launch), kept, How::Anew),
             What::NotBegun(session),
         ] {
             let left = act(what).left().ok().expect("the ends are still to do");
@@ -6757,6 +7269,9 @@ mod tests {
             tested: None,
             stopped: false,
             harness: None,
+            ending: false,
+            coming: BTreeSet::new(),
+            onward: None,
         };
         let any = Arc::new(AtomicBool::new(true));
         let stands = || any.load(Ordering::SeqCst);
@@ -6771,6 +7286,27 @@ mod tests {
         let one = BTreeMap::from([(id(1), holding())]);
         let _sessions = Sessions::new(one, Arc::clone(&any));
         assert!(stands(), "one was kept from an earlier daemon");
+    }
+
+    /// A next session begins where the part runs, holds the one before no more and did not call it off. A part that shut
+    /// holds no session and says nothing of one.
+    #[test]
+    fn a_next_session_begins_only_where_a_part_that_runs_let_the_one_before_go() {
+        let off = CalledOff::Stopped;
+        for (holds, called, kept, is) in [
+            (Some(false), None, false, Preceding::Gone),
+            (Some(false), None, true, Preceding::Gone),
+            (Some(true), None, true, Preceding::NotYet),
+            (Some(true), None, false, Preceding::Stays),
+            (Some(true), Some(off), true, Preceding::Off(off)),
+            (Some(false), Some(off), false, Preceding::Off(off)),
+            (None, None, false, Preceding::NotYet),
+            (None, None, true, Preceding::NotYet),
+            (None, Some(off), false, Preceding::NotYet),
+        ] {
+            let gives = Preceding::of(holds, called, kept);
+            assert_eq!(gives, is, "{holds:?}, {called:?}, {kept}");
+        }
     }
 
     /// A part that is given nothing.
