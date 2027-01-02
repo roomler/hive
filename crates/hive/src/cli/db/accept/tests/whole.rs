@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,9 +12,10 @@ use std::time::Duration;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Appended, Writer as _};
+use hive_store::sqlite::backup::{self, Depth};
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::moving::Pause;
-use hive_store::sqlite::{FILE, SqliteStore};
+use hive_store::sqlite::{FILE, SqliteStore, anew};
 use hive_testkit::golden::samples::Sample;
 use hive_testkit::runner::home::Home;
 use uuid::Uuid;
@@ -261,6 +263,42 @@ impl Lost {
         });
     }
 
+    /// The row of the change `change` goes out of the table as SQLite takes one out, its place a free block of the page, and each
+    /// index still names it.
+    fn loses_its_row(&self, change: usize) {
+        let text = self.texts[change - 1].as_bytes();
+        self.changes_the_file(|bytes| {
+            let has = |part: &[u8]| part.windows(text.len()).any(|part| part == text);
+            let mut pages = bytes.chunks_mut(PAGE);
+            let page = pages.find(|page| page[0] == 13 && has(page));
+            // Its length and its key stand before it, each in as many bytes as have the highest bit, and one more.
+            let length = |cell: &[u8]| {
+                let wide = |from: usize| {
+                    1 + cell[from..]
+                        .iter()
+                        .take_while(|byte| **byte >= 0x80)
+                        .count()
+                };
+                let header = wide(0);
+                let payload = (cell[..header].iter())
+                    .fold(0, |all, byte| all << 7 | usize::from(byte & 0x7f));
+                header + wide(header) + payload
+            };
+            loses_a_cell(page.expect("the page of the row"), text, length);
+        });
+    }
+
+    /// A page of the log in its middle holds nothing but zeros, written in its place, since a daemon has the file open.
+    fn loses_a_page_of_the_log_beside_a_daemon(&self) {
+        let file = self.home.folder().join(FILE);
+        let pages = leaves(&std::fs::read(&file).expect("the file of the store reads"));
+        let at = u64::try_from(pages[pages.len() / 2] * PAGE).expect("a place in the file");
+        let open = std::fs::OpenOptions::new().write(true).open(&file);
+        let mut open = open.expect("the file opens");
+        open.seek(SeekFrom::Start(at)).expect("the place is there");
+        open.write_all(&[0; PAGE]).expect("the page is written");
+    }
+
     /// The index of the ids lost the event of the change `change`, so an import wrote it a second time, and the log holds it twice.
     fn holds_twice(&self, change: usize) {
         self.hides_the_id_of(change);
@@ -423,13 +461,19 @@ impl Served {
     }
 }
 
-/// Takes the first entry of an index that holds `name` out of its page, as SQLite does: its place is a free block.
+/// Takes the first entry of an index that holds `name` out of its page, whose length stands in its first byte.
 fn loses_an_entry(page: &mut [u8], name: &[u8]) {
+    loses_a_cell(page, name, |cell| 1 + usize::from(cell[0]));
+}
+
+/// Takes the first cell that holds `name` out of its page, as SQLite does: its place is a free block. Each cell is as long as `length`
+/// says of the bytes from it on.
+fn loses_a_cell(page: &mut [u8], name: &[u8], length: impl Fn(&[u8]) -> usize) {
     let has = |part: &[u8]| part.windows(name.len()).any(|part| part == name);
     let two = |at: usize| usize::from(page[at]) << 8 | usize::from(page[at + 1]);
     assert_eq!(two(1), 0, "the page has no free block yet");
     let cells = two(3);
-    let length = |cell: usize| 1 + usize::from(page[cell]);
+    let length = |cell: usize| length(&page[cell..]);
     let entry = (0..cells).map(|at| (at, two(8 + 2 * at)));
     let mut entry = entry.filter(|(_, cell)| has(&page[*cell..][..length(*cell)]));
     let (at, cell) = entry.next().expect("the index names it");
@@ -510,6 +554,294 @@ fn the_word_ends_what_waits_for_the_rows_that_were_read_and_for_no_other() {
     );
     served.accepts(home);
     assert_eq!(served.stands(), (0, 3, vec![]));
+    served.stops();
+}
+
+/// What `hive db check` says in `home` behind the rows that are wrong, and its exit code, which the daemon changes nothing of.
+fn check(home: &Path) -> String {
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let mut streams = Streams {
+        input: &mut std::io::empty(),
+        output: &mut output,
+        errors: &mut errors,
+    };
+    let code = crate::cli::db::run(home, &["check"], &mut streams);
+    let text = |bytes| String::from_utf8(bytes).expect("a text");
+    let (output, errors) = (text(output), text(errors));
+    assert_eq!((code, errors.as_str()), (ExitCode::FAILURE, ""), "{output}");
+    let wrong = output.rfind("\nwrong: ").expect("something is wrong") + 1;
+    let (_, behind) = output[wrong..].split_once('\n').expect("a line");
+    behind.to_owned()
+}
+
+/// The check beside a daemon says of two damaged rows which one waits for the person, and that the other told what an agent
+/// did. After the word it says that they accepted it. With no daemon it says who knows.
+#[test]
+fn the_check_says_what_waits_and_after_the_word_that_the_person_accepted_it() {
+    let lost = Lost::new("db-check-next", true);
+    let home = lost.home.folder();
+    lost.damages(&lost.texts[lost.changes("tool.called")[0] - 1]);
+    lost.damages(&lost.texts[lost.changes("task.created")[0] - 1]);
+    let alone = "no daemon of this home says what of this waits for your word: once it runs, hive db accept shows that\n";
+    let work = "1 of these rows told only what an agent did, so nothing waits for it\n";
+    assert_eq!(check(home), alone);
+    let served = lost.serves();
+    let waits = "1 lost event waits for your word: run hive db accept, which shows it and asks\n";
+    assert_eq!(check(home), format!("{waits}{work}"));
+    served.accepts(home);
+    let accepted = "you accepted 1 lost event, so nothing waits for it any more\n";
+    assert_eq!(check(home), format!("{accepted}{work}"));
+    served.stops();
+    let served = lost.serves();
+    assert_eq!(check(home), format!("{accepted}{work}"), "after a start");
+    served.stops();
+}
+
+/// The pages of the table of the events in the file of a store, the first events on the first.
+fn leaves(bytes: &[u8]) -> Vec<usize> {
+    let holds = |page: &[u8]| page[0] == 13 && page.windows(8).any(|part| part == br#""kind":""#);
+    let pages = bytes.chunks(PAGE).enumerate().skip(1);
+    let pages = pages.filter(|(_, page)| holds(page));
+    pages.map(|(at, _)| at).collect()
+}
+
+/// A page of the table of the events is lost on the disk while the daemon runs, which knows nothing of it and lists what it met at
+/// its start. The command says what the next start does, as `hive db check` does, and nothing is accepted. After that start one
+/// word covers the row that was lost before and each event of the page, and each later start says so too.
+#[test]
+fn a_page_that_is_lost_beside_a_daemon_is_seen_before_a_word_is_asked() {
+    let lost = Lost::of("db-accept-file", 1_500, true);
+    let home = lost.home.folder();
+    let change = lost.changes("task.created")[0];
+    lost.damages(&lost.texts[change - 1]);
+    let served = lost.serves();
+    let list = served.asked(LIST);
+    assert_eq!(served.stands().0, 1, "{list}");
+    let events = served.events();
+    lost.loses_a_page_of_the_log_beside_a_daemon();
+
+    let (code, output, errors) = Person::new(&[DIGITS]).runs(home, &served.client);
+    assert_eq!(code, Code::Failed, "{output}{errors}");
+    assert!(flat(&errors).ends_with(AFTER_THE_START), "{errors}");
+    let says = "SQLite finds this database damaged, so the next start of the daemon tries to make a new one of what still reads";
+    assert!(flat(&output).contains(says), "{output}");
+    assert!(check(home).starts_with(says), "{}", check(home));
+    assert_eq!(served.asked(LIST), list, "nothing was accepted");
+    served.stops();
+
+    let served = lost.serves();
+    let kept = anew::kept(home).expect("the home lists");
+    let (held, accepted, _) = served.stands();
+    assert!(held > 1 && accepted == 0, "{held}");
+    // Those that told only what an agent did are lost too, and nothing waits for them.
+    let found = backup::check(&home.join(FILE), Depth::Full).expect("the new one is checked");
+    let rows = u64::try_from(found.damaged.len()).expect("a number");
+    assert!(rows >= held && kept.len() == 1, "{kept:?}");
+    assert_eq!(kept[0].lost, rows);
+    assert_eq!(served.events(), events, "each event has a row");
+    served.accepts(home);
+    assert_eq!(served.stands(), (0, held, vec![]));
+    served.stops();
+    let served = lost.serves();
+    assert_eq!(served.stands(), (0, held, vec![]));
+    assert_eq!(anew::kept(home).expect("the home lists"), kept);
+    served.stops();
+}
+
+/// No start makes a new database, since one index alone names a later change, and it goes on with the damaged one. The command says so,
+/// shows the list and asks, and the word holds over the next start too.
+#[test]
+fn a_word_is_taken_and_holds_where_the_start_goes_on_with_a_damaged_database() {
+    let lost = Lost::new("db-accept-goes-on", true);
+    let home = lost.home.folder();
+    lost.damages(&lost.texts[lost.changes("task.created")[0] - 1]);
+    let (of, later) = (7_u8, u8::try_from(lost.texts.len() + 9).expect("a byte"));
+    let id = read(&lost.texts[usize::from(of) - 1])["id"].take();
+    let id: uuid::Uuid = serde_json::from_value(id).expect("an id");
+    let entry = [&id.as_bytes()[..], &[of]].concat();
+    lost.changes_the_file(|bytes| {
+        // SQLite finds a number of loose bytes on a page of the log that is not right, which hurts nothing.
+        let leaf = leaves(bytes)[1] * PAGE;
+        bytes[leaf + 7] ^= 1;
+        let mut pages = bytes.chunks_mut(PAGE).filter(|page| page[0] == 10);
+        let named = pages.find_map(|page| {
+            let at = page.windows(entry.len()).position(|part| part == entry)?;
+            Some(&mut page[at + entry.len() - 1])
+        });
+        *named.expect("the index names the event") = later;
+    });
+    let says = check(home);
+    assert!(says.contains("no new one is made of it: "), "{says}");
+    let served = lost.serves();
+    assert_eq!(anew::kept(home).expect("the home lists"), []);
+    let (held, accepted, _) = served.stands();
+    assert!(held > 0 && accepted == 0, "{held} {accepted}");
+
+    let (code, output, errors) = Person::new(&[DIGITS]).runs(home, &served.client);
+    assert_eq!(code, Code::Done, "{output}{errors}");
+    let says =
+        "goes on with it as it is, and ends where it needs a page that does not read. A backup";
+    assert!(flat(&errors).contains(says), "{errors}");
+    assert!(check(home).contains("hive db accept shows what waits for your word"));
+    let (held, accepted, _) = served.stands();
+    assert!(held == 0 && accepted > 0, "{held} {accepted}");
+    served.stops();
+    let served = lost.serves();
+    assert_eq!(served.stands(), (0, accepted, vec![]));
+    served.stops();
+}
+
+/// What `says` holds behind the reason why no new database is made, where the next start tries again. That start stands before a backup.
+fn tries_again(says: &str) -> (String, String) {
+    let (_, why) = (says.split_once("no new one is made of it: ")).expect("it says why");
+    let (why, then) = (why.split_once(". The next start of the daemon tries again. "))
+        .unwrap_or_else(|| panic!("the next start tries again: {says}"));
+    let restart = then.find("Do what the reason names, and then run hive daemon restart. ");
+    let backup = then.find("a backup from before the damage");
+    assert!(restart.is_some() && restart < backup, "{says}");
+    (why.to_owned(), then.to_owned())
+}
+
+/// Something lies in the way of the new file, which is a reason of the moment: the start goes on with the damaged database. Beside that
+/// daemon the check and the command say that the next start tries again and name it before a backup, and the command asks as ever. Once
+/// the way is free, the next start makes the new database. After a crash the check says the same of a start that refuses the database.
+#[test]
+fn of_a_reason_of_the_moment_the_next_start_is_named_before_a_backup() {
+    let lost = Lost::new("db-accept-moment", true);
+    let home = lost.home.folder();
+    lost.damages(&lost.texts[lost.changes("task.created")[0] - 1]);
+    // SQLite finds a number of loose bytes on a page of the log that is not right, which hurts nothing.
+    let hurts = |lost: &Lost| {
+        lost.changes_the_file(|bytes| {
+            let leaf = leaves(bytes)[1] * PAGE;
+            bytes[leaf + 7] ^= 1;
+        });
+    };
+    hurts(&lost);
+    let in_the_way = home.join(anew::PART);
+    std::fs::create_dir(&in_the_way).expect("a folder");
+    let served = lost.serves();
+    assert_eq!(anew::kept(home).expect("the home lists"), []);
+
+    let says = check(home);
+    let (code, output, errors) = Person::new(&[DIGITS]).runs(home, &served.client);
+    assert_eq!(code, Code::Done, "{output}{errors}");
+    for says in [says, flat(&errors)] {
+        let (why, then) = tries_again(&says);
+        assert!(why.contains("is not removed"), "{says}");
+        assert!(then.contains("goes on with this database"), "{says}");
+    }
+    served.stops();
+
+    std::fs::remove_dir(&in_the_way).expect("it goes");
+    assert!(check(home).contains("tries to make a new one"));
+    let served = lost.serves();
+    assert_eq!(anew::kept(home).expect("the home lists").len(), 1);
+    served.stops();
+
+    let lost = Lost::new("db-check-moment", true);
+    let home = lost.home.folder();
+    lost.stops_at_once();
+    hurts(&lost);
+    for day in [7, 8] {
+        let name = format!("{}2026-05-0{day}T03-02-01Z-lost-2", anew::KEPT);
+        std::fs::write(home.join(name), "an old one").expect("a file");
+    }
+    let says = check(home);
+    let (why, then) = tries_again(&says);
+    assert!(why.contains(anew::KEPT), "{says}");
+    assert!(then.contains("that start refuses this database"), "{says}");
+}
+
+/// After a crash nothing keeps a reason of the moment that only the making meets, so the check says before and after the refused start
+/// that the next one tries. It says what to do where that start makes none, with the backup last. The refusal sends the person to the
+/// check and to no backup. Once the reason is gone, the next start gives every event.
+#[test]
+fn after_a_crash_a_reason_that_only_the_start_meets_is_named_before_a_backup() {
+    let lost = Lost::new("db-check-crash", true);
+    let home = lost.home.folder();
+    lost.stops_at_once();
+    lost.changes_the_file(|bytes| {
+        let leaf = leaves(bytes)[1] * PAGE;
+        bytes[leaf + 7] ^= 1;
+    });
+    let in_the_way = home.join(anew::PART);
+    std::fs::create_dir(&in_the_way).expect("a folder");
+    let opens = || {
+        let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(9));
+        let made = made.expect("a seeded source never fails");
+        SqliteStore::open(home, made, &Roots::default(), Pause::none())
+    };
+    let says = check(home);
+    for _ in 0..2 {
+        let (_, then) = says.split_once("That start may make none").expect(&says);
+        let places = [
+            "one of the moment, as a full disk",
+            "do what it names and run hive daemon restart once more. ",
+            "Else a backup from before the damage is the way back",
+        ];
+        let places = places.map(|part| then.find(part).unwrap_or_else(|| panic!("{says}")));
+        assert!(places.is_sorted(), "{says}");
+        let refused = opens().map(drop).expect_err("something is in the way");
+        let refused = refused.to_string();
+        assert!(refused.contains("is not removed"), "{refused}");
+        assert!(refused.ends_with(". `hive db check` says what to do"));
+        assert!(!refused.contains("backup"), "{refused}");
+        assert_eq!(check(home), says);
+    }
+
+    std::fs::remove_dir(&in_the_way).expect("it goes");
+    let store = opens().expect("the store opens").store;
+    store.close().expect("the store closes");
+    assert_eq!(anew::kept(home).expect("the home lists").len(), 1);
+    let whole = backup::check(&home.join(FILE), Depth::Full).expect("it is looked at");
+    assert!(whole.problems.is_empty(), "{whole:?}");
+    assert_eq!(whole.counts.held, lost.texts.len() as u64);
+}
+
+/// A word that was given before a start makes a new database holds there for the rows that it named, which the new one keeps as
+/// they are. So it is for one that came before the damage and for one that came after it. An event whose row is gone and which the
+/// indexes alone still name gets a row of its own in the new database, so it waits once more, although the word named it. That is why
+/// the command asks for the word after that start.
+#[test]
+fn a_word_holds_in_the_new_database_for_the_rows_that_it_named() {
+    let number = |change: usize| u64::try_from(change).expect("a change");
+    let accepts = |served: &Served| {
+        let shown = served.asked(LIST)["item"]["shown"].take();
+        let body = json!({ "shown": shown }).to_string();
+        let answered = served.client.command(ACCEPT, body.as_bytes(), WAIT);
+        let answered = answered.expect("the daemon answers");
+        assert!(matches!(answered, Commanded::Accepted(_)), "{answered:?}");
+    };
+    let lost = Lost::of("db-accept-anew", 1_500, true);
+    let [first, second, ..] = lost.changes("task.created")[..] else {
+        panic!("the sample makes two tasks");
+    };
+    lost.damages(&lost.texts[first - 1]);
+    let served = lost.serves();
+    accepts(&served);
+    served.stops();
+    lost.loses_its_head(second);
+    let served = lost.serves();
+    assert_eq!(served.stands(), (1, 1, vec![number(second)]));
+    assert_eq!(anew::kept(lost.home.folder()).expect("it lists").len(), 1);
+    served.stops();
+
+    let lost = Lost::of("db-accept-named", 1_500, true);
+    lost.damages(&lost.texts[first - 1]);
+    lost.loses_its_row(second);
+    let served = lost.serves();
+    assert_eq!(served.stands(), (2, 0, vec![number(first), number(second)]));
+    lost.loses_a_page_of_the_log_beside_a_daemon();
+    accepts(&served);
+    // The next command stands behind the making in the queue of the writer.
+    let body = json!({ "shown": mark(1) }).to_string();
+    let _ = served.client.command(ACCEPT, body.as_bytes(), WAIT);
+    assert_eq!(served.stands(), (0, 2, vec![]));
+    served.stops();
+    let served = lost.serves();
+    let (_, accepted, rows) = served.stands();
+    assert_eq!((accepted, rows[0]), (1, number(second)), "{rows:?}");
     served.stops();
 }
 
@@ -1033,7 +1365,7 @@ fn a_row_whose_kind_an_index_alone_says_waits_while_an_index_is_to_be_made_anew(
 }
 
 /// While a session runs of which Hive knows no process, the word may come from there. The command says which session it
-/// is and asks again, and nothing is recorded.
+/// is and ends, and nothing is recorded.
 #[test]
 fn while_a_session_runs_of_no_known_process_the_word_is_refused_and_the_session_named() {
     let lost = Lost::new("db-accept-session", false);
@@ -1042,10 +1374,12 @@ fn while_a_session_runs_of_no_known_process_the_word_is_refused_and_the_session_
     let last = read(lost.texts.last().expect("an event"));
     let session = last["session"].as_str().expect("the id of the session");
     let served = lost.serves();
-    let person = Person::new(&[DIGITS, "\n"]);
+    let person = Person::new(&[DIGITS, DIGITS]);
     let (code, _, errors) = person.runs(lost.home.folder(), &served.client);
     assert_eq!(code, Code::Failed, "{errors}");
     assert!(flat(&errors).contains(REFUSED), "{errors}");
+    assert!(flat(&errors).ends_with(AGAIN), "{errors}");
+    assert_eq!(errors.matches("Type 4827").count(), 1, "{errors}");
     assert!(errors.contains(session), "{errors}");
     assert_eq!(served.stands().0, 1);
     served.stops();

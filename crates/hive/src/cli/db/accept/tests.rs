@@ -4,11 +4,15 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use hive_core::clock::{Entropy, NoEntropy};
 use hive_core::id::RANDOM_BYTES;
+use hive_store::contract::Counts;
+use hive_store::sqlite::backup::Integrity;
 use serde_json::{Value, json};
 
+use super::super::{Damaged, Why};
 use super::*;
 use crate::cli::answer::terminal::{Size, Terminal};
 use crate::cli::client::{Answered, Api};
@@ -62,6 +66,11 @@ struct Person<'a> {
     left: RefCell<Vec<u8>>,
     /// What happens while each question stands.
     meanwhile: RefCell<VecDeque<Box<dyn FnOnce() + 'a>>>,
+    drawn: Drawn,
+    /// What the next start does with a damaged database that no test wrote, or why nobody can say it, and whether the look at it
+    /// takes long.
+    damaged: Option<Result<Does, &'static str>>,
+    is_large: bool,
 }
 
 impl Person<'_> {
@@ -71,18 +80,31 @@ impl Person<'_> {
             types: RefCell::new(types.iter().copied().collect()),
             left: RefCell::default(),
             meanwhile: RefCell::default(),
+            drawn: Drawn(AtomicU8::new(219), 0),
+            damaged: None,
+            is_large: false,
         }
     }
 
-    /// Runs the command against `daemon`: its code, its output and its errors.
+    /// Runs the command against `daemon`, which holds the database of `home`: its code, its output and its errors.
     fn runs(&self, home: &Path, daemon: &dyn Daemon) -> (Code, String, String) {
+        self.runs_over(home, daemon, &|| after_this_daemon(home))
+    }
+
+    /// The same, where `next_start` says what the next start does.
+    fn runs_over(
+        &self,
+        home: &Path,
+        daemon: &dyn Daemon,
+        next_start: &dyn Fn() -> Result<NextStart, StoreError>,
+    ) -> (Code, String, String) {
         let parsed = Parsed {
             path: vec!["db", "accept"],
             values: BTreeMap::new(),
         };
         let here = Here {
             terminal: self,
-            entropy: &Drawn,
+            entropy: &self.drawn,
             default_home: Some(PathBuf::from("home")),
         };
         let (mut output, mut errors) = (Vec::new(), Vec::new());
@@ -97,6 +119,10 @@ impl Person<'_> {
             },
             daemon,
             &here,
+            &Database {
+                is_large: self.is_large,
+                next_start,
+            },
         );
         let text = |bytes| String::from_utf8(bytes).expect("a text");
         (code, text(output), text(errors))
@@ -126,7 +152,19 @@ impl Stand {
 
     /// Runs the command: its code, its output, its errors, and the hashes that it sent.
     fn runs(&self) -> (Code, String, String, Vec<Value>) {
-        let (code, output, errors) = self.person.runs(Path::new("home"), self);
+        let quick = Integrity {
+            schema: 8,
+            counts: Counts::default(),
+            problems: Vec::new(),
+            damaged: Vec::new(),
+        };
+        let next_start = || match self.person.damaged.clone() {
+            Some(Ok(does)) => Ok(NextStart::Damaged(broken(does))),
+            Some(Err(why)) => Err(StoreError::new(why)),
+            None => Ok(NextStart::Takes(quick.clone())),
+        };
+        let home = Path::new("home");
+        let (code, output, errors) = self.person.runs_over(home, self, &next_start);
         (code, output, errors, self.sent.take())
     }
 }
@@ -200,12 +238,14 @@ impl Daemon for Stand {
     }
 }
 
-/// The digits of each question are 4827.
-struct Drawn;
+/// The last of the bytes that give the digits of the next question, and how much more it is for each that follows. The digits of
+/// the first are 4827, and so are all where that is nothing.
+struct Drawn(AtomicU8, u8);
 
 impl Entropy for Drawn {
     fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
-        Ok([0, 0, 18, 219, 9, 9, 9, 9, 9, 9])
+        let last = self.0.fetch_add(self.1, Ordering::Relaxed);
+        Ok([0, 0, 18, last, 9, 9, 9, 9, 9, 9])
     }
 }
 
@@ -325,6 +365,33 @@ fn what_changed_is_told_alone_and_asked_about_with_the_rest() {
     );
 }
 
+/// Each question has digits of its own, so those of the one before say no yes to another list.
+#[test]
+fn each_question_draws_its_digits_anew() {
+    let rows = [row(17, Some("budget.set")), row(18, Some("steer.switched"))];
+    let (one, two) = (list(1, &rows[..1], 0), list(2, &rows, 0));
+    for (second, code, sends) in [
+        (DIGITS, Code::Failed, vec![]),
+        ("4828\n", Code::Done, vec![json!(mark(2))]),
+    ] {
+        let lists = [one.clone(), two.clone(), two.clone(), list(0, &[], 0)];
+        let mut stand = Stand::new(&[DIGITS, second], &lists, vec![took()]);
+        stand.person.drawn.1 = 1;
+        let (ends, _, errors, sent) = stand.runs();
+        assert_eq!((ends, sent), (code, sends), "{second:?}: {errors}");
+        assert_eq!(
+            errors.matches("Type 4827 to confirm").count(),
+            1,
+            "{errors}"
+        );
+        assert_eq!(
+            errors.matches("Type 4828 to confirm").count(),
+            1,
+            "{errors}"
+        );
+    }
+}
+
 /// A row that lost more of what no line shows changes the hash alone.
 #[test]
 fn a_row_that_lost_more_is_told_where_no_line_shows_it() {
@@ -341,28 +408,24 @@ fn a_row_that_lost_more_is_told_where_no_line_shows_it() {
     assert!(errors.contains(ONE_LOST_MORE), "{errors}");
 }
 
-/// What the daemon says of a refusal stands over the next question, so that the person need not read the list again.
+/// A refusal ends the command with what the daemon says and what the person does then. It asks for no other digits: what
+/// stands in the way takes them longer than an answer to a question.
 #[test]
-fn a_refusal_is_told_and_asked_about_again() {
+fn a_refusal_is_told_and_ends_the_command() {
     let why = "The daemon does not know which process runs the session of this test.";
     let refusal = || Commanded::Refused(problem("command_refused", why));
     let rows = [row(17, Some("budget.set"))];
     let lists = [list(1, &rows, 0)];
-    let (code, _, errors, sent) = Stand::new(&[DIGITS, "\n"], &lists, vec![refusal()]).runs();
-    assert_eq!((code, sent), (Code::Failed, vec![json!(mark(1))]));
-    assert!(
-        flat(&errors).contains(&format!("{REFUSED} {why}")),
-        "{errors}"
-    );
-    assert_eq!(errors.matches("\nChange 17\n").count(), 1, "{errors}");
-    assert_eq!(errors.matches("Type 4827").count(), 2, "{errors}");
-
     let stand = Stand::new(&[DIGITS, DIGITS], &lists, vec![refusal(), took()]);
-    let (code, _, errors, sent) = stand.runs();
+    let (code, output, errors, sent) = stand.runs();
+    assert_eq!((code, sent), (Code::Failed, vec![json!(mark(1))]));
+    assert_eq!(output, "");
+    let (_, after) = errors
+        .split_once("or press Enter to leave it: ")
+        .expect("the question");
     assert_eq!(
-        (code, sent),
-        (Code::Done, vec![json!(mark(1)); 2]),
-        "{errors}"
+        after,
+        "\n\nNothing is accepted yet. The daemon says:\nThe daemon does not know which process runs the session of this test.\nRun hive db accept again once that is mended, in a terminal that no session\nstarted. The list stands as you read it.\n"
     );
 }
 
@@ -531,8 +594,146 @@ fn each_kind_that_is_waited_for_says_what_may_be_lost_with_it() {
     }
 }
 
-/// The rows beyond the list wait for the backup, and the command says how to take it back. A start looks at each row once
-/// more, so it comes first.
+/// The list is read screen by screen, and no screen ends inside a sentence, whatever the height of the terminal.
+#[test]
+fn no_screen_of_the_list_ends_inside_a_sentence() {
+    use crate::cli::steer::rules::ask::MORE;
+    let rows: Vec<Value> = (1..=6)
+        .map(|change| row(change, Some("budget.set")))
+        .collect();
+    let lists = [list(1, &rows, 2)];
+    let whole = {
+        let (_, _, errors, _) = Stand::new(&["\n"], &lists, vec![]).runs();
+        errors
+    };
+    let last = |text: &str| {
+        text.trim_end()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for height in 16..=40 {
+        let mut stand = Stand::new(&["\n"; 60], &lists, vec![]);
+        stand.person.size = Some(Size {
+            rows: height,
+            ..SIZE
+        });
+        let (_, _, errors, _) = stand.runs();
+        let screens: Vec<&str> = errors.split(MORE).collect();
+        assert!(screens.len() > 1, "{height}: {errors}");
+        assert_eq!(errors.replace(&format!("{MORE}\n"), ""), whole, "{height}");
+        for screen in &screens[..screens.len() - 1] {
+            let ends = last(screen);
+            let is_whole = ends.starts_with("| ")
+                || ends.ends_with(['.', ':', '-'])
+                || ends.starts_with("Change ")
+                || ends.to_uppercase() == ends
+                || [
+                    "hive daemon stop",
+                    "keep them",
+                    "hive.db",
+                    "hive daemon start",
+                ]
+                .iter()
+                .any(|step| ends.ends_with(step));
+            assert!(is_whole, "{height}: {ends}");
+        }
+    }
+}
+
+/// A database of which a page is lost, and what the next start does with it.
+fn broken(does: Does) -> Damaged {
+    Damaged {
+        problems: vec!["a page is lost".to_owned()],
+        does,
+    }
+}
+
+/// Where the next start tries to make a new database, whatever the daemon lists, the command says that and what the person does, as
+/// `hive db check` does, and asks for no word, which would be written into the damaged one. A list in which nothing waits is no
+/// reason to look at the database, and a large one is announced before the look.
+#[test]
+fn over_a_damaged_database_no_word_is_asked_before_the_start_that_tries_to_make_a_new_one() {
+    let mut hidden = list(0, &[], 3);
+    hidden["hidden"] = json!(3);
+    let rows = [row(17, Some("budget.set"))];
+    for list in [
+        hidden,
+        list(0, &[], 1),
+        list(1, &rows, 0),
+        list(1, &rows, 2),
+    ] {
+        for is_large in [false, true] {
+            let mut stand = Stand::new(&[DIGITS], std::slice::from_ref(&list), vec![took()]);
+            stand.person.damaged = Some(Ok(Does::MakesAnew));
+            stand.person.is_large = is_large;
+            let (code, output, errors, sent) = stand.runs();
+            assert_eq!((code, sent), (Code::Failed, vec![]), "{output}{errors}");
+            let damaged = broken(Does::MakesAnew);
+            let says = format!("{}. {}.", damaged.says(), capital(&damaged.advice()));
+            assert!(flat(&output).ends_with(&says), "{output}");
+            assert!(output.contains("\n\nThat start may make none"), "{output}");
+            let looks = if is_large {
+                format!("hive db accept: {LOOKS}\n")
+            } else {
+                String::new()
+            };
+            let after = format!("{looks}hive db accept: {AFTER_THE_START}\n");
+            assert_eq!(errors, after);
+            assert!(!output.contains("WHAT YOUR YES DOES"), "{output}");
+        }
+    }
+    let mut stand = Stand::new(&[], &[list(0, &[], 0)], vec![]);
+    stand.person.damaged = Some(Ok(Does::MakesAnew));
+    let (code, output, errors, _) = stand.runs();
+    assert_eq!((code, errors.as_str()), (Code::Done, ""), "{output}");
+}
+
+/// No new database is made where a start fell back or refuses this one, and nobody knows it where the database cannot be looked at.
+/// There the command says so first and then asks as over a whole one: the same list, the same question, and the word is sent. Else
+/// the asking would never end. Of a reason of the moment it names the start that tries again before a backup, and says that Hive may
+/// ask once more.
+#[test]
+fn where_no_new_database_is_made_the_word_is_asked_as_ever() {
+    let rows = [row(17, Some("budget.set"))];
+    let lists = [list(1, &rows, 0), list(1, &rows, 0), list(0, &[], 0)];
+    let why = |for_now| Why {
+        reason: "it lacks a row".to_owned(),
+        for_now,
+    };
+    let mut whole = Stand::new(&[DIGITS], &lists, vec![took()]);
+    let (code, output, asks, word) = whole.runs();
+    assert_eq!((code, word.len()), (Code::Done, 1), "{output}{asks}");
+    let of = |does| format!("{}. {WAY_BACK} {}.", broken(does).says(), takes_back());
+    const FOR_NOW: &str = "Do what the reason names, and then run hive daemon restart. Take a backup from before the damage back only where that does not help, since a backup costs each event that came after it. Your word ends the asking until then, and mends nothing. Hive may ask for some of it again once a new one is made.";
+    let for_now = |does| format!("{}. {FOR_NOW} {}.", broken(does).says(), takes_back());
+    for (damaged, first) in [
+        (Ok(Does::GoesOn(why(false))), of(Does::GoesOn(why(false)))),
+        (Ok(Does::Refuses(why(false))), of(Does::Refuses(why(false)))),
+        (
+            Ok(Does::GoesOn(why(true))),
+            for_now(Does::GoesOn(why(true))),
+        ),
+        (
+            Ok(Does::Refuses(why(true))),
+            for_now(Does::Refuses(why(true))),
+        ),
+        (
+            Err("the disk gives no page"),
+            format!("{NO_LOOK} The disk gives no page."),
+        ),
+    ] {
+        whole = Stand::new(&[DIGITS], &lists, vec![took()]);
+        whole.person.damaged = Some(damaged);
+        let (code, output, errors, sent) = whole.runs();
+        assert_eq!((code, &sent), (Code::Done, &word), "{output}{errors}");
+        assert_eq!(flat(&errors), format!("{first} {}", flat(&asks)));
+    }
+}
+
+/// The rows beyond the list wait for the backup, and the command says how to take it back. A start may name one that the
+/// daemon found while it ran, so it is named once behind the backup, with the case in which it helps no more.
 #[test]
 fn what_no_list_names_wants_the_backup() {
     let (code, output, _, sent) = Stand::new(&[], &[list(0, &[], 3)], vec![]).runs();
@@ -541,17 +742,34 @@ fn what_no_list_names_wants_the_backup() {
         "The log lost 3 events that may have been a stop",
         "3 events are lost that the list does not name, since it ends after 1,000 or the log no longer says where they stood. Nobody can accept these",
         "An answer that you gave after the backup is not in it either: the item is open again",
-        "Run hive daemon restart first: a start looks at each row once more",
-        "hive daemon stop",
-        "hive.db-",
+        "1. Stop the daemon with hive daemon stop 2. Move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them 3. Copy the backup into the home under the name hive.db 4. Run hive daemon start What came",
+        "Look at hive inbox at once. One start may help without a backup: where the daemon has not started since Hive first said this, run hive daemon restart once. It looks at each row once more, and the list may name some of them after that. Where it still does not, no further start does, and the backup is the only way.",
     ] {
         assert!(flat(&output).contains(says), "{says}: {output}");
     }
+    assert_eq!(output.matches("hive daemon restart").count(), 1, "{output}");
     assert!(!output.contains("WHAT YOUR YES DOES"), "{output}");
     let (_, output, _, _) = Stand::new(&[], &[list(0, &[], 1)], vec![]).runs();
-    let one = "1 event is lost that the list does not name, since it ends after 1,000 or the log no longer says where the event stood. Nobody can accept it, so Hive goes on asking.";
+    let one = "1 event is lost that the list does not name, since it ends after 1,000 or the log no longer says where the event stood. Nobody can accept it, so Hive goes on asking until a backup from before the damage is back. THE WAY BACK TO A BACKUP";
     assert!(flat(&output).contains(one), "{output}");
+    assert!(
+        flat(&output).contains("the list may name the event after that"),
+        "{output}"
+    );
     assert!(!flat(&output).contains("so much"), "{output}");
+    // Over a damaged database the steps stand there once.
+    let mut stand = Stand::new(&[], &[list(0, &[], 1)], vec![]);
+    stand.person.damaged = Some(Ok(Does::GoesOn(Why {
+        reason: "it lacks a row".to_owned(),
+        for_now: false,
+    })));
+    let (_, output, _, _) = stand.runs();
+    assert!(flat(&output).contains(WAY_BACK), "{output}");
+    assert_eq!(
+        flat(&output).matches("home under the name hive.db").count(),
+        1,
+        "{output}"
+    );
 
     let lists = [
         list(1, &[row(17, None)], 3),

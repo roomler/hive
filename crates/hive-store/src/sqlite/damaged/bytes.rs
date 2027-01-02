@@ -474,7 +474,7 @@ fn a_lost_sector_takes_no_event_in_silence() {
         let mut store = match store {
             Ok(store) => store,
             Err(error) => {
-                let names = error.contains(FILE) && error.contains("backup");
+                let names = error.contains(FILE) && error.contains("hive db check");
                 assert!(names || at < SECTOR, "{what}: {error}");
                 refused += 1;
                 continue;

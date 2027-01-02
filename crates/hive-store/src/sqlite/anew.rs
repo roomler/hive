@@ -682,7 +682,7 @@ pub(super) fn sweeps(home: &Path) {
 }
 
 /// Whether two names are those of files that hold the same bytes. A file that does not read is none.
-fn is_the_same(one: &Path, other: &Path) -> bool {
+pub fn is_the_same(one: &Path, other: &Path) -> bool {
     let same = || -> io::Result<bool> {
         let (mut one, mut other) = (File::open(one)?, File::open(other)?);
         if one.metadata()?.len() != other.metadata()?.len() {

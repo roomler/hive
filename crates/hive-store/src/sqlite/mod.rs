@@ -545,7 +545,7 @@ impl fmt::Display for OpenError {
             Self::NotHive(file) => write!(f, "{} is no database of Hive", file.display()),
             Self::Damaged { file, problems } => write!(
                 f,
-                "{} is damaged: {}. Restore a backup (`hive db backup` writes one), or move the file away to start again",
+                "{} is damaged: {}. `hive db check` says what to do",
                 file.display(),
                 problems.join("; ")
             ),

@@ -1413,8 +1413,10 @@ fn a_damaged_file_is_refused_with_the_reason_where_no_new_one_is_made() {
             "what SQLite found, and the reason: {problems:?}"
         );
         let said = error.to_string();
+        // What to do hangs on the reason, and the command that says it is named alone.
+        assert!(said.contains(word), "{said}");
         assert!(
-            said.contains(word) && said.contains("hive db backup"),
+            said.ends_with(". `hive db check` says what to do") && !said.contains("backup"),
             "{said}"
         );
         assert!(

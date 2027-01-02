@@ -3,7 +3,9 @@
 //!
 //! - `hive db check` reads the whole file (`PRAGMA integrity_check` and the rules of the schema),
 //!   and prints the version of its schema, its counts and what is wrong. It ends with 1 where
-//!   something is.
+//!   something is. The file does not say which of its lost events wait for the word of the person, and which they accepted.
+//!   So the command asks the daemon of the home where one runs, and says that last with what the person does next. Nothing of
+//!   that changes how it ends. Where SQLite finds the file damaged, it says what the next start does with it ([`next_start`]).
 //! - `hive db backup <file>` copies the database into `<file>`, a file that is not there yet. It
 //!   holds the log and not the bodies under `blobs/`, and it says so. The copy is written beside
 //!   it as `<file>.part` from one transaction of reading, and moved onto its name by the store's
@@ -23,18 +25,23 @@
 //! A restore is a copy put back while the daemon is stopped. A client's cursor of the store before
 //! the restore is then stale, as the contract of the store says.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use hive_store::sqlite::FILE;
+use hive_api::contract::unknown_events::UnknownEvents;
+use hive_store::contract::StoreError;
 use hive_store::sqlite::backup::{self, Backup, Depth, Integrity};
 use hive_store::sqlite::damaged::NotRead;
 use hive_store::sqlite::moving::{self, Onto, Pause};
+use hive_store::sqlite::{self, FILE, Left};
 
+use super::client::{Client, WAIT};
 use super::words::Streams;
 use super::words::engine::HELP;
+use crate::daemon::placing::lost::is_of_the_work;
 use crate::daemon::sources::Deadline;
 
 pub mod accept;
@@ -77,20 +84,20 @@ pub fn run(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
     }
     let file = home.join(FILE);
     match words {
-        ["check"] => match backup::check(&file, Depth::Full) {
-            Ok(found) => {
-                let _ = output.write_all(said(&found).as_bytes());
-                if found.problems.is_empty() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
+        ["check"] => {
+            let start = next_start(home, runs(home));
+            let found = backup::check(&file, Depth::Full);
+            let said = of_a_check(start, found, || accept::of_home(home));
+            let _ = output.write_all(said.text.as_bytes());
+            for why in &said.why {
+                let _ = writeln!(errors, "hive db check: {why}");
             }
-            Err(error) => {
-                let _ = writeln!(errors, "hive db check: {}", backup::cause(&error));
+            if said.is_whole {
+                ExitCode::SUCCESS
+            } else {
                 ExitCode::FAILURE
             }
-        },
+        }
         ["backup", into] if into.starts_with('-') => {
             let _ = writeln!(
                 errors,
@@ -105,6 +112,7 @@ pub fn run(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
                     "{}: schema {}, {} bytes, the log without the bodies under blobs/",
                     into, copy.schema, copy.bytes
                 );
+                let _ = writeln!(output, "{}", takes_back());
                 let _ = errors.write_all(lost(copy.unread, copy.lacks).as_bytes());
                 ExitCode::SUCCESS
             }
@@ -118,6 +126,27 @@ pub fn run(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What a person does to put a backup back into the home, a step each, in their order. Everything that names a backup as the way back
+/// gives these, and no other ones: SQLite takes the journal that a daemon which was killed leaves beside the damaged database for
+/// that of whatever file has its name, so a backup beside it would be damaged as well.
+pub const STEPS_BACK: [&str; 4] = [
+    "stop the daemon with hive daemon stop",
+    "move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them",
+    "copy the backup into the home under the name hive.db",
+    "run hive daemon start",
+];
+
+/// The same as the end of a sentence, without its full stop.
+pub fn steps_back() -> String {
+    let [stop, moves, copies, starts] = STEPS_BACK;
+    format!("{stop}, {moves}, {copies}, and {starts}")
+}
+
+/// The same as a whole sentence.
+pub fn takes_back() -> String {
+    format!("To take a backup back, {}", steps_back())
 }
 
 /// What `hive db backup` says beside its output of a copy in which so many rows of the log do not read, and which
@@ -152,7 +181,7 @@ fn lost(rows: usize, lacks: usize) -> String {
 fn said(found: &Integrity) -> String {
     let counts = found.counts;
     let mut text = format!(
-        "schema {}: {} events held, {} unread, {} replaced, {} kept out, {} differing, {} refused, {} contested\n",
+        "schema {}: {} events held, {} of a later build, {} replaced, {} kept out, {} differing, {} refused, {} contested\n",
         found.schema,
         counts.held,
         counts.unread,
@@ -173,10 +202,10 @@ fn said(found: &Integrity) -> String {
     match found.damaged.len() - unchecked - changed {
         0 => {}
         1 => text.push_str(
-            "1 row of the log does not read: it stays as it is, and Hive gives it as an unread event\n",
+            "1 row of the log does not read: it stays as it is, and Hive gives what is still known of it\n",
         ),
         rows => text.push_str(&format!(
-            "{rows} rows of the log do not read: they stay as they are, and Hive gives each as an unread event\n"
+            "{rows} rows of the log do not read: they stay as they are, and Hive gives what is still known of each\n"
         )),
     }
     match unchecked {
@@ -201,6 +230,321 @@ fn said(found: &Integrity) -> String {
         text.push_str("wrong: ");
         text.push_str(problem);
         text.push('\n');
+    }
+    text
+}
+
+/// What the next start of the daemon does with the database of a home. `hive db check`, `hive db accept` and `hive doctor` ask
+/// this one place ([`next_start`]), and it asks the look of the start itself, so none of them says another thing than the start does.
+#[derive(Debug)]
+pub enum NextStart {
+    /// It takes this one as it is. What the quick check finds of it all the same is an index that has another number of entries
+    /// than the log has events, and nothing else: the start holds each index against the log.
+    Takes(Integrity),
+    /// SQLite finds this one damaged.
+    Damaged(Damaged),
+}
+
+/// A database that SQLite finds damaged.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Damaged {
+    /// What is wrong with it.
+    pub problems: Vec<String>,
+    /// What the next start does with it.
+    pub does: Does,
+}
+
+/// What a start does with a damaged database.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Does {
+    /// It tries to make a new one of what still reads, and keeps this one. Only the making finds whether the new one is as good.
+    MakesAnew,
+    /// It goes on with this one where the daemon before it stopped cleanly, and makes no new one, for this reason. So what waits for
+    /// the word of the person waits now. The daemon reads its whole log at a start, and ends at a page of it that does not read.
+    GoesOn(Why),
+    /// It refuses this one and makes no new one, for this reason.
+    Refuses(Why),
+}
+
+/// Why no new database is made of a damaged one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Why {
+    /// The reason, in the words of the start.
+    pub reason: String,
+    /// Whether it is one of the moment, as a full disk or another program that holds the file, and not one of the file itself. The
+    /// next start tries again then, so mending the reason comes before a backup, which lacks every event since it was made.
+    pub for_now: bool,
+}
+
+/// What the next start of the daemon does with the database of `home`, or why nobody can say it, as where the file is no store or
+/// a newer Hive wrote it. Where a daemon `runs` over it, the next start is the one after that daemon stopped cleanly.
+pub fn next_start(home: &Path, runs: bool) -> Result<NextStart, StoreError> {
+    let file = home.join(FILE);
+    let (problems, does) = match sqlite::next_start(&file, runs) {
+        sqlite::NextStart::Takes => {
+            return backup::check(&file, Depth::Quick).map(NextStart::Takes);
+        }
+        sqlite::NextStart::MakesAnew(problems) => (problems, Does::MakesAnew),
+        sqlite::NextStart::GoesOn(Left {
+            problems,
+            why: reason,
+            for_now,
+        }) => (problems, Does::GoesOn(Why { reason, for_now })),
+        // No damage is the reason then.
+        sqlite::NextStart::Refuses { problems, why, .. } if problems.is_empty() => {
+            return Err(StoreError::new(why));
+        }
+        sqlite::NextStart::Refuses {
+            problems,
+            why: reason,
+            for_now,
+        } => (problems, Does::Refuses(Why { reason, for_now })),
+    };
+    Ok(NextStart::Damaged(Damaged { problems, does }))
+}
+
+/// Whether a daemon runs over the database of `home`: one that answers, whatever it says.
+pub fn runs(home: &Path) -> bool {
+    Client::find(home).is_ok_and(|client| {
+        let client = client.waits_no_more();
+        client.ask("GET", accept::LIST, b"", WAIT).is_ok()
+    })
+}
+
+impl Damaged {
+    /// What the next start does with it, and why it makes no new one.
+    pub fn says(&self) -> String {
+        let damaged = "SQLite finds this database damaged";
+        let none = |why: &Why| format!("{damaged}, and no new one is made of it: {}", why.reason);
+        const AGAIN: &str =
+            "The next start of the daemon tries again. Where the reason still stands then,";
+        match &self.does {
+            Does::MakesAnew => format!(
+                "{damaged}, so the next start of the daemon tries to make a new one of what still reads, and keeps this one beside it"
+            ),
+            Does::GoesOn(why) if why.for_now => format!(
+                "{}. {AGAIN} a start after a clean stop goes on with this database as it is, and ends where it needs a page that does not read",
+                none(why)
+            ),
+            Does::GoesOn(why) => format!(
+                "{}. A start after a clean stop goes on with it as it is, and ends where it needs a page that does not read",
+                none(why)
+            ),
+            Does::Refuses(why) if why.for_now => format!(
+                "{}. {AGAIN} that start refuses this database and leaves it as it is",
+                none(why)
+            ),
+            Does::Refuses(why) => format!(
+                "{}. The next start of the daemon refuses it and leaves it as it is",
+                none(why)
+            ),
+        }
+    }
+
+    /// Whether no new one is made of it for a reason of the moment ([`Why::for_now`]).
+    pub fn is_for_now(&self) -> bool {
+        matches!(&self.does, Does::GoesOn(why) | Does::Refuses(why) if why.for_now)
+    }
+
+    /// What the person does.
+    pub fn advice(&self) -> String {
+        self.parts().join(". ")
+    }
+
+    /// The same, a paragraph for each part: where a start tries to make a new one, that start stands first, and what comes where it
+    /// makes none stands apart. The last one says how a backup is taken back ([`takes_back`]).
+    pub fn parts(&self) -> Vec<String> {
+        let parts: &[&str] = match self.does {
+            Does::GoesOn(Why { for_now: true, .. }) | Does::Refuses(Why { for_now: true, .. }) => {
+                &[
+                    "do what the reason names, and then run hive daemon restart. Take a backup from before the damage back only where that does not help, since a backup costs each event that came after it",
+                ]
+            }
+            Does::MakesAnew => &[
+                "run hive daemon restart, since a daemon that runs goes on writing into the damaged database until then. After it hive db accept shows each lost event that waits for your word",
+                "That start may make none, and says why. Where the reason is one of the moment, as a full disk or a program that holds the file, do what it names and run hive daemon restart once more. Else a backup from before the damage is the way back",
+            ],
+            Does::GoesOn(_) => &[
+                "take a backup from before the damage back, which is the way to a whole database. While the daemon runs without one, hive db accept shows what waits for your word",
+            ],
+            Does::Refuses(_) => &[
+                "do what the reason names before hive daemon start. Where it names nothing to do, a backup from before the damage is the way back",
+            ],
+        };
+        let parts = parts.iter().map(|part| (*part).to_owned());
+        parts.chain([takes_back()]).collect()
+    }
+}
+
+/// The words with a capital at their beginning.
+pub fn capital(words: &str) -> String {
+    let mut words = words.to_owned();
+    if let Some(letter) = words.get_mut(..1) {
+        letter.make_ascii_uppercase();
+    }
+    words
+}
+
+/// What `hive db check` says.
+struct Checked {
+    /// What it prints.
+    text: String,
+    /// Why a part of it came to no answer.
+    why: Vec<String>,
+    /// Whether all of it came to an answer and nothing is wrong.
+    is_whole: bool,
+}
+
+/// What `hive db check` prints of what the next `start` does and of what its check `found`, by the list that the daemon gives, and
+/// what it says of either that did not come to an answer. What SQLite says of a damaged file stands among the problems, also
+/// where the check of the whole passes over it, as the last change of a table that the row of the store does not name.
+fn of_a_check(
+    start: Result<NextStart, StoreError>,
+    found: Result<Integrity, StoreError>,
+    list: impl FnOnce() -> Option<UnknownEvents>,
+) -> Checked {
+    let mut why = Vec::new();
+    let start = start.map_err(|error| why.push(backup::cause(&error))).ok();
+    let found = found.map_err(|error| why.push(backup::cause(&error))).ok();
+    why.dedup();
+    let problems = match &start {
+        Some(NextStart::Damaged(damaged)) => &damaged.problems[..],
+        _ => &[],
+    };
+    let mut all = found.clone();
+    if let Some(all) = &mut all {
+        let more = problems.iter().filter(|one| !all.problems.contains(one));
+        let more: Vec<String> = more.cloned().collect();
+        all.problems.extend(more);
+    }
+    let mut text = String::new();
+    let mut is_whole = why.is_empty();
+    match &all {
+        Some(all) => {
+            is_whole &= all.problems.is_empty();
+            text.push_str(&said(all));
+        }
+        None => text.extend((problems.iter()).map(|problem| format!("wrong: {problem}\n"))),
+    }
+    if let Some(NextStart::Damaged(damaged)) = &start {
+        let advice = capital(&damaged.parts().join(".\n"));
+        text.push_str(&format!("{}. {advice}\n", damaged.says()));
+    }
+    match (&start, &all) {
+        (Some(NextStart::Takes(quick)), Some(all)) => {
+            let indexes = !quick.problems.is_empty();
+            text.push_str(&next(all, Some(indexes), list().as_ref()));
+        }
+        // What waits for the word of the person waits now.
+        (Some(NextStart::Damaged(damaged)), Some(all))
+            if matches!(damaged.does, Does::GoesOn(_)) =>
+        {
+            text.push_str(&next(all, None, list().as_ref()));
+        }
+        _ => {}
+    }
+    Checked {
+        text,
+        why,
+        is_whole,
+    }
+}
+
+/// What the person does about the lost events of the log, and which want nothing of them, by the `list` of the daemon that runs in
+/// the home: each on a line of its own, or nothing where no event is lost. Where no daemon gave that list, it says how the
+/// person comes to it, if something was `found` to be wrong. `indexes` says whether the next start finds an index that has another
+/// number of entries than the log has events, and is nothing where the words before these said already that no start changes the
+/// damage. Of a damaged database of which the next start tries to make a new one nothing of this is said: what waits is known after it.
+fn next(found: &Integrity, indexes: Option<bool>, list: Option<&UnknownEvents>) -> String {
+    let lost = |events: u64| match events {
+        1 => "1 lost event".to_owned(),
+        events => format!("{events} lost events"),
+    };
+    let number = |of: usize| u64::try_from(of).unwrap_or(u64::MAX);
+    let Some(list) = list else {
+        return match found.problems.is_empty() {
+            true => String::new(),
+            false => "no daemon of this home says what of this waits for your word: once it runs, hive db accept shows that\n".to_owned(),
+        };
+    };
+    let hidden = list.hidden.get();
+    let nameless = list.unlisted.get().saturating_sub(hidden);
+    let accepted = list.accepted.get();
+    // Those of the rows that do not read for which nothing waits, and those that the daemon did not count yet.
+    let named: BTreeSet<u64> = list.rows.iter().map(|row| row.change.get()).collect();
+    let others =
+        (found.damaged.iter()).filter(|row| !row.why.reads() && !named.contains(&row.change.get()));
+    let (work, others): (Vec<_>, Vec<_>) =
+        others.partition(|row| row.stated.kind.as_ref().is_some_and(is_of_the_work));
+    let unmet = number(others.len()).saturating_sub(accepted.saturating_add(nameless));
+
+    let mut text = String::new();
+    let differ = match list.indexes.len() {
+        0 => None,
+        1 => Some("1 index of the store".to_owned()),
+        many => Some(format!("{many} indexes of the store")),
+    };
+    let events = (!list.rows.is_empty()).then(|| lost(number(list.rows.len())));
+    let waits: Vec<String> = events.into_iter().chain(differ).collect();
+    if !waits.is_empty() {
+        let (wait, each) = match list.rows.len() + list.indexes.len() {
+            1 => ("waits", "it"),
+            _ => ("wait", "them"),
+        };
+        text.push_str(&format!(
+            "{} {wait} for your word: run hive db accept, which shows {each} and asks\n",
+            waits.join(" and ")
+        ));
+    }
+    if nameless > 0 {
+        text.push_str(&format!(
+            "hive db accept cannot name {}, so nobody can accept {}: Hive goes on asking until a backup from before the damage is back, and hive db accept says how that is done\n",
+            lost(nameless),
+            if nameless == 1 { "it" } else { "them" }
+        ));
+    }
+    if hidden > 0 {
+        text.push_str(&format!(
+            "a damaged index hides {}, and nothing of that is lost: hive db accept says what mends the index\n",
+            if hidden == 1 { "1 event".to_owned() } else { format!("{hidden} events") }
+        ));
+    }
+    if accepted > 0 {
+        text.push_str(&format!(
+            "you accepted {}, so nothing waits for {} any more\n",
+            lost(accepted),
+            if accepted == 1 { "it" } else { "them" }
+        ));
+    }
+    match work.len() {
+        0 => {}
+        1 => {
+            text.push_str("1 of these rows told only what an agent did, so nothing waits for it\n")
+        }
+        rows => text.push_str(&format!(
+            "{rows} of these rows told only what an agent did, so nothing waits for them\n"
+        )),
+    }
+    if unmet > 0 {
+        text.push_str(&format!(
+            "the daemon has not met {unmet} of these rows since it started: hive daemon restart has it look at each row once more\n"
+        ));
+    }
+    // The list does not say of an index whether the person accepted it or whether the daemon did not meet its damage yet.
+    if let Some(indexes) = indexes
+        && list.held.get() == 0
+        && found.problems.len() > found.damaged.len()
+    {
+        let more = if text.is_empty() { "" } else { " else" };
+        text.push_str(&match indexes {
+            true => format!(
+                "nothing{more} of this waits for your word. Run hive daemon restart: the start holds each index against the log, and makes it anew where nothing is lost with that, or asks for your word\n"
+            ),
+            false => format!(
+                "nothing{more} of this waits for your word, and no start changes it: the daemon goes on with the database as it is. A backup from before the damage is the way back to a whole one, and what came after the backup is not in it. {}\n",
+                takes_back()
+            ),
+        });
     }
     text
 }
@@ -262,7 +606,7 @@ mod damaged;
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
+    use core::num::{NonZeroU64, NonZeroUsize};
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::process::ExitCode;
@@ -272,9 +616,14 @@ mod tests {
     use std::time::Duration;
 
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::event::Stated;
     use hive_core::time::Timestamp;
-    use hive_store::contract::{Counts, Position, Reader, Scope, Store, StoreId, Writer};
+    use hive_store::contract::{
+        Counts, Position, Reader, Scope, Store, StoreError, StoreId, Writer,
+    };
     use hive_store::log::writer::Log;
+    use hive_store::sqlite::backup::Integrity;
+    use hive_store::sqlite::damaged::{DamagedRow, NotRead};
     use hive_store::sqlite::local::Roots;
     use hive_store::sqlite::{FILE, LOCK, SqliteStore, schema};
     use hive_testkit::golden::samples::Sample;
@@ -282,7 +631,13 @@ mod tests {
 
     use hive_store::sqlite::moving::Pause;
 
-    use super::{Streams, lost, moved, part_of, run, waited};
+    use hive_api::contract::unknown_events::UnknownEvents;
+    use serde_json::value::RawValue;
+
+    use super::{
+        Damaged, Does, NextStart, Streams, Why, lost, moved, next, of_a_check, part_of, run, said,
+        waited,
+    };
 
     /// How long a test waits for what the writer thread sends, by the timeout of a channel: far
     /// past what it takes.
@@ -681,7 +1036,7 @@ mod tests {
         assert_eq!(
             said.output,
             format!(
-                "schema {}: 0 events held, 0 unread, 0 replaced, 0 kept out, 0 differing, 0 refused, 0 contested\nnothing is wrong\n",
+                "schema {}: 0 events held, 0 of a later build, 0 replaced, 0 kept out, 0 differing, 0 refused, 0 contested\nnothing is wrong\n",
                 schema::known()
             )
         );
@@ -795,7 +1150,7 @@ mod tests {
         assert_eq!(
             said.output,
             format!(
-                "{}: schema {}, {size} bytes, the log without the bodies under blobs/\n",
+                "{}: schema {}, {size} bytes, the log without the bodies under blobs/\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n",
                 into.to_string_lossy(),
                 schema::known()
             )
@@ -874,6 +1229,247 @@ mod tests {
         texts.len() - texts.len() / 2
     }
 
+    /// A damaged row of the change `change` that said so much of its kind.
+    fn row(change: u64, kind: &str) -> DamagedRow {
+        let text =
+            serde_json::json!({ "id": "01b8dcb4-2238-7a58-92da-b52002710287", "kind": kind });
+        let text = RawValue::from_string(text.to_string()).expect("a text");
+        DamagedRow {
+            change: NonZeroU64::new(change).expect("a change"),
+            why: NotRead::NoJson,
+            stated: Stated::of(&text).expect("an envelope"),
+        }
+    }
+
+    /// A list of the daemon.
+    fn list(
+        held: u64,
+        accepted: u64,
+        unlisted: u64,
+        hidden: u64,
+        rows: &[u64],
+        indexes: u64,
+    ) -> UnknownEvents {
+        let rows: Vec<_> = (rows.iter())
+            .map(|change| serde_json::json!({ "change": change, "why": "its text is no JSON" }))
+            .collect();
+        let indexes: Vec<_> = (0..indexes)
+            .map(|_| serde_json::json!({ "index": "kinds", "why": "it does not agree" }))
+            .collect();
+        let list = serde_json::json!({
+            "held": held, "accepted": accepted, "unlisted": unlisted, "hidden": hidden,
+            "rows": rows, "indexes": indexes,
+        });
+        serde_json::from_value(list).expect("a list")
+    }
+
+    /// What a check found in which these rows do not read and nothing else is wrong.
+    fn found(rows: Vec<DamagedRow>) -> Integrity {
+        Integrity {
+            schema: 8,
+            counts: Counts::default(),
+            problems: rows.iter().map(|row| row.change.to_string()).collect(),
+            damaged: rows,
+        }
+    }
+
+    /// The same, where one more thing is wrong.
+    fn and_more(rows: Vec<DamagedRow>) -> Integrity {
+        let mut found = found(rows);
+        found.problems.push("one more".to_owned());
+        found
+    }
+
+    /// The whole of what stands behind the check by the list of the daemon: what waits and the command for it, what no
+    /// command names and the backup for that, what wants nothing, and what is wrong beside the rows once nothing waits. Where
+    /// nothing is lost, or no daemon runs over a file in which nothing is wrong, nothing stands there.
+    #[test]
+    fn db_check_says_what_the_person_does_next() {
+        let one = || found(vec![row(7, "budget.set")]);
+        const START: &str = "of this waits for your word. Run hive daemon restart: the start holds each index against the log, and makes it anew where nothing is lost with that, or asks for your word\n";
+        const NONE: &str = "of this waits for your word, and no start changes it: the daemon goes on with the database as it is. A backup from before the damage is the way back to a whole one, and what came after the backup is not in it. To take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        const ACCEPTED: &str = "you accepted 1 lost event, so nothing waits for it any more\n";
+        for (found, indexes, list, says) in [
+            (found(vec![]), false, None, String::new()),
+            (
+                found(vec![]),
+                false,
+                Some(list(0, 0, 0, 0, &[], 0)),
+                String::new(),
+            ),
+            (
+                one(),
+                false,
+                None,
+                "no daemon of this home says what of this waits for your word: once it runs, hive db accept shows that\n".to_owned(),
+            ),
+            (
+                one(),
+                false,
+                Some(list(1, 0, 0, 0, &[7], 0)),
+                "1 lost event waits for your word: run hive db accept, which shows it and asks\n".to_owned(),
+            ),
+            (one(), false, Some(list(0, 1, 0, 0, &[], 0)), ACCEPTED.to_owned()),
+            (
+                one(),
+                false,
+                Some(list(0, 0, 0, 0, &[], 0)),
+                "the daemon has not met 1 of these rows since it started: hive daemon restart has it look at each row once more\n".to_owned(),
+            ),
+            (
+                found(vec![]),
+                false,
+                Some(list(1, 0, 1, 0, &[], 0)),
+                "hive db accept cannot name 1 lost event, so nobody can accept it: Hive goes on asking until a backup from before the damage is back, and hive db accept says how that is done\n".to_owned(),
+            ),
+            (
+                and_more(vec![]),
+                true,
+                Some(list(1, 0, 0, 0, &[], 1)),
+                "1 index of the store waits for your word: run hive db accept, which shows it and asks\n".to_owned(),
+            ),
+            (
+                and_more(vec![]),
+                true,
+                Some(list(1, 0, 1, 1, &[], 0)),
+                "a damaged index hides 1 event, and nothing of that is lost: hive db accept says what mends the index\n".to_owned(),
+            ),
+            (
+                and_more(vec![]),
+                true,
+                Some(list(0, 0, 0, 0, &[], 0)),
+                format!("nothing {START}"),
+            ),
+            // What no start looks at, as a changed letter in a text that reads.
+            (
+                and_more(vec![]),
+                false,
+                Some(list(0, 0, 0, 0, &[], 0)),
+                format!("nothing {NONE}"),
+            ),
+            (
+                and_more(vec![row(7, "budget.set")]),
+                true,
+                Some(list(0, 1, 0, 0, &[], 0)),
+                format!("{ACCEPTED}nothing else {START}"),
+            ),
+            // Every part at once: of the five rows two wait, one was accepted, and two told what an agent did.
+            (
+                found(vec![
+                    row(3, "tool.called"),
+                    row(5, "tool.finished"),
+                    row(7, "budget.set"),
+                    row(8, "needs_you.answered"),
+                    row(9, "session.ended"),
+                ]),
+                true,
+                Some(list(10, 1, 5, 3, &[7, 8], 2)),
+                format!("2 lost events and 2 indexes of the store wait for your word: run hive db accept, which shows them and asks\nhive db accept cannot name 2 lost events, so nobody can accept them: Hive goes on asking until a backup from before the damage is back, and hive db accept says how that is done\na damaged index hides 3 events, and nothing of that is lost: hive db accept says what mends the index\n{ACCEPTED}2 of these rows told only what an agent did, so nothing waits for them\n"),
+            ),
+        ] {
+            assert_eq!(next(&found, Some(indexes), list.as_ref()), says);
+        }
+    }
+
+    /// Of a database that SQLite finds damaged the check says which of the three the next start does and what the person does, and
+    /// where no new one is made for a reason of the moment, that the next start tries again. It says what the daemon lists only where
+    /// the start goes on with that database: before a try, and where the start refuses it, the daemon is not asked. What SQLite finds
+    /// stands among what is wrong, also where the check of the whole passes over it or did not run, and what came to no answer is an
+    /// error.
+    #[test]
+    fn db_check_says_what_the_next_start_does_with_a_damaged_database() {
+        let lines = || vec!["a page is lost".to_owned()];
+        let damaged =
+            |problems: Vec<String>, does: Does| NextStart::Damaged(Damaged { problems, does });
+        let anew = || damaged(lines(), Does::MakesAnew);
+        let why = |for_now| Why {
+            reason: "it lacks a row".to_owned(),
+            for_now,
+        };
+        let none = || -> Option<UnknownEvents> { panic!("the daemon is asked") };
+        const ANEW: &str = "SQLite finds this database damaged, so the next start of the daemon tries to make a new one of what still reads, and keeps this one beside it. Run hive daemon restart, since a daemon that runs goes on writing into the damaged database until then. After it hive db accept shows each lost event that waits for your word.\nThat start may make none, and says why. Where the reason is one of the moment, as a full disk or a program that holds the file, do what it names and run hive daemon restart once more. Else a backup from before the damage is the way back.\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        const GOES_ON: &str = "SQLite finds this database damaged, and no new one is made of it: it lacks a row. A start after a clean stop goes on with it as it is, and ends where it needs a page that does not read. Take a backup from before the damage back, which is the way to a whole database. While the daemon runs without one, hive db accept shows what waits for your word.\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        const REFUSES: &str = "SQLite finds this database damaged, and no new one is made of it: it lacks a row. The next start of the daemon refuses it and leaves it as it is. Do what the reason names before hive daemon start. Where it names nothing to do, a backup from before the damage is the way back.\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        // A reason of the moment: the next start tries again, and that comes before a backup.
+        const GOES_ON_FOR_NOW: &str = "SQLite finds this database damaged, and no new one is made of it: it lacks a row. The next start of the daemon tries again. Where the reason still stands then, a start after a clean stop goes on with this database as it is, and ends where it needs a page that does not read. Do what the reason names, and then run hive daemon restart. Take a backup from before the damage back only where that does not help, since a backup costs each event that came after it.\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        const REFUSES_FOR_NOW: &str = "SQLite finds this database damaged, and no new one is made of it: it lacks a row. The next start of the daemon tries again. Where the reason still stands then, that start refuses this database and leaves it as it is. Do what the reason names, and then run hive daemon restart. Take a backup from before the damage back only where that does not help, since a backup costs each event that came after it.\nTo take a backup back, stop the daemon with hive daemon stop, move hive.db and the files hive.db-wal and hive.db-shm that may lie beside it out of the home and keep them, copy the backup into the home under the name hive.db, and run hive daemon start\n";
+        for (start, whole, text) in [
+            (anew(), and_more(vec![]), ANEW),
+            (anew(), found(vec![]), ANEW),
+            (anew(), found(vec![row(7, "budget.set")]), ANEW),
+            (
+                damaged(lines(), Does::Refuses(why(false))),
+                found(vec![]),
+                REFUSES,
+            ),
+            (
+                damaged(lines(), Does::Refuses(why(true))),
+                found(vec![]),
+                REFUSES_FOR_NOW,
+            ),
+        ] {
+            let mut all = whole.clone();
+            all.problems.extend(lines());
+            let first = said(&all);
+            let checked = of_a_check(Ok(start), Ok(whole), none);
+            assert_eq!(checked.text, format!("{first}{text}"));
+            assert!(first.ends_with("\nwrong: a page is lost\n"), "{first}");
+            assert!(checked.why.is_empty() && !checked.is_whole);
+        }
+        // What both name stands there once.
+        let mut whole = found(vec![]);
+        whole.problems = lines();
+        let both = of_a_check(Ok(anew()), Ok(whole), none);
+        assert_eq!(both.text.matches("a page is lost").count(), 1);
+
+        // What waits for the word stands behind a start that goes on, and where nothing waits, no start is named that helps.
+        const WAITS: &str =
+            "1 lost event waits for your word: run hive db accept, which shows it and asks\n";
+        for (rows, held, waits, for_now, text) in [
+            (&[7][..], 1, WAITS, false, GOES_ON),
+            (&[], 0, "", false, GOES_ON),
+            (&[7], 1, WAITS, true, GOES_ON_FOR_NOW),
+            (&[], 0, "", true, GOES_ON_FOR_NOW),
+        ] {
+            let start = damaged(lines(), Does::GoesOn(why(for_now)));
+            let list = || Some(list(held, 0, 0, 0, rows, 0));
+            let goes_on = of_a_check(Ok(start), Ok(found(vec![])), list);
+            let mut all = found(vec![]);
+            all.problems = lines();
+            assert_eq!(goes_on.text, format!("{}{text}{waits}", said(&all)));
+            assert!(goes_on.why.is_empty() && !goes_on.is_whole);
+        }
+
+        // One of the two came to no answer.
+        let error = || StoreError::new("no answer");
+        let half = of_a_check(Ok(anew()), Err(error()), none);
+        assert_eq!(half.text, format!("wrong: a page is lost\n{ANEW}"));
+        assert!(half.why.len() == 1 && !half.is_whole, "{:?}", half.why);
+        let half = of_a_check(Err(error()), Ok(found(vec![])), none);
+        assert_eq!(half.text, said(&found(vec![])));
+        assert!(half.why.len() == 1 && !half.is_whole, "{:?}", half.why);
+        let neither = of_a_check(Err(error()), Err(error()), none);
+        assert_eq!((neither.text.as_str(), neither.why.len()), ("", 1));
+        assert!(!neither.is_whole);
+
+        // The start takes the database as it is. Only what the quick check finds then is an index, for which a start helps.
+        for (quick, helps) in [(and_more(vec![]), true), (found(vec![]), false)] {
+            let nothing = || Some(list(0, 0, 0, 0, &[], 0));
+            let start = NextStart::Takes(quick);
+            let taken = of_a_check(Ok(start), Ok(and_more(vec![])), nothing);
+            let next = next(&and_more(vec![]), Some(helps), nothing().as_ref());
+            assert_eq!(taken.text, format!("{}{next}", said(&and_more(vec![]))));
+            assert_eq!(taken.text.contains("hive daemon restart"), helps);
+            assert!(taken.why.is_empty() && !taken.is_whole);
+        }
+
+        // Nothing is wrong.
+        let start = NextStart::Takes(found(vec![]));
+        let whole = of_a_check(Ok(start), Ok(found(vec![])), || None);
+        assert!(whole.is_whole && whole.why.is_empty(), "{}", whole.text);
+        assert_eq!(whole.text, said(&found(vec![])));
+    }
+
     /// `hive db check` names what is wrong and ends with 1: the check of a change whose event's
     /// text changed in the file, as a disk or another program would change it; and what SQLite
     /// finds in a page of the file that is gone, where the rules that read that page are said to
@@ -929,7 +1525,7 @@ mod tests {
         );
         assert!(
             said.output.ends_with(&format!(
-                "1 row of the log does not read: it stays as it is, and Hive gives it as an unread event\nwrong: the row of the change 1, {id}, does not read: its text is an event of another id\n"
+                "1 row of the log does not read: it stays as it is, and Hive gives what is still known of it\nwrong: the row of the change 1, {id}, does not read: its text is an event of another id\nno daemon of this home says what of this waits for your word: once it runs, hive db accept shows that\n"
             )) && said.output.matches("wrong: ").count() == 1,
             "{}",
             said.output
