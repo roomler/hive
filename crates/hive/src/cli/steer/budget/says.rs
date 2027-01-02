@@ -14,7 +14,6 @@ use hive_core::event::EventId;
 use hive_core::id::RunId;
 use hive_tui::actions::budget::{
     GOES_ON, Over, Place, RULES_OF_BEFORE, Router, WHAT, ZERO, exact, is_used_up, of_spent, says,
-    says_beside, what,
 };
 use hive_tui::page::zone::Zone;
 
@@ -46,7 +45,7 @@ pub const BESIDE_UNREAD: &str = "The daemon took the command, and its answer doe
 pub const NOT_READ_AGAIN: &str = "Nothing was sent, since nobody knows whether the budget was changed while the question waited. Run the command again, or with --yes, which sends it without that look.";
 
 /// What a list of caps that hold the same work leaves out.
-pub const PART: &str = "A cap that holds a part of this work alone, as the one of a run for its project, is not named here, and may still refuse that part.";
+pub const PART: &str = "A cap that holds a part of this work alone, as the one of a run for its project or the one of an account, is not named here, and may still refuse that part.";
 
 /// What is said where no budget stands.
 pub const NONE: &str = "No command set a budget that stands. hive steer budget set 250usd --project <path> sets one for each day of a project, and --run and --account name the other places.\n";
@@ -67,8 +66,6 @@ pub struct Works {
     pub level: Router,
     /// Whether these are those of before, since the file of rules does not read as it stands now.
     pub is_of_before: bool,
-    /// Whether a command set a budget on an account that stands, as far as it is known.
-    pub caps_an_account: bool,
     /// The file of rules, whether it is there or not.
     pub file: String,
 }
@@ -83,7 +80,7 @@ pub fn place_of(place: BudgetOf) -> Place {
 }
 
 /// The places of `rows`, each once.
-fn places(rows: &[Row]) -> Vec<Place> {
+pub fn places(rows: &[Row]) -> Vec<Place> {
     let mut places = Vec::new();
     for row in rows {
         let place = place_of(row.stand.place);
@@ -94,23 +91,10 @@ fn places(rows: &[Row]) -> Vec<Place> {
     places
 }
 
-/// What a budget of `place` does as the router `works`, beside the others that stand.
-pub fn does(works: &Works, place: Place) -> String {
-    with_the_file(
-        works,
-        says_beside(works.level, place, works.caps_an_account),
-    )
-}
-
-/// What the budgets of `rows` do together as the router `works`.
-pub fn do_all(works: &Works, rows: &[Row]) -> String {
-    with_the_file(works, says(works.level, &places(rows)))
-}
-
-/// `words` of what budgets do, with where the file of rules is and how a budget is taken away.
-fn with_the_file(works: &Works, words: Vec<&str>) -> String {
+/// What budgets at `places` do as the router `works`, with where the file of rules is and how a budget is taken away.
+pub fn does(works: &Works, places: &[Place]) -> String {
     let file = format!("The file of rules is {}. {REMOVES}", printable(&works.file));
-    let mut words = words;
+    let mut words = says(works.level, places);
     if works.is_of_before {
         words.push(RULES_OF_BEFORE);
     }
@@ -189,10 +173,10 @@ pub fn set(
     format!(
         "The budget of {name}: {} {per}.{was}\n{}\n\n{} {}\n\n{}\n\nType yes to set it to {}: ",
         exact(cap),
-        does(works, place_of(named.of)),
+        does(works, &[place_of(named.of)]),
         counts(named.of, zone),
         of_spent(cap, sum, over(named.of)),
-        what(place_of(named.of)).join("\n"),
+        WHAT.join("\n"),
         exact(cap),
     )
 }
@@ -257,7 +241,7 @@ pub fn took(
                 "{} {per} is the cap of {} now, recorded as the event {event}.{was}\n{zero}{}\n{GOES_ON}\n",
                 exact(cap),
                 named.name,
-                does(works, place_of(named.of))
+                does(works, &[place_of(named.of)])
             )
         }
         None => format!(
@@ -476,19 +460,12 @@ pub fn list(budgets: &Budgets, rows: &[Row], (zone, works): (&Zone, &Works)) -> 
             by_id.insert_str(0, BY_ID);
         }
         let head = zone.head(budgets.at);
-        let places = places(rows);
-        let is_held = places.iter().any(|place| *place != Place::Account);
-        let beside = if is_held {
-            &WHAT[..]
-        } else {
-            what(Place::Account)
-        };
         format!(
             "{}\n\n{}{by_id}\nAs of {head}, in the zone {}. {LISTED}\n{}\n",
-            do_all(works, rows),
+            does(works, &places(rows)),
             table(rows),
             zone.name(),
-            beside.join("\n")
+            WHAT.join("\n")
         )
     };
     if budgets.unread > 0 {

@@ -27,8 +27,7 @@
 //! 6. The command goes to the daemon, which takes it from the person alone: one that a process of a session sends is refused
 //!    there, whatever this command says. Of two that set one place at the same moment the last one holds.
 //! 7. The answer says the cap back first and then, asked or not, what a cap does and does not do (`hive_tui::actions::budget::row`): that goes by the
-//!    place and by the level of the router. Where nothing is asked, what a budget of an account leaves undone is said before the
-//!    command goes out as well, since one that holds nothing is easily taken for one that does.
+//!    place and by the level of the router.
 
 pub mod says;
 pub mod stands;
@@ -46,7 +45,7 @@ use hive_core::id::RunId;
 use hive_core::time::Timestamp;
 use hive_registry::file::Disk;
 use hive_rules::list::Origin;
-use hive_tui::actions::budget::{Place, Router, amount};
+use hive_tui::actions::budget::{Router, amount};
 use hive_tui::page::zone::Zone;
 use serde_json::{Value as Json, json};
 
@@ -216,12 +215,12 @@ fn against(call: &mut Call<'_, '_>, does: fn(&mut Call<'_, '_>, &dyn Sets) -> Co
 }
 
 /// How the router of `home` works: its level by the list of the rules that the daemon published as the one in force, and what the
-/// file of rules says now. `budgets` are those that stand, where they are known.
+/// file of rules says now.
 ///
 /// The list holds the rule of the router where that asks the budgets, and does not say at which level. The file says it, and is
 /// taken at its word where it is the one that the list was made of. A list that stands in for a file which did not read at the
 /// start says so by its rule [`start::HELD`].
-pub fn works(home: &Path, budgets: Option<&Budgets>) -> Works {
+pub fn works(home: &Path) -> Works {
     let now = file::read(home, &Disk);
     let table = table::read(home);
     let has_list = table.is_some();
@@ -246,10 +245,6 @@ pub fn works(home: &Path, budgets: Option<&Budgets>) -> Works {
     });
     Works {
         level,
-        caps_an_account: budgets.is_some_and(|all| {
-            let mut stands = all.stands.iter();
-            stands.any(|one| place_of(one.place) == Place::Account)
-        }),
         is_of_before: now.is_err() && has_list && level != Router::Refused,
         file: home.join(file::FILE).display().to_string(),
     }
@@ -295,11 +290,11 @@ pub fn listed(call: &mut Call<'_, '_>, daemon: &dyn Sets) -> Code {
     if let Some(lost) = look.installation.typed.unknown_events {
         said(call, &lost_events(lost.get()), Code::Done);
     }
-    let works = works(call.home, Some(&budgets));
+    let works = works(call.home);
     let raw = json_of(&budgets, &rows, (zone.name(), works.level));
     // The list as JSON names the level, and what a cap does by it is said beside that, whatever the command prints.
     if call.parsed.json() && !rows.is_empty() {
-        said(call, &says::do_all(&works, &rows), Code::Done);
+        said(call, &says::does(&works, &says::places(&rows)), Code::Done);
     }
     call.show(&raw, |_| says::list(&budgets, &rows, (&zone, &works)))
 }
@@ -657,7 +652,7 @@ fn changes(call: &mut Call<'_, '_>, daemon: &dyn Sets, cap: Option<Money>) -> Co
             (Some(cap), before) => {
                 let spent = spent(call, &look, &named, budgets.as_ref());
                 let zone = Zone::or_utc(&look.installation.typed.zone);
-                let about = (&zone, &works(call.home, budgets.as_ref()));
+                let about = (&zone, &works(call.home));
                 says::set(&named, cap, before.as_ref(), spent.as_ref(), about)
             }
             (None, before) => says::take_away(&named, before.as_ref()),
@@ -681,12 +676,7 @@ fn changes(call: &mut Call<'_, '_>, daemon: &dyn Sets, cap: Option<Money>) -> Co
             }
         }
     }
-    let is_of_account = place_of(named.of) == Place::Account;
-    if cap.is_some() && is_of_account && call.parsed.flag("--yes") {
-        let words = says::does(&works(call.home, budgets.as_ref()), Place::Account);
-        said(call, &words, Code::Done);
-    }
-    let works = works(call.home, budgets.as_ref());
+    let works = works(call.home);
     sends(call, daemon, &look, (&named, cap, before.as_ref(), &works))
 }
 
@@ -742,9 +732,8 @@ fn sends(
         said(call, says::BESIDE_UNREAD, Code::Done);
     }
     // The answer as JSON has no place for it, and it is said whatever the command prints.
-    let is_said = call.parsed.flag("--yes") && place_of(named.of) == Place::Account;
-    if cap.is_some() && call.parsed.json() && !is_said {
-        let words = says::does(works, place_of(named.of));
+    if cap.is_some() && call.parsed.json() {
+        let words = says::does(works, &[place_of(named.of)]);
         said(call, &words, Code::Done);
     }
     call.show(&raw, |_| {

@@ -13,7 +13,7 @@ use hive_registry::file::Disk;
 use hive_rules::contract::SanitizerRules;
 use hive_rules::guard::{CacheClocks, CacheNow};
 use hive_tui::actions::budget::{
-    ACCOUNT_LEVEL_UNKNOWN, GOES_ON, HARNESS, LEVEL_UNKNOWN, Router, WHAT, WHAT_OF_ACCOUNT, ZERO,
+    ACCOUNT_LEVEL_UNKNOWN, GOES_ON, HARNESS, LEVEL_UNKNOWN, Router, WHAT, ZERO,
 };
 use serde_json::{Value, json};
 
@@ -1330,9 +1330,10 @@ fn a_cap_taken_away_says_what_goes_on_holding() {
     assert!(held.output.ends_with(&other), "{}", held.output);
 }
 
-/// No budget of an account holds a session yet, so whoever sets one reads that before it is sent, asked or not, and what does hold.
+/// What a budget of an account does is said before the yes, in words of its own, and once it is set: with the account that
+/// takes the sessions behind it.
 #[test]
-fn what_a_budget_of_an_account_leaves_undone_is_said_before_it_is_sent() {
+fn what_a_budget_of_an_account_does_is_said_before_the_yes_and_after_it() {
     let words = ["set", "20usd", "--account", "personal"];
     let asked = ran(&Of::new(&[]), &words, b"no\n");
     let says = asked.errors.find(ACCOUNT_LEVEL_UNKNOWN);
@@ -1340,34 +1341,15 @@ fn what_a_budget_of_an_account_leaves_undone_is_said_before_it_is_sent() {
     let yes = asked.errors.find("Type yes").expect("the question");
     assert!(says < yes, "{}", asked.errors);
     assert!(!asked.errors.contains(LEVEL_UNKNOWN), "{}", asked.errors);
-    assert!(!asked.errors.contains(HARNESS), "{}", asked.errors);
-    for said in WHAT_OF_ACCOUNT {
+    for said in WHAT {
         assert!(asked.errors.contains(said), "{}", asked.errors);
     }
-    // Where the daemon does not answer the command, what was said before it stands.
-    let daemon = Of::new(&[]).then(Then::Nothing);
-    let unasked = ran(&daemon, &and_yes(&words), b"");
-    assert_eq!(daemon.sent().len(), 1);
-    let before = unasked.errors.find(ACCOUNT_LEVEL_UNKNOWN);
-    let after = unasked.errors.find(MAY_STAND);
-    assert!(before.is_some() && before < after, "{}", unasked.errors);
     let set = ran(&Of::new(&[]), &and_yes(&words), b"");
     assert!(set.output.contains(ACCOUNT_LEVEL_UNKNOWN), "{}", set.output);
-    let json = ran(
-        &Of::new(&[]),
-        &[&and_yes(&words)[..], &["--json"]].concat(),
-        b"",
-    );
+    let as_json = [&and_yes(&words)[..], &["--json"]].concat();
+    let json = ran(&Of::new(&[]), &as_json, b"");
     let times = json.errors.matches(ACCOUNT_LEVEL_UNKNOWN).count();
     assert_eq!(times, 1, "{}", json.errors);
-    // A budget of a project holds, so nothing is said before it where nobody is asked.
-    let daemon = Of::new(&[]).then(Then::Nothing);
-    let project = ran(&daemon, &and_yes(SET), b"");
-    assert!(
-        !project.errors.contains(LEVEL_UNKNOWN),
-        "{}",
-        project.errors
-    );
 }
 
 /// The list as JSON names the level, and says what a cap does by it beside that.
@@ -1392,7 +1374,7 @@ fn the_list_as_json_says_what_a_cap_does_beside_it() {
         "{}",
         list.output
     );
-    assert!(!list.output.contains(HARNESS), "{}", list.output);
+    assert!(list.output.contains(HARNESS), "{}", list.output);
 }
 
 /// The cap of a run holds over its life, so no word of a day stands with it.
@@ -1445,7 +1427,7 @@ fn without_a_list_in_force_nobody_knows_the_level_whatever_the_file_says() {
         "[router]\nlevel = advise\n",
     ] {
         std::fs::write(&file, rules).expect("the file of the rules");
-        let works = works(home.folder(), None);
+        let works = works(home.folder());
         let (level, is_of_before) = (works.level, works.is_of_before);
         assert_eq!((level, is_of_before), (Router::Unknown, false), "{rules}");
     }
@@ -1495,7 +1477,7 @@ fn the_level_is_not_taken_from_a_file_that_is_not_the_one_in_force() {
         let list = list.unwrap_or_else(|refused| panic!("{refused}"));
         table::publish(home.folder(), &Table::of(&list, &definitions)).expect("the list in force");
         writes(now);
-        let works = works(home.folder(), None);
+        let works = works(home.folder());
         assert_eq!(works.level, level, "{in_force:?}, and now {now:?}");
         assert!(!works.is_of_before, "the file reads: {now:?}");
     }

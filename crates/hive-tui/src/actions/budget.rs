@@ -47,17 +47,18 @@ pub const LEVEL_UNKNOWN: &str = "Nobody could say at which level the router work
 /// What holds where the daemon started over a file of rules that does not read: nobody knows the level, and every launch is refused.
 pub const RULES_UNREAD: &str = "The file of rules does not read, so nobody knows at which level the router works. Until it reads, Hive starts no session at all, with a budget or without one. hive rules says what is wrong in it. Once it is mended Hive takes it within seconds, with no restart.";
 
-/// What a budget of an account does in shadow and at the level `advise`: nothing, since no launch names an account yet.
-pub const ACCOUNT_HOLDS_NONE: &str = "No budget of an account holds a session yet, since Hive does not know on which account one runs. Hive goes on starting sessions and their workers, also once this budget is used up, and what they spend may be missing from what is shown as spent. What does hold them is a budget of their project or of their run.";
+/// What a budget of an account does in shadow. A launch goes to the first account of the person's order that takes it, and the
+/// budget of that account holds it as one of a project does.
+pub const ACCOUNT_IN_SHADOW: &str = "The router works in shadow, where no budget is asked. So Hive starts no session that your order puts on this account, however much is left of the budget, and it stops no worker of a session that runs. That is so until the budget is taken away, or until the file of rules names the level advise: write a line [router] and right below it a line level = \"advise\" into the file rules.toml in the home of Hive, or change the level that it names there. Hive takes that within seconds, with no restart.";
 
-/// What it does at the level above, which no surface offers: every launch is refused while one stands.
-pub const ACCOUNT_STOPS_ALL: &str = "As the file of rules sets the router now, Hive starts no session at all while a budget stands on an account, in no project and however much is left of it, since it does not know on which account the session would run. That is so until the budget is taken away, or until the file of rules names the level advise, at which no budget of an account holds a session yet. It stops no worker of a session that runs. What does hold one is a budget of its project or of its run.";
+/// What it does at the level `advise`.
+pub const ACCOUNT_ASKED: &str = "The router asks the budgets. Hive starts sessions under a budget of an account until it is used up, and none where nobody knows what is left of it. New sessions then go to the next account of your order, and to another subscription of the same provider only as between_subscriptions in the accounts file says. Once it is used up Hive refuses each new worker of a session that it launched on this account as well, and your inbox says so. A session that runs goes on, and so does a worker that runs.";
+
+/// What it does at the level above, which no surface offers.
+pub const ACCOUNT_HELD_TO: &str = "The router holds the work to the budgets. Hive starts sessions under a budget of an account until too little is left of it, and none where nobody knows what is left. New sessions then go to the next account of your order, and to another subscription of the same provider only as between_subscriptions in the accounts file says. Then it refuses each new worker of a session that it launched on this account as well. Once the budget is used up your inbox says so. A session that runs goes on, and so does a worker that runs.";
 
 /// What it does where nobody knows at which level the router works.
-pub const ACCOUNT_LEVEL_UNKNOWN: &str = "Nobody could say at which level the router works. In shadow and at the level advise no budget of an account holds a session yet, since Hive does not know on which account one runs: it goes on starting sessions, also once this budget is used up. Where the file of rules sets the router to hold more than that, Hive starts no session at all while a budget stands on an account. What does hold a session is a budget of its project or of its run.";
-
-/// What it does where the daemon started over a file of rules that does not read.
-pub const ACCOUNT_RULES_UNREAD: &str = "The file of rules does not read, so nobody knows at which level the router works. Until it reads, Hive starts no session at all, with a budget or without one. hive rules says what is wrong in it. Once it is mended Hive takes it within seconds, with no restart. No budget of an account holds a session then, since Hive does not know on which account one runs. What does hold one is a budget of its project or of its run.";
+pub const ACCOUNT_LEVEL_UNKNOWN: &str = "Nobody could say at which level the router works. In shadow, as it does until the file of rules names another level, Hive starts no session that your order puts on this account, however much is left of the budget, and stops no worker. At the level advise it starts sessions until the budget is used up, and none where nobody knows what is left of it, and then refuses each new worker of a session that it launched on this account as well. New sessions then go to the next account of your order, and to another subscription of the same provider only as between_subscriptions in the accounts file says. To switch the router on, write a line [router] and right below it a line level = \"advise\" into the file rules.toml in the home of Hive, or change the level that it names there. Hive takes that within seconds, with no restart.";
 
 /// What is said beside [`row`] where the file of rules does not read and the daemon still goes by the one that it read before.
 pub const RULES_OF_BEFORE: &str = "The file of rules does not read as it stands now, so the daemon goes by what it said before: hive rules says what is wrong in it.";
@@ -91,8 +92,6 @@ pub enum Router {
 /// What becomes of a launch that stands under a budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Launches {
-    /// It goes, also once the budget is used up.
-    Go,
     /// It goes until the budget is used up.
     UntilUsedUp,
     /// None goes, however much is left.
@@ -111,12 +110,8 @@ pub struct Row {
 }
 
 /// The row of `place` at the level of `router`.
-///
-/// The two rows of an account at [`Router::Advise`] and [`Router::Enforce`] hold for as long as no launch names an account.
-/// A change by which the budget of a listed account holds a launch gives both new words and new values, and with them
-/// [`ACCOUNT_LEVEL_UNKNOWN`] and [`what`].
 pub fn row(place: Place, router: Router) -> Row {
-    use Launches::{Go, None as Never, UntilUsedUp};
+    use Launches::{None as Never, UntilUsedUp};
     let of = |launches, stops_workers, says| Row {
         launches,
         stops_workers,
@@ -129,24 +124,16 @@ pub fn row(place: Place, router: Router) -> Row {
             of(Some(UntilUsedUp), Some(true), HELD_TO)
         }
         (Place::Run | Place::Project, Router::Unknown) => of(None, None, LEVEL_UNKNOWN),
-        (Place::Account, Router::Shadow) => of(Some(Go), Some(false), ACCOUNT_HOLDS_NONE),
-        (Place::Account, Router::Advise) => of(Some(Go), Some(false), ACCOUNT_HOLDS_NONE),
-        (Place::Account, Router::Enforce) => of(Some(Never), Some(false), ACCOUNT_STOPS_ALL),
+        (Place::Account, Router::Shadow) => of(Some(Never), Some(false), ACCOUNT_IN_SHADOW),
+        (Place::Account, Router::Advise) => of(Some(UntilUsedUp), Some(true), ACCOUNT_ASKED),
+        (Place::Account, Router::Enforce) => of(Some(UntilUsedUp), Some(true), ACCOUNT_HELD_TO),
         (Place::Account, Router::Unknown) => of(None, None, ACCOUNT_LEVEL_UNKNOWN),
-        (Place::Run | Place::Project, Router::Refused) => of(Some(Never), None, RULES_UNREAD),
-        (Place::Account, Router::Refused) => of(Some(Never), None, ACCOUNT_RULES_UNREAD),
+        (_, Router::Refused) => of(Some(Never), None, RULES_UNREAD),
     }
 }
 
-/// What budgets at `places` do together at the level of `router`: the sentences of their [`row`]s, each once.
-///
-/// Where a budget of an account stops every launch, its sentence stands alone: what the row of another place would let start
-/// does not start then.
+/// What budgets at `places` do at the level of `router`: the sentences of their [`row`]s, each once.
 pub fn says(router: Router, places: &[Place]) -> Vec<&'static str> {
-    let of_account = row(Place::Account, router);
-    if places.contains(&Place::Account) && of_account.launches == Some(Launches::None) {
-        return vec![of_account.says];
-    }
     let mut words = Vec::new();
     for place in places {
         let says = row(*place, router).says;
@@ -157,16 +144,6 @@ pub fn says(router: Router, places: &[Place]) -> Vec<&'static str> {
     words
 }
 
-/// What a budget of `place` does where others stand as well, one on an account among them if `caps_an_account`. That one is
-/// said where it stops a launch which the budget of `place` would let start.
-pub fn says_beside(router: Router, place: Place, caps_an_account: bool) -> Vec<&'static str> {
-    let stops = |place| row(place, router).launches == Some(Launches::None);
-    if caps_an_account && stops(Place::Account) && !stops(place) {
-        return says(router, &[place, Place::Account]);
-    }
-    says(router, &[place])
-}
-
 /// What no budget does at any level, with what does it.
 pub const GOES_ON: &str = "A cap is no promise that nothing more is spent. No budget of Hive ends a session: one that runs goes on turn after turn until you stop it. hive steer stop <session> stops one that Hive launched, and you end one that you started where it runs. What such a one spends is counted once Hive has read it, and Hive never holds it back.";
 
@@ -175,7 +152,7 @@ pub const ZERO: &str =
     "A cap of $0.00 leaves nothing, today and on each day after it, for as long as it stands.";
 
 /// What a session that is launched under a budget gets of it.
-pub const HARNESS: &str = "A session that Hive launches under a budget of a run or a project gets what is left at that moment as a cap of its own, at which its harness stops it. A budget that you set or change later does not reach that cap.";
+pub const HARNESS: &str = "A session that Hive launches under a budget gets what is left at that moment as a cap of its own, at which its harness stops it. A budget that you set or change later does not reach that cap.";
 
 /// That there is one sort of budget.
 pub const ONE_SORT: &str = "There is one sort of budget: one that only warns cannot be set.";
@@ -183,20 +160,9 @@ pub const ONE_SORT: &str = "There is one sort of budget: one that only warns can
 /// What a budget is not.
 pub const NO_LIMIT: &str = "The limits of your subscription, such as those of five hours and of a week, are the provider's, and no budget changes them. The money here is what the work costs at the list prices of the API, which nobody bills on a subscription.";
 
-/// What is said of a budget of a run or a project beside its [`row`], in this order: before a cap is set and with a list. What a
-/// surface says once a cap is set is the row and [`GOES_ON`].
+/// What is said of a budget beside its [`row`], in this order: before a cap is set and with a list. What a surface says once a
+/// cap is set is the row and [`GOES_ON`].
 pub const WHAT: [&str; 4] = [GOES_ON, HARNESS, ONE_SORT, NO_LIMIT];
-
-/// The same of a budget of an account, which no launch gets as a cap of its own yet.
-pub const WHAT_OF_ACCOUNT: [&str; 3] = [GOES_ON, ONE_SORT, NO_LIMIT];
-
-/// What is said of a budget of `place` beside its [`row`].
-pub fn what(place: Place) -> &'static [&'static str] {
-    match place {
-        Place::Run | Place::Project => &WHAT,
-        Place::Account => &WHAT_OF_ACCOUNT,
-    }
-}
 
 /// The time over which a cap counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -488,13 +454,6 @@ mod tests {
                 let at = format!("{place:?} at {router:?}: {says}");
                 let has = |words: &str| says.contains(words);
                 match launches {
-                    Some(Launches::Go) => {
-                        assert!(
-                            has("goes on starting sessions")
-                                && has("also once this budget is used up"),
-                            "{at}"
-                        );
-                    }
                     Some(Launches::UntilUsedUp) => {
                         assert!(
                             has("starts sessions under a budget")
@@ -504,7 +463,7 @@ mod tests {
                     }
                     Some(Launches::None) => {
                         assert!(
-                            has("starts nothing of its own") || has("starts no session at all"),
+                            has("starts nothing of its own") || has("starts no session"),
                             "{at}"
                         );
                     }
@@ -513,13 +472,13 @@ mod tests {
                 let stops = has("refuses each new worker");
                 assert_eq!(
                     stops,
-                    stops_workers == Some(true)
-                        || (place != Place::Account && router == Router::Unknown),
+                    stops_workers == Some(true) || router == Router::Unknown,
                     "{at}"
                 );
-                // The cap of an account holds no work yet, and whoever sets one is told what does.
-                let names_what_holds = has("is a budget of");
-                assert_eq!(names_what_holds, place == Place::Account, "{at}");
+                // Another account takes the sessions once the budget of one is used up, and the person is told by what rule.
+                let goes_on = has("the next account of your order");
+                let asks = !matches!(router, Router::Shadow | Router::Refused);
+                assert_eq!(goes_on, place == Place::Account && asks, "{at}");
                 assert_eq!(
                     has("hive rules says what is wrong"),
                     router == Router::Refused,
@@ -528,83 +487,46 @@ mod tests {
                 // The level above advise is offered to nobody.
                 assert!(!says.contains("enforce"), "{at}");
             }
-            for said in what(place) {
-                assert!(!said.contains("enforce"), "{said}");
+        }
+        for said in WHAT {
+            assert!(!said.contains("enforce"), "{said}");
+        }
+    }
+
+    #[test]
+    fn budgets_of_several_places_say_each_sentence_once() {
+        use Place::{Account, Project, Run};
+        for (router, all) in [
+            (Router::Shadow, vec![IN_SHADOW, ACCOUNT_IN_SHADOW]),
+            (Router::Advise, vec![ASKED, ACCOUNT_ASKED]),
+            (Router::Enforce, vec![HELD_TO, ACCOUNT_HELD_TO]),
+            (Router::Refused, vec![RULES_UNREAD]),
+            (Router::Unknown, vec![LEVEL_UNKNOWN, ACCOUNT_LEVEL_UNKNOWN]),
+        ] {
+            assert_eq!(says(router, &[Run, Project, Account]), all, "{router:?}");
+            for place in [Run, Project, Account] {
+                let alone = [row(place, router).says];
+                assert_eq!(says(router, &[place]), alone, "{router:?}");
             }
-            assert!(
-                what(place).contains(&GOES_ON),
-                "a session that runs goes on, whatever holds: {place:?}"
-            );
-            assert_eq!(
-                what(place).contains(&HARNESS),
-                place != Place::Account,
-                "{place:?}"
-            );
         }
     }
 
     /// The way out stands in the same words wherever it is said, and with it that it needs no restart.
     #[test]
-    fn where_a_budget_of_an_account_stops_every_launch_its_sentence_stands_alone() {
-        use Place::{Account, Project, Run};
-        for (router, both, beside) in [
-            (
-                Router::Shadow,
-                vec![IN_SHADOW, ACCOUNT_HOLDS_NONE],
-                vec![IN_SHADOW],
-            ),
-            (Router::Advise, vec![ASKED, ACCOUNT_HOLDS_NONE], vec![ASKED]),
-            (
-                Router::Enforce,
-                vec![ACCOUNT_STOPS_ALL],
-                vec![ACCOUNT_STOPS_ALL],
-            ),
-            (
-                Router::Refused,
-                vec![ACCOUNT_RULES_UNREAD],
-                vec![RULES_UNREAD],
-            ),
-            (
-                Router::Unknown,
-                vec![LEVEL_UNKNOWN, ACCOUNT_LEVEL_UNKNOWN],
-                vec![LEVEL_UNKNOWN],
-            ),
-        ] {
-            assert_eq!(says(router, &[Run, Project, Account]), both, "{router:?}");
-            for place in [Run, Project] {
-                let alone = vec![row(place, router).says];
-                assert_eq!(says(router, &[place]), alone, "{router:?}");
-                assert_eq!(says_beside(router, place, false), alone, "{router:?}");
-                assert_eq!(says_beside(router, place, true), beside, "{router:?}");
-            }
-        }
-        // The one sentence says what the other would have said as well.
-        assert!(ACCOUNT_RULES_UNREAD.starts_with(RULES_UNREAD));
-    }
-
-    #[test]
     fn where_nothing_starts_the_row_says_how_it_starts_again() {
         for router in [Router::Shadow, Router::Unknown] {
-            let says = row(Place::Project, router).says;
-            assert!(
-                says.contains(SWITCH_ON) && says.contains("with no restart"),
-                "{says}"
-            );
-            assert!(says.contains("however much is left"), "{says}");
+            for place in PLACES_OF_ONE {
+                let says = row(place, router).says;
+                assert!(
+                    says.contains(SWITCH_ON) && says.contains("with no restart"),
+                    "{says}"
+                );
+                assert!(says.contains("however much is left"), "{says}");
+            }
         }
-        for (place, router) in [
-            (Place::Run, Router::Shadow),
-            (Place::Account, Router::Enforce),
-        ] {
-            let says = row(place, router).says;
+        for place in PLACES_OF_ONE {
+            let says = row(place, Router::Shadow).says;
             assert!(says.contains("until the budget is taken away"), "{says}");
-        }
-        // To switch the router on gives an account nothing that holds.
-        for router in LEVELS {
-            assert!(
-                !row(Place::Account, router).says.contains(SWITCH_ON),
-                "{router:?}"
-            );
         }
     }
 

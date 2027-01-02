@@ -476,7 +476,6 @@ fn what_a_cap_does_is_said_by_its_place_and_by_the_level_of_the_router() {
         let home = daemon.home().to_path_buf();
         let file = home.join("rules.toml").display().to_string();
         for (word, name, place) in PLACES {
-            // The cap of the account stands from its own turn on, which is the last one.
             let says = row(place, level).says;
             let set = ["budget", "set", "80usd", word, name];
             let asked = errors(&steer(&home, &set, b"no\n"));
@@ -498,20 +497,14 @@ fn what_a_cap_does_is_said_by_its_place_and_by_the_level_of_the_router() {
         let list = steer(&home, &["budget"], b"");
         let said = String::from_utf8_lossy(&list.stdout);
         for (_, _, place) in PLACES {
-            // Above advise the budget of the account stops every launch, and its sentence stands alone.
-            let is_said = (place, level) != (Place::Project, Router::Enforce);
             let says = row(place, level).says;
-            assert_eq!(said.contains(says), is_said, "{rules:?}: {said}");
+            assert!(said.contains(says), "{rules:?}: {said}");
         }
         let again = ["budget", "set", "90usd", "--project", "shop"];
         let asked = errors(&steer(&home, &again, b"no\n"));
-        let place = match level {
-            Router::Enforce => Place::Account,
-            _ => Place::Project,
-        };
-        assert!(asked.contains(row(place, level).says), "{rules:?}: {asked}");
-        let let_start = row(Place::Project, Router::Enforce).says;
-        assert!(!asked.contains(let_start), "{rules:?}: {asked}");
+        // The question says what the budget does that is set, and not what the one of the account does.
+        let says = row(Place::Project, level).says;
+        assert!(asked.contains(says), "{rules:?}: {asked}");
         assert!(!said.contains(RULES_OF_BEFORE), "{rules:?}: {said}");
         let json = steer(&home, &["budget", "--json"], b"");
         let json: Value = serde_json::from_slice(&json.stdout).expect("one line of JSON");
