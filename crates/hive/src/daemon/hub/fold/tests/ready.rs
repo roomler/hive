@@ -30,7 +30,7 @@ use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::listen::listed_now;
 use crate::daemon::live::{Feed as _, Feeding};
 use crate::daemon::parts::Serve;
-use crate::daemon::served::{Reply, Serving};
+use crate::daemon::served::{Reply, Serving, Through, Write as _};
 use hive_api::contract::live::Frame;
 use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
@@ -264,6 +264,28 @@ fn a_command_is_called_once() {
     let (_, rounds) = asked_with(&mut hub, "/v1/inbox", |_| {});
     let times = asked.swap(0, Ordering::SeqCst);
     assert_eq!((times, rounds, by_calls.reads()), (2, 1, 0), "a read");
+}
+
+/// What a part is shown of a session that folded is read with the hub free as well: its look runs once more then, and
+/// what the last run found stands.
+#[test]
+fn a_part_is_shown_a_folded_session_with_no_read_under_the_hub() {
+    let mut bench = Bench::new("fold-ready-part", first_of_the_week());
+    let (mut hub, by_calls, before) = watched(&mut bench);
+    let sessions = posted(&bench, &mut hub, &[of_the_step(0)]);
+    folds(&bench, &mut hub);
+    assert_eq!(folded(&hub), 1, "the session folded");
+    let hub = Arc::new(Mutex::new(hub));
+    let (_, _) = (by_calls.reads(), before.reads());
+    let (mut looks, mut found) = (0, false);
+    Through(Arc::clone(&hub)).shows(&mut |views, _, _| {
+        looks += 1;
+        let session = views.session(sessions[0]);
+        found = session.is_ok_and(|session| session.is_some());
+    });
+    assert!(found, "the part is shown the session");
+    assert_eq!(by_calls.reads(), 0, "the look reads no store under the hub");
+    assert!(before.reads() > 0 && looks > 1, "{looks} looks");
 }
 
 /// A list and a stream of the events that a project narrows judge each event by the row of its run

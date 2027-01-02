@@ -121,8 +121,8 @@ pub struct KeptEnd {
 /// What the record keeps of `input`, an input of a hook of `harness` that ended a turn: the keys
 /// that the adapter reads of an end, where it gives what stands in them to the log, and of
 /// `source` and `reason` the one word that it tells from the others (the module doc, What it keeps
-/// of an input). Of the two lists of a turn that finished it keeps each entry, cut to its kind
-/// ([`entries`]). `None` for a harness whose keys the daemon does not know, and for an input that is
+/// of an input). Of the two lists of a turn that finished it keeps how many entries there are, and the kinds of
+/// work ([`entries`]). `None` for a harness whose keys the daemon does not know, and for an input that is
 /// no object. What stands in every other key is walked past and not read, as the adapter does, so
 /// that no text of the harness in a key that nobody reads takes the end from the record.
 pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
@@ -138,7 +138,7 @@ pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
         .iter()
         .filter_map(|(key, value)| {
             if finished && LISTS.contains(&key.as_str()) {
-                return Some((key.as_str(), entries(value)?));
+                return Some((key.as_str(), entries(key, value)?));
             }
             let said = text(value)?;
             let keeps = match key.as_str() {
@@ -155,17 +155,24 @@ pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&kept).ok()
 }
 
+/// The list of an input of `Stop` that says what goes on in the session.
+const WORK: &str = "background_tasks";
+
 /// The lists of an input of `Stop` that say what goes on in the session and what waits there.
-const LISTS: [&str; 2] = ["background_tasks", "session_crons"];
+const LISTS: [&str; 2] = [WORK, "session_crons"];
 
 /// How long a word may be that names a kind of work.
 const WORD_MOST: usize = 32;
 
-/// The entries of a list, each cut to its `type`, where that is a plain word: letters, and spaces between
-/// them. `None` for what is no list.
-fn entries(list: &RawValue) -> Option<Value> {
+/// The entries of the list `name`. Of a piece of work its `type` is kept, where that is a plain word: letters, and
+/// spaces between them. Of a prompt that waits for its time nothing is kept but that there is one. `None` for what is
+/// no list.
+fn entries(name: &str, list: &RawValue) -> Option<Value> {
     let entries: Vec<&RawValue> = serde_json::from_str(list.get()).ok()?;
     let cut = |entry: &&RawValue| {
+        if name != WORK {
+            return None;
+        }
         let keys: BTreeMap<String, &RawValue> = serde_json::from_str(entry.get()).ok()?;
         let word: String = serde_json::from_str(keys.get("type")?.get()).ok()?;
         let plain = word.len() <= WORD_MOST
@@ -693,12 +700,10 @@ mod tests {
             let cut: Value = serde_json::from_slice(&cut).expect("the cut input is JSON");
             LISTS.map(|list| cut.get(list).cloned())
         };
-        let own = r#""background_tasks":[{"type":"shell","command":"make"},{"type":"cloud session","id":"7"},{"type":"/srv/shop"},{"type":7},{"id":"8"},"what was said"],"session_crons":[{"id":"1","prompt":"look again"},{"type":"daily"}]"#;
-        let work = json!([{ "type": "shell" }, { "type": "cloud session" }, {}, {}, {}, {}]);
-        assert_eq!(
-            kept("Stop", own),
-            [Some(work), Some(json!([{}, { "type": "daily" }]))]
-        );
+        let own = r#""background_tasks":[{"type":"shell","command":"make"},{"type":"cloud session","id":"7"},{"type":"/srv/shop"},{"type":"2027-01-02"},{"type":"работа"},{"type":7},{"id":"8"},"what was said"],"session_crons":[{"id":"1","prompt":"look again"},{"type":"daily"}]"#;
+        let work =
+            json!([{ "type": "shell" }, { "type": "cloud session" }, {}, {}, {}, {}, {}, {}]);
+        assert_eq!(kept("Stop", own), [Some(work), Some(json!([{}, {}]))]);
         let long = format!(
             r#""background_tasks":[{{"type":"{}"}}]"#,
             "a".repeat(WORD_MOST + 1)

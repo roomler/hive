@@ -3,6 +3,7 @@
 
 use std::sync::atomic::AtomicU8;
 
+use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
 use hive_core::event::session::Launched;
@@ -18,7 +19,7 @@ use crate::daemon::ids::read_ids;
 use crate::daemon::parts::Serve;
 use crate::daemon::placing::laid::{LAUNCHES, Looked, Looks, OtherFiles};
 use crate::daemon::placing::launch::ToPlace;
-use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving};
+use crate::daemon::served::{Command, Decided, Deciding, Reply, Serving, Through};
 
 /// Where the rules are stated.
 const RULES: &str = "the module doc of crates/hive/src/daemon/defined/tried.rs";
@@ -50,6 +51,63 @@ impl Looks for Left {
 #[derive(Default)]
 struct Launches(AtomicU8);
 
+/// The job of the launch `n` into the project, which places it and records it.
+fn launches_one(
+    n: u8,
+    project: ProjectId,
+    node: NodeId,
+) -> impl FnOnce(&mut dyn Deciding) -> Result<Decided, StoreError> + Send + 'static {
+    let at = Timestamp::from_unix_millis(FIRED).expect("a time");
+    let random = [0x40 + n; RANDOM_BYTES];
+    let asked = ToPlace {
+        project,
+        role: None,
+        tier: None,
+        node,
+        run: RunId::new(at, random),
+        opens: true,
+        cap: None,
+        knows: None,
+        agent: AgentId::new(at, random),
+        session: SessionId::new(at, random),
+    };
+    move |deciding| {
+        if let Err(no) = deciding.places(&asked)?.placed {
+            return Ok(Decided::Refused(says(&no.words)));
+        }
+        let launched = Event::new(EventFields {
+            id: EventId::new(at, random),
+            at,
+            node: asked.node,
+            source: Source::Hive,
+            run: Some(asked.run),
+            agent: Some(asked.agent),
+            session: Some(asked.session),
+            turn: None,
+            actor: None,
+            data: Data::SessionLaunched(Launched {
+                rotation: None,
+                carry: None,
+                continues: None,
+            }),
+        });
+        let launched = launched.expect("an event");
+        let text = serde_json::to_string(&launched).expect("its text");
+        match deciding.writer().append(vec![text])?.first() {
+            Some(Appended::New(at)) => Ok(Decided::Recorded {
+                event: launched.id,
+                at: *at,
+            }),
+            other => panic!("the text was not new: {other:?}"),
+        }
+    }
+}
+
+fn says(words: &str) -> Answer {
+    let refused = Problem::new(ErrorCode::CommandRefused, words);
+    server::problem(&refused, &[])
+}
+
 impl Serve for Launches {
     fn resources(&self) -> &'static [Resource] {
         &[Resource::Sessions]
@@ -58,65 +116,26 @@ impl Serve for Launches {
     fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
         let body: serde_json::Value = serde_json::from_slice(asking.body).expect("a body");
         let n = self.0.fetch_add(1, Ordering::SeqCst);
-        let at = Timestamp::from_unix_millis(FIRED).expect("a time");
-        let random = [0x40 + n; RANDOM_BYTES];
-        let asked = ToPlace {
-            project: serde_json::from_value(body["project"].clone()).expect("a project"),
-            role: None,
-            tier: None,
-            node: serving.state.installation.node,
-            run: RunId::new(at, random),
-            opens: true,
-            cap: None,
-            knows: None,
-            agent: AgentId::new(at, random),
-            session: SessionId::new(at, random),
-        };
-        let says = |words: &str| {
-            let refused = Problem::new(ErrorCode::CommandRefused, words);
-            server::problem(&refused, &[])
-        };
+        let project = serde_json::from_value(body["project"].clone()).expect("a project");
+        let job = launches_one(n, project, serving.state.installation.node);
         let conflict = says("the id is of another command");
-        let job = move |deciding: &mut dyn Deciding| {
-            if let Err(no) = deciding.places(&asked)?.placed {
-                return Ok(Decided::Refused(says(&no.words)));
-            }
-            let launched = Event::new(EventFields {
-                id: EventId::new(at, random),
-                at,
-                node: asked.node,
-                source: Source::Hive,
-                run: Some(asked.run),
-                agent: Some(asked.agent),
-                session: Some(asked.session),
-                turn: None,
-                actor: None,
-                data: Data::SessionLaunched(Launched {
-                    rotation: None,
-                    carry: None,
-                    continues: None,
-                }),
-            });
-            let launched = launched.expect("an event");
-            let text = serde_json::to_string(&launched).expect("its text");
-            match deciding.writer().append(vec![text])?.first() {
-                Some(Appended::New(at)) => Ok(Decided::Recorded {
-                    event: launched.id,
-                    at: *at,
-                }),
-                other => panic!("the text was not new: {other:?}"),
-            }
-        };
         Reply::Command(Command::deciding(job, conflict))
     }
 }
 
 /// The daemon has read nothing of the repository. A launch that names no folder is refused, and one that names the
 /// folder goes. By the time at which the person reads that, the daemon has the checkout: the next launch needs to
-/// name none. The writer of the log asks the disk for none of that, which the hub of the test holds. The next scan of
-/// the files gives the project to the views.
+/// name none. So it is where a part of the daemon launches (`served.rs`, A part that decides). The writer of the log
+/// asks the disk for none of that, which the hub of the test holds. The next scan of the files gives the project to
+/// the views.
 #[test]
 fn a_launch_into_a_new_checkout_is_known_to_the_daemon_from_then_on() {
+    for by_a_part in [false, true] {
+        is_known_from_then_on(by_a_part);
+    }
+}
+
+fn is_known_from_then_on(by_a_part: bool) {
     let over = OverHttp::started("http-new-checkout");
     let till = over.home.folder().join("till");
     for (file, text) in [
@@ -132,13 +151,14 @@ fn a_launch_into_a_new_checkout_is_known_to_the_daemon_from_then_on() {
     }
     let folder = Folder::new(till.display().to_string()).expect("a folder");
     let folder = Disk.resolve(&folder).resolved.expect("the folder stands");
-    let named = {
+    let (named, here) = {
         let mut hub = lock(&over.hub);
         hub.steers();
         hub.looked_at_by(Arc::new(Left(folder.clone())));
         hub.steered_by(Box::new(Launches::default()));
         let ids = read_ids(over.home.folder()).expect("the ids read");
-        folder.workspace(ids.expect("the home has ids").node)
+        let here = ids.expect("the home has ids").node;
+        (folder.workspace(here), here)
     };
     let launches = |n: u8, workspace: Option<WorkspaceId>| {
         let none = serde_json::Value::Null;
@@ -160,8 +180,22 @@ fn a_launch_into_a_new_checkout_is_known_to_the_daemon_from_then_on() {
     let refused = launches(1, None);
     assert!(refused.starts_with("HTTP/1.1 422"), "{RULES}: {refused}");
     assert!(!lists(), "the premise: {RULES}");
-    let launched = launches(2, Some(named));
-    assert!(launched.starts_with("HTTP/1.1 202"), "{RULES}: {launched}");
+    if by_a_part {
+        let mut body = LaunchBody::new(TILL.parse().expect("a project"), "go".to_owned());
+        body.workspace = Some(named);
+        let part = Through(Arc::clone(&over.hub));
+        let laid = part.reads_for_launch(&body).expect("the hub has a router");
+        let job = launches_one(9, body.project, here);
+        let decided = part.decide(Box::new(move |deciding| {
+            deciding.goes_by(laid);
+            job(deciding)
+        }));
+        let recorded = matches!(decided, Ok(Decided::Recorded { .. }));
+        assert!(recorded, "{RULES}: a part launches");
+    } else {
+        let launched = launches(2, Some(named));
+        assert!(launched.starts_with("HTTP/1.1 202"), "{RULES}: {launched}");
+    }
     let next = launches(3, None);
     assert!(next.starts_with("HTTP/1.1 202"), "{RULES}: {next}");
     let scans = || {

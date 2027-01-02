@@ -190,7 +190,7 @@
 //! the ask of its firing is outside, and [`LOOK_EVERY`] while the scheduler stands stopped, so
 //! that a store that keeps refusing is not asked again on every turn.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::num::NonZeroUsize;
@@ -334,8 +334,9 @@ use super::ruled::{
     self, Answers, AskedBefore, ByTheShim, Launches, LaunchesNow, NotReached, Ruled, Since, Unasked,
 };
 use super::served::{
-    self, Aside, Command, Decided, Deciding, Earlier, Flight, Found, Handing, Ledger, Members, On,
-    PartJob, Reading, Reply, Sent, Serving, Under, Underway, Viewing, Work, Working,
+    self, Aside, Command, Decided, Deciding, Earlier, Flight, Found, Handing, Job, Ledger, Members,
+    On, OverSeams, PartJob, Reading, Reply, Sees, Sent, Serving, Under, Underway, Viewing, Work,
+    Working,
 };
 use super::skips;
 #[cfg(test)]
@@ -1287,6 +1288,8 @@ enum Took {
     Read(Box<dyn Reading>, bool),
     /// The write of a part ([`Hub::write`]).
     Written,
+    /// What the job of a part decided ([`Hub::decide`]).
+    Decided(Decided),
     /// A batch of the scheduler, with what the store answered of each of its texts
     /// ([`Hub::look_on_the_clock`]).
     Timers(Vec<Appended>),
@@ -1566,6 +1569,7 @@ impl std::fmt::Debug for Took {
             Self::Shadow => "Shadow",
             Self::Command { .. } => "Command",
             Self::Written => "Written",
+            Self::Decided(_) => "Decided",
             Self::Read(..) => "Read",
             Self::Rules(_) => "Rules",
             Self::Steer(_) => "Steer",
@@ -1952,6 +1956,38 @@ fn not_taken(not: NotTaken) -> StoreError {
     }
 }
 
+/// The checkout of a launch that the daemon does not have yet (`defined/tried.rs`).
+#[derive(Clone)]
+struct OfALaunch {
+    /// What the files say with it, once the job recorded the launch.
+    tried: Arc<Mutex<Option<Arc<Tried>>>>,
+    checkouts: Option<Arc<dyn Checkouts>>,
+    diagnostics: Diagnostics,
+}
+
+impl OfALaunch {
+    /// The job `decided`, by the reading `laid` of its launch. One that is refused, and one that launched nothing,
+    /// leaves the files as they were.
+    fn is_of(&self, decided: &Decided, laid: Option<&Laid>) {
+        let recorded = matches!(decided, Decided::Recorded { .. });
+        *lock(&self.tried) = laid.and_then(Laid::tried).filter(|_| recorded).cloned();
+    }
+
+    /// The checkout counts from here on, before anybody reads that the launch stands. Where nobody knows whether the
+    /// log has the launch, the files stay as they were.
+    fn settles(&self, kept: bool) {
+        if let Some(tried) = lock(&self.tried).take()
+            && kept
+            && let Some(checkouts) = &self.checkouts
+            && let Err(not) = tried.is_taken_up(&**checkouts)
+        {
+            self.diagnostics.say(format!(
+                "hive daemon: the checkout of a launch is taken up once its session started, and not before: {not}"
+            ));
+        }
+    }
+}
+
 /// The writer of the store as the job of a command holds it, with the writer's own views, among
 /// them its copy of the inbox (`served.rs`, [`Deciding`]).
 struct Decides<'a, S> {
@@ -1964,11 +2000,21 @@ struct Decides<'a, S> {
     /// The clock and the source of randomness of the events of a placement.
     made: (&'a dyn Clock, &'a dyn Entropy),
     /// What was read of the disk for the launch.
-    laid: Option<&'a Laid>,
+    laid: Option<Arc<Laid>>,
     /// What raises an item of the inbox, where its setting is on.
     switched: Option<&'a Switched>,
     /// The last look of the command at the setting steer, right where it acts.
     last: &'a LastLook,
+    /// Whether the launch that the job asked a place for last has one.
+    is_placed: bool,
+}
+
+impl<S: Store> Decides<'_, S> {
+    /// The reading by which the job launches, or `None` where it has no place for a launch: what such a job records is
+    /// something else.
+    fn launches_by(&self) -> Option<&Laid> {
+        self.laid.as_deref().filter(|_| self.is_placed)
+    }
 }
 
 impl<S: Store> super::served::Writing for Decides<'_, S> {
@@ -2016,8 +2062,10 @@ impl<S: Store> Deciding for Decides<'_, S> {
         let mut viewed = lock(self.viewed);
         viewed.catch_up(&*self.on.writer, self.on.view)?;
         let views = (&viewed.tree, &viewed.told);
-        let became = spawned.launch(asked, self.rules, self.laid, views, self.made);
+        let laid = self.laid.as_deref();
+        let became = spawned.launch(asked, self.rules, laid, views, self.made);
         let mut became = became.map_err(StoreError::new)?;
+        self.is_placed = became.placed.is_ok();
         let Some(Switched { sanitizer, .. }) = self.switched else {
             return Ok(became);
         };
@@ -2037,7 +2085,11 @@ impl<S: Store> Deciding for Decides<'_, S> {
     }
 
     fn looked(&self) -> Option<&laid::Looked> {
-        self.laid?.files().ok()?.looked.as_deref()
+        self.laid.as_deref()?.files().ok()?.looked.as_deref()
+    }
+
+    fn goes_by(&mut self, laid: Arc<Laid>) {
+        self.laid = Some(laid);
     }
 }
 
@@ -4513,7 +4565,6 @@ where
     /// hub takes it and with no lock held (`placing/laid.rs`), at every level of the router. `None` for any other
     /// request, for one that is refused before a launch is placed, and in a hub that has no router.
     pub fn reads_launch(&self, asked: &Asked<'_>, body: &[u8]) -> Option<laid::Ahead> {
-        let placing = self.placing.as_ref()?;
         let passed = admit(&self.door, asked).ok()?;
         let Reached::Credential { route, .. } = passed.reach() else {
             return None;
@@ -4521,7 +4572,13 @@ where
         if route.id != laid::LAUNCHES.2 || self.steered.is_none() {
             return None;
         }
-        let launch: launch::LaunchBody = serde_json::from_slice(body).ok()?;
+        self.reads_for_launch(&serde_json::from_slice(body).ok()?)
+    }
+
+    /// What is to be read of the disk for the launch that `launch` asks for, as [`Self::reads_launch`] has it
+    /// read for the one of a request.
+    pub fn reads_for_launch(&self, launch: &launch::LaunchBody) -> Option<laid::Ahead> {
+        let placing = self.placing.as_ref()?;
         let here = self.installation.node;
         // The places of the other runs are for the budgets, which shadow does not ask.
         let others = self.asks_the_router().then(|| {
@@ -4844,17 +4901,7 @@ where
                         .and_then(|checkouts| checkouts.moves()),
                     inbox: Shown {
                         inbox: one_of(&followers),
-                        facts: StoreFacts {
-                            tree: projected.tree,
-                            activity: projected.activity,
-                            cost: projected.cost,
-                            limits: projected.limits,
-                            accounts: &self.world.accounts,
-                            online: Online {
-                                after_report: self.world.online_after,
-                                here: projected.here,
-                            },
-                        },
+                        facts: facts_of(&projected),
                         standing: &self.standing,
                         confirming: self.confirming.now(),
                         sanitizer: &self.sanitizer,
@@ -4920,8 +4967,8 @@ where
 
     /// The `Serve` that answers what `reached` reaches (`served.rs`), and its route: the one that names
     /// its resource, where the server of phase 1 does not serve that resource or a test handed it to a
-    /// `Serve`. A command of a session is answered by the part that holds the sessions, once it runs,
-    /// and the other routes of their resource stay the server's. A message of an agent needs the setting
+    /// `Serve`. A command of a session is answered by the part that holds the sessions, once it runs, as is a
+    /// resource that this part names, and the other routes of the sessions stay the server's. A message of an agent needs the setting
     /// steer as those commands do, and is none of them. `None` for any other route, and where
     /// no `Serve` names it that stands with the setting steer as it is.
     fn served_by(&self, reached: &Reached<'_>) -> Option<(&dyn Serve, &'static Route)> {
@@ -4940,6 +4987,7 @@ where
         }
         self.serves
             .iter()
+            .chain(&self.steered)
             .filter(|serve| serve.stands(self.door.steer))
             .find(|serve| serve.resources().contains(resource))
             .map(|serve| (serve.as_ref(), *route))
@@ -4985,6 +5033,7 @@ where
         let beside: Vec<Resource> = self
             .serves
             .iter()
+            .chain(&self.steered)
             .filter(|serve| serve.stands(self.door.steer))
             .flat_map(|serve| serve.resources().iter().copied())
             .collect();
@@ -5140,12 +5189,8 @@ where
         let rules = self.rules.clone();
         let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let (spawned, inbox) = (self.spawned(&through), self.inbox());
-        // The checkout of a launch that the daemon does not have yet, and whether this command recorded the launch.
-        let tried = laid.as_deref().and_then(Laid::tried).cloned();
-        let tried = tried.zip(self.checkouts.clone());
-        let recorded = Arc::new(AtomicBool::new(false));
-        let is_recorded = Arc::clone(&recorded);
-        let untaken = self.diagnostics.clone();
+        let checkout = self.checkout_of_a_launch();
+        let brings = checkout.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
@@ -5216,7 +5261,7 @@ where
                         }
                     }
                     let made: (&dyn Clock, &dyn Entropy) = (clock.as_ref(), entropy.as_ref());
-                    let decided = job(&mut Decides {
+                    let mut decides = Decides {
                         on: On {
                             writer,
                             view,
@@ -5226,10 +5271,12 @@ where
                         spawned: spawned.as_ref(),
                         rules: rules.as_deref(),
                         made,
-                        laid: laid.as_deref(),
+                        laid,
                         switched: inbox.as_ref(),
                         last: &last,
-                    });
+                        is_placed: false,
+                    };
+                    let decided = job(&mut decides);
                     // It came to the log after the turn off and was not let to it. The store takes back whatever
                     // the job did there, and nothing of it is left anywhere else.
                     if last.refused() {
@@ -5239,6 +5286,7 @@ where
                         return Err(StoreError::new(WentOff));
                     }
                     let decided = decided?;
+                    brings.is_of(&decided, decides.launches_by());
                     // What was held for a launch that a later check refused is given back.
                     if let (Decided::Refused(_), Some(spawned)) = (&decided, &spawned) {
                         spawned.refuses();
@@ -5248,10 +5296,6 @@ where
                     {
                         *began = Some(*event);
                     }
-                    is_recorded.store(
-                        matches!(decided, Decided::Recorded { .. }),
-                        Ordering::Release,
-                    );
                     if !refused_at_once {
                         lock(&ledger).keep(id, sent, (decided.clone(), says.clone()), at);
                         kept_by_this.store(true, Ordering::Release);
@@ -5283,22 +5327,21 @@ where
             if !kept && wrote.load(Ordering::Acquire) {
                 lock(&settled).forget(id, at);
             }
-            // The checkout of a launch counts from here on, before anybody reads that the launch stands. One that is refused, or
-            // of which nobody knows whether the log has it, leaves the files as they were.
-            if let Some((tried, checkouts)) = tried
-                && kept
-                && recorded.load(Ordering::Acquire)
-                && let Err(not) = tried.is_taken_up(&*checkouts)
-            {
-                untaken.say(format!(
-                    "hive daemon: the checkout of a launch is taken up once its session started, and not before: {not}"
-                ));
-            }
+            checkout.settles(kept);
         };
         // A command is answered `202` once what it decided is kept, so it waits for the sync.
         match self.hand_off_settled(job, settle, Durability::Synced) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
+        }
+    }
+
+    /// The checkout that the launch of a job may bring, for the job and for what settles it.
+    fn checkout_of_a_launch(&self) -> OfALaunch {
+        OfALaunch {
+            tried: Arc::default(),
+            checkouts: self.checkouts.clone(),
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -5338,6 +5381,109 @@ where
             })?;
             Ok(Took::Written)
         })
+    }
+
+    /// How many events of the log are lost that something waits for, as the installation says it.
+    pub fn unknown_events(&self) -> Option<NonZeroU32> {
+        self.standing.unknown_events()
+    }
+
+    /// Runs `look` with what the daemon shows now, as a route that reads is given it: with the rows of the folded
+    /// groups that were read before the call (`fold/ready.rs`).
+    ///
+    /// # Errors
+    ///
+    /// What is to be read before the next call, where `look` asked for other rows. What it was shown was not whole
+    /// then.
+    pub fn shows(&self, ready: Ready, look: &mut Sees<'_>) -> Result<(), Box<Wanted>> {
+        let mut call = Call::with(ready);
+        let at = self.clock.now();
+        let followers = self.projections();
+        let looking = looking_by(Some(&call), self.fold.as_ref());
+        let rows = rows_by(self.rows.as_ref(), &self.reader, looking.as_ref());
+        let beside = Beside::of(&followers, &self.routing, self.home.as_deref(), rows);
+        let here = self.installation.node;
+        let projected = Projected {
+            rows,
+            ..projected(&followers, &self.projects, &self.world, here, at, &beside)
+        };
+        look(&projected, &facts_of(&projected), one_of(&followers));
+        let asks = looking.map(RowsOfCall::missed).unwrap_or_default();
+        call.wants(self.fold.as_ref(), asks);
+        (call.wanted()).map_or(Ok(()), |wanted| Err(Box::new(wanted)))
+    }
+
+    /// Hands `job` of a part to the writer of the store as the job of a command (`served.rs`, A part that
+    /// decides): the wait for it, which [`Hub::decided`] takes back once it is kept. It decides nothing
+    /// where the person turned steer off before it acted (`steered.rs`, What a turn off waits for).
+    ///
+    /// # Errors
+    ///
+    /// Why the keeper took no job.
+    pub fn decide(&mut self, job: Job) -> Result<Waiting, NotWritten> {
+        let (viewed, through) = (Arc::clone(&self.viewed), self.through());
+        let (spawned, inbox) = (self.spawned(&through), self.inbox());
+        let (steer, last) = (self.door.steer, LastLook::of(Some(self.withdrawn.clone())));
+        let rules = self.rules.clone();
+        let (clock, entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let checkout = self.checkout_of_a_launch();
+        let brings = checkout.clone();
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            if !steer || last.finds_it_off() {
+                return Ok(Took::Decided(Decided::Refused(steer_went_off())));
+            }
+            let mut decides = Decides {
+                on: On {
+                    writer,
+                    view,
+                    through: &through,
+                },
+                viewed: &viewed,
+                spawned: spawned.as_ref(),
+                rules: rules.as_deref(),
+                made: (clock.as_ref(), entropy.as_ref()),
+                laid: None,
+                switched: inbox.as_ref(),
+                last: &last,
+                is_placed: false,
+            };
+            let decided = job(&mut decides);
+            // As of a command: the store takes back what the job did there, and nothing of it is left.
+            if last.refused() {
+                if let Some(spawned) = &spawned {
+                    spawned.refuses();
+                }
+                return Err(StoreError::new(WentOff));
+            }
+            let decided = decided?;
+            brings.is_of(&decided, decides.launches_by());
+            if let (Decided::Refused(_), Some(spawned)) = (&decided, &spawned) {
+                spawned.refuses();
+            }
+            Ok(Took::Decided(decided))
+        };
+        let settle = move |kept: bool| checkout.settles(kept);
+        self.hand_off_settled(job, settle, Durability::Synced)
+    }
+
+    /// Brings the projections up to the job of a part that decided, once it is kept, and gives what it
+    /// decided. It may have started a session, which a pass of shadow mode decides, as after a command.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    pub fn decided(&mut self, kept: Kept) -> Result<Decided, NotWritten> {
+        match self.follow_kept(kept) {
+            Ok(Took::Decided(decided)) => {
+                self.want_shadow();
+                Ok(decided)
+            }
+            Ok(_) => Err(NotWritten::Lost),
+            Err(NotWritten::Store(error)) if WentOff::is(&error) => {
+                Ok(Decided::Refused(steer_went_off()))
+            }
+            Err(not) => Err(not),
+        }
     }
 
     /// Brings the projections up to the write of a part, once its job is kept.
@@ -8326,6 +8472,13 @@ where
         });
     }
 
+    /// Has the asks of the jobs go to what `over` makes of their seams. A hub without a scheduler asks nothing.
+    pub fn jobs_ask(&mut self, over: &mut OverSeams<'_>) {
+        if let Some(scheduling) = &mut self.scheduling {
+            scheduling.seams = over(Arc::clone(&scheduling.seams));
+        }
+    }
+
     /// How long the tick of the scheduler waits before its next look: until the next timer is
     /// due, at least [`LEAST_WAIT`] and never more than [`LOOK_EVERY`], and [`LOOK_EVERY`] while
     /// the scheduler stands stopped (the module doc, The scheduler).
@@ -8842,7 +8995,9 @@ where
                 Decided::Refused(answer) => answer,
             },
             Took::Read(..) => refused(ErrorCode::Internal, "A step of a read answers no request."),
-            Took::Written => refused(ErrorCode::Internal, "A write of a part answers no request."),
+            Took::Written | Took::Decided(_) => {
+                refused(ErrorCode::Internal, "A write of a part answers no request.")
+            }
             Took::Timers(_) => refused(
                 ErrorCode::Internal,
                 "A batch of the scheduler answers no request.",
@@ -9352,6 +9507,21 @@ fn projected<'a>(
         here: Some(here),
         at,
         rows: None,
+    }
+}
+
+/// The facts of the projections that a route is given beside the views `projected`.
+fn facts_of<'a>(projected: &Projected<'a>) -> StoreFacts<'a> {
+    StoreFacts {
+        tree: projected.tree,
+        activity: projected.activity,
+        cost: projected.cost,
+        limits: projected.limits,
+        accounts: &projected.world.accounts,
+        online: Online {
+            after_report: projected.world.online_after,
+            here: projected.here,
+        },
     }
 }
 

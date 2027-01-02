@@ -62,7 +62,8 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use hive_api::contract::inbox::FallingFolder;
@@ -679,6 +680,40 @@ impl Ahead {
     }
 }
 
+/// What `ahead` reads, or what it has by the end of its wait, for a part that waits on a thread of its own. The
+/// read goes on by itself where that end comes first, as one for the socket does.
+pub fn read_here(ahead: Ahead) -> Arc<Laid> {
+    #[cfg(test)]
+    let hand = ahead.hand.clone();
+    let (Some(reading), within) = (ahead.reading, ahead.within) else {
+        return Arc::new(Laid::Late);
+    };
+    let (so_far, (ends, ended)) = (SoFar::default(), mpsc::channel());
+    let told = so_far.clone();
+    let reads = move || {
+        let _ = ends.send(reading.read(&told));
+    };
+    if thread::Builder::new().spawn(reads).is_err() {
+        return Arc::new(Laid::Late);
+    }
+    #[cfg(test)]
+    if hand.is_some() {
+        // No time ends a wait that a test ends by its hand.
+        return Arc::new(ended.recv().unwrap_or(Laid::Late));
+    }
+    Arc::new(by_its_end(ended.recv_timeout(within), &so_far))
+}
+
+/// What a wait for a reading gives by how it `ended`: a reading that is still under way gives what it has by then,
+/// and one that broke off nothing.
+fn by_its_end(ended: Result<Laid, mpsc::RecvTimeoutError>, so_far: &SoFar) -> Laid {
+    match ended {
+        Ok(laid) => laid,
+        Err(mpsc::RecvTimeoutError::Timeout) => so_far.taken(),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Laid::Late,
+    }
+}
+
 /// What the files of a place say.
 #[derive(Clone, Debug)]
 pub struct Said {
@@ -780,6 +815,23 @@ mod tests {
 
     /// Where the rules are stated.
     const RULES: &str = "the module doc of crates/hive/src/daemon/placing/laid.rs";
+
+    /// A part that waits is given what a reading has by the end of its wait, and never what one left that broke off.
+    #[test]
+    fn a_part_is_given_what_was_read_by_the_end_of_its_wait() {
+        let part = || Laid::Falls(Vec::new());
+        let holds = |laid: &Laid| matches!(laid, Laid::Falls(_));
+        let (late, gone) = (
+            mpsc::RecvTimeoutError::Timeout,
+            mpsc::RecvTimeoutError::Disconnected,
+        );
+        let so_far = SoFar::default();
+        assert!(matches!(by_its_end(Err(late), &so_far), Laid::Late));
+        assert!(holds(&by_its_end(Ok(part()), &so_far)));
+        so_far.keeps(part());
+        assert!(matches!(by_its_end(Err(gone), &so_far), Laid::Late));
+        assert!(holds(&by_its_end(Err(late), &so_far)));
+    }
 
     #[test]
     fn a_reading_past_the_most_that_are_under_way_is_not_begun() {
