@@ -91,6 +91,8 @@ use super::keeper::{HELPER, ONE_THREAD, ROLE};
 use super::spawn::{MISHEARD, MISHEARD_HELPER};
 use super::tree::{WAIT, gone_within, the_orphan};
 
+mod rotate;
+
 /// The version of the fake harness, which the declaration tests.
 const VERSION: &str = "2.1.347";
 
@@ -186,6 +188,21 @@ impl Memory {
         stores.commit();
         let reader = stores.written.reader();
         decided(&mut stores.written, reader, job)
+    }
+
+    /// Brings the telling `text` of an event that the log holds already, in whose place the store puts it. A job does
+    /// not bring one here ([`Stores::commit`]), so both stores take it.
+    fn takes_the_place(&self, text: &str) {
+        let mut stores = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        stores.commit();
+        let Stores {
+            written, committed, ..
+        } = &mut *stores;
+        for store in [written, committed] {
+            store
+                .append(vec![text.to_owned()])
+                .expect("the store takes it");
+        }
     }
 
     /// The kinds of the events that the jobs wrote, in their order.
@@ -553,6 +570,19 @@ fn placed_account() -> AccountRef {
     }
 }
 
+/// Where every session of the tests runs.
+fn placed_here() -> Placement {
+    Placement::new(PlacementFields::Observed {
+        harness: harness(),
+        node: NodeId::new(at(), [7; RANDOM_BYTES]),
+        workspace: WorkspaceId::new(at(), [4; RANDOM_BYTES]),
+        model: None,
+        effort: None,
+        account: Some(placed_account()),
+    })
+    .expect("a placement")
+}
+
 impl Placing for Placements {
     fn place(&self, _: &ToPlace, _: &mut dyn Deciding) -> io::Result<Placed> {
         Ok(Placed {
@@ -560,15 +590,7 @@ impl Placing for Placements {
             left: Left::Unheld,
             parent: self.0,
             step: None,
-            placement: Placement::new(PlacementFields::Observed {
-                harness: harness(),
-                node: NodeId::new(at(), [7; RANDOM_BYTES]),
-                workspace: WorkspaceId::new(at(), [4; RANDOM_BYTES]),
-                model: None,
-                effort: None,
-                account: Some(placed_account()),
-            })
-            .expect("a placement"),
+            placement: placed_here(),
         })
     }
 }
@@ -9574,8 +9596,8 @@ fn refused_as_ended(part: &Launched, session: SessionId) -> bool {
 }
 
 /// A prompt asked once a stop ended its session, while the session is still held for the lines of its
-/// stream, is refused. One that was checked before the end and recorded after it takes nothing away
-/// of the stop: it is said as not sent, and the session is let go.
+/// stream, is refused. So is one that was checked before the end and is recorded after it: it takes nothing away
+/// of the stop, and the session is let go.
 #[test]
 fn a_prompt_after_a_stop_that_ended_the_session_does_not_take_the_stop_away() {
     let home = Home::new("launched-part-after-end").expect("a folder");
@@ -9586,19 +9608,18 @@ fn a_prompt_after_a_stop_that_ended_the_session_does_not_take_the_stop_away() {
         "a prompt is refused: look at stopped in crates/hive/src/daemon/launched/part.rs",
         || refused_as_ended(&again, session),
     );
-    daemon
-        .memory
-        .run(|writing| prompt.record(writing))
-        .expect("the record is written");
+    let refused = daemon.memory.run(|writing| prompt.record(writing));
+    let Ok(Decided::Refused(refused)) = refused else {
+        panic!(
+            "a prompt is recorded that its session never takes: look at ends in crates/hive/src/daemon/launched/commands.rs"
+        );
+    };
+    assert!(String::from_utf8_lossy(&refused.body).contains("was stopped and has ended"));
     intake.open.store(true, Ordering::SeqCst);
     daemon.within("the session is let go", || {
         again.held().is_empty() && left_pending(&folder) == 0
     });
-    daemon.within("the prompt is said as not sent", || {
-        let said = daemon.diagnosed();
-        said.lines()
-            .any(|line| line.contains("the prompt ") && line.contains("is not sent: "))
-    });
+    assert_eq!(recorded(&daemon, "session.prompted"), 0);
     assert_eq!(
         intake.taken.by_one(session),
         stream_lines(&folder).len(),
@@ -10417,8 +10438,8 @@ fn standing_end(daemon: &Daemon, session: SessionId) -> Option<EndCause> {
     record.end.as_ref().map(|end| end.cause)
 }
 
-/// A prompt of the person that was checked before the harness is stopped, and is recorded after that, takes the
-/// stop back no more: it is not sent, which the daemon's log says, and the session ends `stopped`.
+/// A prompt of the person that was checked before the harness is stopped, and comes to its record after that, is refused,
+/// and a hook that comes late takes the stop back no more: the session ends `stopped`.
 #[test]
 fn a_prompt_that_comes_while_the_session_is_stopped_takes_no_stop_back() {
     let home = Home::new("launched-part-stop-late-prompt").expect("a folder");
@@ -10444,7 +10465,7 @@ fn a_prompt_that_comes_while_the_session_is_stopped_takes_no_stop_back() {
     let id = id_in(&folder);
     hook_after(&daemon, next.versions(), 2_000, &id, "SessionStart", start);
     let kept = daemon.memory.run(|writing| prompt.record(writing));
-    assert!(matches!(kept, Ok(Decided::Recorded { .. })));
+    assert!(matches!(kept, Ok(Decided::Refused(_))));
     halted.to.store(usize::MAX, Ordering::SeqCst);
     daemon.within("the part lets the session go", || next.held().is_empty());
     assert_eq!(
@@ -10453,9 +10474,6 @@ fn a_prompt_that_comes_while_the_session_is_stopped_takes_no_stop_back() {
         "{:?}: look at Worker::stop in crates/hive/src/daemon/launched/part.rs",
         ends(&daemon)
     );
-    daemon.within("the prompt is said as not sent", || {
-        daemon.diagnosed().contains("is not sent")
-    });
     assert!(!replayed(&folder, CARRY), "the prompt is sent");
 }
 

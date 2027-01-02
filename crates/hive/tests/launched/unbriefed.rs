@@ -12,10 +12,10 @@ use super::super::spawn::ask_heard;
 use super::*;
 
 /// A writer that hears what the person is told of such a launch, and refuses the first `refuses` of it.
-struct Hears {
-    memory: Arc<Memory>,
-    refuses: AtomicUsize,
-    told: Mutex<Vec<NotBriefed>>,
+pub(super) struct Hears {
+    pub(super) memory: Arc<Memory>,
+    pub(super) refuses: AtomicUsize,
+    pub(super) told: Mutex<Vec<NotBriefed>>,
 }
 
 impl Write for Hears {
@@ -44,14 +44,17 @@ impl Write for Hears {
     }
 }
 
-/// The launch of the session that runs in `folder`, kept again as a daemon leaves it that ends before it is done.
-fn left(daemon: &Daemon, folder: &Path) -> Launching {
-    let launch = of_kind(daemon, "session.launched").remove(0);
+/// The last launch, whose session runs in `folder`, kept again as a daemon leaves it that ends before it is done.
+pub(super) fn left(daemon: &Daemon, folder: &Path) -> Launching {
+    let mut launches = of_kind(daemon, "session.launched");
+    // A later generation begins no run.
+    let run_end = (launches.len() == 1).then(|| EventId::new(at(), [79; RANDOM_BYTES]));
+    let launch = launches.pop().expect("a launch");
     let name = folder.file_name().and_then(|name| name.to_str());
     let left = Launching {
         event: launch.id,
         end: EventId::new(at(), [78; RANDOM_BYTES]),
-        run_end: Some(EventId::new(at(), [79; RANDOM_BYTES])),
+        run_end,
         node: launch.node,
         session: launch.session.expect("a session"),
         run: launch.run.expect("a run"),
@@ -66,7 +69,7 @@ fn left(daemon: &Daemon, folder: &Path) -> Launching {
 /// Makes the session in `folder` one of a launch that was cut before its brief: its stream holds what stands before its
 /// first prompt, and a port in the place of its keeper says that the harness was given none, and hands every other ask on
 /// to that keeper.
-fn unprompted(folder: &Path) {
+pub(super) fn unprompted(folder: &Path) {
     unprompted_and(folder, |_| {});
 }
 

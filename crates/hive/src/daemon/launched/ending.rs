@@ -31,7 +31,7 @@
 //! | at which another one is, and then Hive's process gives a sign | that of the other one. Of several the one that came first counts as the one that stayed |
 //! | at which another one is, and no sign comes | nobody can say. Where the session goes on all the same, it goes on in the other one |
 //! | before the first hook of a process with which Hive went on | that of an earlier process, whose loss was written late |
-//! | the stop of the person | that of the process of Hive, until that gives a sign |
+//! | a stop: that of the person, or that of a session whose agent goes on in the next one | that of the process of Hive, until that gives a sign |
 //!
 //! **A sign of Hive's process** is an event of its stream, as of a request, a tool or an answer that it took, a prompt that
 //! Hive gave it, or the word of Hive that it runs on (`session.resumed`). That word stands behind a start and not behind
@@ -41,7 +41,8 @@
 //! **Where such an end would say nothing**, none is written: Hive said behind the start of the other one that its own
 //! process runs on, which takes back each end of before. The session goes on then until that other one ends.
 //!
-//! **The stop of the person is none of these ends.** It is their word on the session, and stands at its own time.
+//! **A stop is none of these ends.** It is a word on the session, by the person or for the next session of its agent, and
+//! stands at its own time.
 //!
 //! # Where it can be wrong
 //!
@@ -62,9 +63,10 @@ use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use hive_core::event::{Data, Event, EventId, Source};
-use hive_core::spine::EndCause;
 use hive_core::time::{Duration, Timestamp};
 use hive_store::projections::tree::last::{Last, Mark};
+
+use super::part::is_a_command;
 
 /// What became of a process of Hive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,9 +83,9 @@ pub(super) enum Own {
 pub(super) struct Processes {
     last: Last,
     marks: BTreeSet<(Timestamp, Mark, EventId)>,
-    /// The stops of the person among the ends.
+    /// The stops among the ends, by the person or for the next session of the agent.
     stops: BTreeSet<EventId>,
-    /// The ends that Hive wrote and no person meant.
+    /// The ends that Hive wrote and that are no stop.
     found: BTreeSet<EventId>,
     /// When the process of Hive gave a sign, but for the word of Hive that it runs on.
     signs: BTreeSet<Timestamp>,
@@ -108,8 +110,8 @@ enum Hives {
 enum By {
     /// That of a process, or of whoever saw one go.
     Whoever,
-    /// The stop of the person.
-    ThePerson,
+    /// A stop, by the person or for the next session of the agent.
+    Stop,
     /// The one that [`Processes::end`] gave, at the start of another process.
     ThisRule,
 }
@@ -148,7 +150,7 @@ impl Walk {
             Mark::Taken => self.others.push(at),
             Mark::End => {
                 let is_early = std::mem::take(&mut self.is_awaited);
-                if of == By::ThePerson || is_early {
+                if of == By::Stop || is_early {
                     self.hives = Hives::Over;
                     self.is_early |= is_early;
                 } else if of == By::ThisRule {
@@ -195,10 +197,7 @@ impl Processes {
         if is_a_sign {
             self.signs.insert(event.at);
         }
-        let is_a_stop = matches!(
-            &event.data,
-            Data::SessionEnded(end) if end.cause == EndCause::Stopped {}
-        );
+        let is_a_stop = matches!(&event.data, Data::SessionEnded(end) if is_a_command(end.cause));
         if let Some(mark) = Mark::of(event) {
             self.take((event.at, mark, event.id));
             if is_a_stop {
@@ -261,7 +260,7 @@ impl Processes {
                 of_that_time.any(|(start, mark, _)| start == at && *mark == Mark::Taken)
             };
             let of = if self.stops.contains(id) {
-                By::ThePerson
+                By::Stop
             } else if self.found.contains(id) && is_at_a_start() {
                 By::ThisRule
             } else {
@@ -284,10 +283,12 @@ impl Processes {
 
 #[cfg(test)]
 mod tests {
+    use hive_core::actor::Actor;
     use hive_core::body::BodyRef;
     use hive_core::event::EventFields;
-    use hive_core::event::session::Prompted;
-    use hive_core::id::{AgentId, NodeId, RANDOM_BYTES, RunId, SessionId};
+    use hive_core::event::session::{Ended, Prompted};
+    use hive_core::id::{AgentId, NodeId, PersonId, RANDOM_BYTES, RunId, SessionId};
+    use hive_core::spine::EndCause;
     use proptest::prelude::*;
 
     use super::*;
@@ -620,6 +621,41 @@ mod tests {
         };
         assert!(said(Source::Hive) && said(Source::LaunchStream));
         assert!(!said(Source::Hook) && !said(Source::TranscriptImport));
+    }
+
+    /// The end of a session whose agent goes on in the next one is a stop as that of the person is. Where it was not
+    /// carried out, a terminal that is open beside the process of Hive is there still, so the session goes on in it, and it is
+    /// no end that Hive placed at the start of one that came at its time.
+    #[test]
+    fn the_end_for_a_next_session_is_a_stop() {
+        for cause in [EndCause::Stopped {}, EndCause::Rotated {}] {
+            for (came, end) in [(10, None), (20, Some(50))] {
+                let fields = EventFields {
+                    id: event(3),
+                    at: at(20),
+                    node: NodeId::new(at(0), [7; RANDOM_BYTES]),
+                    source: Source::Hive,
+                    run: Some(RunId::new(at(0), [1; RANDOM_BYTES])),
+                    agent: Some(AgentId::new(at(0), [2; RANDOM_BYTES])),
+                    session: Some(SessionId::new(at(0), [3; RANDOM_BYTES])),
+                    turn: None,
+                    actor: Some(Actor::Person {
+                        person: PersonId::new(at(0), [4; RANDOM_BYTES]),
+                    }),
+                    data: Data::SessionEnded(Ended {
+                        cause,
+                        harness_id: None,
+                    }),
+                };
+                let mut log = Processes::default();
+                log.take((at(0), Mark::Launched, event(1)));
+                log.take((at(came), Mark::Taken, event(2)));
+                log.takes(&Event::new(fields).expect("an event"));
+                log.take((at(30), Mark::RanOn, event(4)));
+                let stands = log.end(Own::Ran(at(50)), event(5));
+                assert_eq!(stands, end.map(at), "{cause:?}, a terminal at {came}");
+            }
+        }
     }
 
     /// A drawn life takes each of these seldom, and some of them never, as where a hook is lost. `End` is told, and `Found`

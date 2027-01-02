@@ -11,9 +11,9 @@ use super::*;
 
 /// A writer that keeps what the part says of the stops that it could not carry out, and takes the end of a session that
 /// runs back as the hub does.
-struct Told {
+pub(super) struct Told {
     memory: Arc<Memory>,
-    of: Mutex<Vec<NotStopped>>,
+    pub(super) of: Mutex<Vec<NotStopped>>,
     over: Mutex<Vec<EventId>>,
     /// What the part said of the interrupts that did not arrive, and those that it said arrived.
     interrupts: Mutex<Vec<(EventId, Became)>>,
@@ -27,13 +27,13 @@ struct Told {
     /// Whether a job of the thread that does the commands of a session waits, while the others go on.
     holds: AtomicBool,
     /// Whether the writer takes no job of that thread.
-    loses: AtomicBool,
+    pub(super) loses: AtomicBool,
     /// How many milliseconds after now the resume stands, as where the clock was set back since.
     ahead: AtomicU64,
 }
 
 impl Told {
-    fn before(memory: &Arc<Memory>, waits: bool) -> Arc<Self> {
+    pub(super) fn before(memory: &Arc<Memory>, waits: bool) -> Arc<Self> {
         Arc::new(Self {
             memory: Arc::clone(memory),
             of: Mutex::default(),

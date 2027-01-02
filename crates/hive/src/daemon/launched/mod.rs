@@ -39,7 +39,7 @@ pub mod seeking;
 pub mod spawn;
 pub mod start;
 pub mod tree;
-mod unstarted;
+pub(crate) mod unstarted;
 
 /// Where a text in JSON does not read, as words: its line and its column. The error's own words can
 /// quote a value of the text, as a prompt, a token or a variable, and what is said of it stands in

@@ -161,7 +161,7 @@ impl Told {
 /// Whether a hook of the session `session` of the harness `harness`, which that names `harness_id`, lies in the spool of
 /// `home`, or waits there for its folder ([`Unstarted::waits`]). `between` runs between the two looks: a test has a hook
 /// move there.
-pub(super) fn waits_in(
+pub(crate) fn waits_in(
     home: &Path,
     harness: &str,
     session: SessionId,
