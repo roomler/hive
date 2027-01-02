@@ -9,6 +9,8 @@
 //! - somebody stopped the turn, as one who sits at the session and did not expect the question. Their
 //!   session does not end under them a moment later;
 //! - the turn failed, as at a limit. The next look at the idle session decides again;
+//! - the daemon started again before it knew that the agent took the question up, and the session rests: no answer is
+//!   heard then, and the next look decides again;
 //! - the time was up and the turn still runs, with a tool or behind a limit that the harness waits for;
 //! - somebody stopped or closed the session, which is a word of its own.
 //!
@@ -55,6 +57,9 @@ pub enum Heard {
     Words(Words),
     /// The turn failed, and nothing runs.
     Failed,
+    /// The daemon started again before it knew that the agent took the question up, and nothing runs. So nobody can say
+    /// which turn answered.
+    Unheard,
     /// Somebody stopped the turn, and nothing runs.
     Interrupted,
     /// The time was up, and the turn still runs.
@@ -71,6 +76,7 @@ impl fmt::Debug for Heard {
         match self {
             Self::Words(words) => write!(f, "Words({} bytes)", words.as_str().len()),
             Self::Failed => f.write_str("Failed"),
+            Self::Unheard => f.write_str("Unheard"),
             Self::Interrupted => f.write_str("Interrupted"),
             Self::Runs => f.write_str("Runs"),
             Self::Ended(cause) => write!(f, "Ended({cause:?})"),
@@ -99,6 +105,8 @@ pub enum LetGo {
     Runs,
     /// Its turn failed.
     Failed,
+    /// The daemon started again, and hears no answer.
+    Unheard,
     /// Somebody stopped its turn.
     Interrupted,
     /// Somebody ended it.
@@ -116,6 +124,9 @@ impl fmt::Display for LetGo {
             }
             Self::Failed => {
                 "the turn in which the agent was asked for its handoff failed, so its session goes on"
+            }
+            Self::Unheard => {
+                "the daemon started again while the agent was asked for its handoff and cannot tell its answer, so its session goes on"
             }
             Self::Interrupted => {
                 "somebody stopped the turn in which the agent was asked for its handoff, so its session goes on"
@@ -158,9 +169,14 @@ pub fn settle(
 ) -> Result<Document, LetGo> {
     let written = match heard {
         Heard::Words(words) => written(words.as_str()),
-        Heard::Failed | Heard::Interrupted | Heard::Runs if wanted == For::Person => None,
+        Heard::Failed | Heard::Unheard | Heard::Interrupted | Heard::Runs
+            if wanted == For::Person =>
+        {
+            None
+        }
         Heard::Ended(cause) if cause.is_loss() => None,
         Heard::Failed => return Err(LetGo::Failed),
+        Heard::Unheard => return Err(LetGo::Unheard),
         Heard::Interrupted => return Err(LetGo::Interrupted),
         Heard::Runs => return Err(LetGo::Runs),
         Heard::Ended(_) => return Err(LetGo::Ended),

@@ -168,6 +168,7 @@ fn a_rotation_that_would_end_something_that_works_is_let_go() {
         for (heard, why) in [
             (Heard::Runs, LetGo::Runs),
             (Heard::Failed, LetGo::Failed),
+            (Heard::Unheard, LetGo::Unheard),
             (Heard::Interrupted, LetGo::Interrupted),
         ] {
             let (runs, built) = settled(wanted, &heard);
@@ -183,6 +184,7 @@ fn a_rotation_that_would_end_something_that_works_is_let_go() {
         LetGo::Prompted,
         LetGo::Runs,
         LetGo::Failed,
+        LetGo::Unheard,
         LetGo::Interrupted,
         LetGo::Ended,
         LetGo::NoHandoff,

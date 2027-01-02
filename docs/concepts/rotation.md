@@ -85,7 +85,9 @@ What that word leaves out the log has to say, or the session is left alone:
 
 **What nobody sees** is a program that a command left behind by itself, as a server that a shell started. It is in no count of the harness, and it ends with the session. So Hive asks the keeper of the session's processes for it before policy ends the session. The handoff of an idle session ends nothing, so it is asked for all the same.
 
-**By hand** a person rotates with a pack at any time, and it ends what runs. By any other way they are refused where something is known to run, or where the log has a second process on the session, and the refusal says what it is. Where nobody can say it, the word of the person is enough.
+**By hand** a person rotates with a pack at any time, and it ends what runs, but for a session that somebody took up in a terminal beside the process of Hive: Hive ends no process that it did not start, and that terminal would work on beside the next session. By any other way they are refused where something is known to run, or where the log has a second process on the session, and the refusal says what it is. Where nobody can say it, the word of the person is enough.
+
+**A rotation by hand can be let go after its command was answered**, since the answer comes as soon as the agent is asked for its handoff. Somebody prompted the session meanwhile, its budget is used up, the vault cannot say what it guards, or the log holds another number of events that are not known than the one that the person was shown as they said yes: that number is looked at once more right before the session is ended. Then the session goes on, and what the agent wrote is kept. The person has an item in the [inbox](needs-you.md) that says why and gives their words for the new session back, to send again or to drop. Where the words hold something that Hive may not store and cannot mask, the item names the file in Hive's home that keeps them. Once the session is asked to stop, the rotation goes on.
 
 ## One handoff format
 
