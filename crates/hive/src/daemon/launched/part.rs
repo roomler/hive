@@ -107,7 +107,9 @@
 //!   launch, so a stop tried again reaches the session that it was given for and no other. Where the
 //!   person prompts the session after a stop that has not ended it, the prompt wins: the kept stop
 //!   is taken away before the prompt is sent, and that is said, so that no start of the part ends a
-//!   session that the person used since. A prompt of any other actor, as of a rule or an agent, takes
+//!   session that the person used since. Where steer goes off before that prompt went out, also over a restart, the
+//!   prompt is given up, and the stop is given back and done. So until the prompt is over, the file of the stop says that
+//!   it was taken back ([`Pending::TakenBack`]). A prompt of any other actor, as of a rule or an agent, takes
 //!   no stop away: it is said as not sent. Once a stop ended the session, a prompt is refused, also
 //!   while the session is still held for its stream.
 //! - An interrupt is tried once. Where a command before it waits, it goes ahead of it, since a late
@@ -343,13 +345,20 @@ pub enum Pending {
         /// The event that records it.
         event: EventId,
     },
+    /// A stop that the next prompt of the person took back, until that prompt is over. Nothing does it. Where steer off
+    /// keeps the prompt from the session, it is a stop again. However else the prompt ends, the file goes, and before
+    /// that of the prompt, so that none stays without its prompt.
+    TakenBack {
+        /// The event that records the stop.
+        event: EventId,
+    },
 }
 
 impl Pending {
     /// The event that records the command.
     pub fn event(&self) -> EventId {
         match self {
-            Self::Prompt { event, .. } | Self::Stop { event } => *event,
+            Self::Prompt { event, .. } | Self::Stop { event } | Self::TakenBack { event } => *event,
         }
     }
 }
@@ -2180,6 +2189,18 @@ pub(super) fn keep_pending(folder: &Path, pending: &Pending) -> io::Result<PathB
     crate::daemon::home::write_own_file(folder, &name, &bytes)
 }
 
+/// Puts `pending` in the place of what the file `path` of a kept command holds.
+fn rewritten(path: &Path, pending: &Pending) -> io::Result<()> {
+    let (Some(folder), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    };
+    let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
+    crate::daemon::home::write_own_file(folder, name, &bytes).map(|_| ())
+}
+
 /// Keeps the interrupt that `event` records in the session's `folder` ([`INTERRUPTS`]), before its record is written, and
 /// gives the path of its file.
 pub(super) fn keep_interrupt(folder: &Path, event: EventId) -> io::Result<PathBuf> {
@@ -2314,7 +2335,7 @@ fn stop_meant(folder: &Path) -> Option<EventId> {
         .fold(None, |meant, pending| match pending {
             Pending::Stop { event } => Some(event),
             Pending::Prompt { person: true, .. } => None,
-            Pending::Prompt { .. } => meant,
+            Pending::Prompt { .. } | Pending::TakenBack { .. } => meant,
         })
 }
 
@@ -2350,14 +2371,41 @@ fn places_of(entries: impl IntoIterator<Item = fs::DirEntry>) -> Vec<(u64, PathB
 }
 
 /// Whether a prompt is kept in `folder` ([`PENDING`]) that its session is still to be given. One that does not read may
-/// be one, and so may any in a folder that does not list.
+/// be one, and so may any in a folder that does not list. A stop is none, nor is one that was taken back.
 fn keeps_a_prompt(folder: &Path) -> bool {
     let listed = fs::read_dir(folder.join(PENDING));
     match listed.and_then(Iterator::collect::<io::Result<Vec<_>>>) {
-        Ok(entries) => (places_of(entries).iter())
-            .any(|(_, path)| !matches!(pending_at(path), Ok(Pending::Stop { .. }))),
+        Ok(entries) => (places_of(entries).iter()).any(|(_, path)| {
+            let kept = pending_at(path);
+            !matches!(kept, Ok(Pending::Stop { .. } | Pending::TakenBack { .. }))
+        }),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
+}
+
+/// The stops that are kept before the prompt of a person in the file `prompt`, each with its file, in their order, as they
+/// are kept: one that the prompt took back ([`Pending::TakenBack`]), or a [`Pending::Stop`] that it goes ahead of and
+/// did not come to yet. The prompts of a session are over one after the other, so none is of an earlier one. A file that
+/// does not read as a command is none.
+///
+/// # Errors
+///
+/// Where the system does not give a file now.
+fn stops_before(prompt: &Path) -> io::Result<Vec<(PathBuf, Pending)>> {
+    let places = prompt.parent().map_or_else(Vec::new, places_in);
+    let mut stops = Vec::new();
+    for (_, path) in places.into_iter().take_while(|(_, path)| path != prompt) {
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            read => read?,
+        };
+        if let Ok(stop @ (Pending::Stop { .. } | Pending::TakenBack { .. })) =
+            serde_json::from_slice(&bytes)
+        {
+            stops.push((path, stop));
+        }
+    }
+    Ok(stops)
 }
 
 /// The command kept in the file `path`.
@@ -2395,6 +2443,8 @@ fn pending_in(folder: &Path, session: SessionId, diagnostics: &Diagnostics) -> V
                 ..
             } => What::Prompt(session, text, prompt, person),
             Pending::Stop { .. } => What::Stop(session),
+            // Its prompt says what becomes of it.
+            Pending::TakenBack { .. } => continue,
         };
         acts.push(Act {
             record: Recorded { event },
@@ -2436,7 +2486,7 @@ fn let_go_with(sessions: &Path, diagnostics: &Diagnostics) {
                     "launched: the prompt {prompt} kept in {} is not sent: its session is no longer held",
                     folder.display()
                 )),
-                Some(Pending::Stop { .. }) => {}
+                Some(Pending::Stop { .. } | Pending::TakenBack { .. }) => {}
                 // One that does not read is left, as in the folder of a session that is held.
                 None => continue,
             }
@@ -3518,6 +3568,8 @@ enum Tried {
     Done,
     /// It is not done, and never will be, for the reason that these words say.
     GivenUp(String),
+    /// The same of a prompt, since steer went off before it went out: a stop that it took back is done then.
+    Withheld(String),
     /// Nothing answered, as these words say: it is tried again, up to a bound.
     Unanswered(String),
     /// It goes on, and is looked at again after a pause of at most this many milliseconds.
@@ -3677,7 +3729,7 @@ impl Worker {
         let tried = match &act.what {
             // Asked first, so that a prompt that may not go takes no stop away.
             What::Prompt(_, _, prompt, _) if !self.shared.lets_command() => {
-                Tried::GivenUp(format!(
+                Tried::Withheld(format!(
                     "launched: the prompt {prompt} of the session {session} is not sent{}: the daemon lets no prompt into a session now",
                     if queue.since.is_some() { " again" } else { "" }
                 ))
@@ -3751,6 +3803,36 @@ impl Worker {
                     self.diagnostics.say(words);
                 }
                 self.lets_go(session, &act);
+                self.unkept(&act);
+                queue.next(now);
+            }
+            Tried::Withheld(words) => {
+                // One that the session took at an earlier try was used by the person since.
+                if !sent_before(&act) {
+                    if self.is_new(session, &act, &words) {
+                        self.diagnostics.say(words);
+                    }
+                    let (stops, are_kept) = match self.stops_given_back(session, &act) {
+                        Ok(given_back) => given_back,
+                        Err(error) => {
+                            queue.acts.push_front(act);
+                            self.say_once(
+                                queue,
+                                format!(
+                                    "launched: whether a stop of the session {session} was taken back by the prompt that is not sent is not known yet: {error}; it is looked at again"
+                                ),
+                            );
+                            return queue.again.after(counted.now(), AGAIN_LONGEST);
+                        }
+                    };
+                    if !are_kept {
+                        // Its file stays, so that the next start gives the stop back where this part does not do it.
+                        act.pending = None;
+                    }
+                    for stop in stops.into_iter().rev() {
+                        queue.acts.push_front(stop);
+                    }
+                }
                 self.unkept(&act);
                 queue.next(now);
             }
@@ -3958,7 +4040,8 @@ impl Worker {
 
     /// Takes away each stop of the session `session` that is kept from before the prompt `act`, as
     /// one left at its bound is, so that no start of the part ends a session that the person used
-    /// since, and says so. Where no `person` asked for the prompt it takes none away, and gives false
+    /// since, and says so. Until the prompt is over its file tells of it, and steer off gives it back
+    /// ([`Worker::stops_given_back`]). Where no `person` asked for the prompt it takes none away, and gives false
     /// where there is one.
     fn stops_given_up(&self, session: SessionId, act: &Act, person: bool) -> io::Result<bool> {
         let Some((pending, folder)) = act
@@ -3973,9 +4056,9 @@ impl Worker {
             .map(|(_, path)| path)
             .take_while(|path| path != pending);
         for path in before {
-            if !matches!(pending_at(&path), Ok(Pending::Stop { .. })) {
+            let Ok(Pending::Stop { event }) = pending_at(&path) else {
                 continue;
-            }
+            };
             if !person {
                 return Ok(false);
             }
@@ -3984,14 +4067,49 @@ impl Worker {
                 let over = (self.writer).stop_over(session, holding.kept.agent, act.record.event);
                 over.map_err(|error| io::Error::other(error.to_string()))?;
             }
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => self.diagnostics.say(format!(
-                    "launched: the stop of the session {session} is given up: the person prompted the session after it"
-                )),
-            }
+            rewritten(&path, &Pending::TakenBack { event })?;
+            self.diagnostics.say(format!(
+                "launched: the stop of the session {session} is given up: the person prompted the session after it"
+            ));
         }
         Ok(true)
+    }
+
+    /// Gives back the stops of the session `session` that the prompt `act` of a person went ahead of, in their order, since
+    /// steer off keeps that prompt from the session: a stop makes things safer, and is not lost to what turns steer off. It
+    /// says as well whether each is kept as a stop. One that is not is done all the same.
+    ///
+    /// # Errors
+    ///
+    /// Where the system does not say now whether there is one.
+    fn stops_given_back(&self, session: SessionId, act: &Act) -> io::Result<(Vec<Act>, bool)> {
+        let (mut stops, mut are_kept) = (Vec::new(), true);
+        // The prompt of any other actor goes ahead of no stop.
+        let prompt = act
+            .pending
+            .as_deref()
+            .filter(|_| matches!(act.what, What::Prompt(.., true)));
+        for (path, stop) in prompt.map(stops_before).transpose()?.unwrap_or_default() {
+            let event = stop.event();
+            let kept = match stop {
+                Pending::TakenBack { .. } => rewritten(&path, &Pending::Stop { event }),
+                _ => Ok(()),
+            };
+            are_kept &= kept.is_ok();
+            let but = kept.map_or_else(
+                |error| format!(", though it is not kept for a next start: {error}"),
+                |()| String::new(),
+            );
+            self.diagnostics.say(format!(
+                "launched: the stop of the session {session} is done after all, since the prompt after it is not sent{but}"
+            ));
+            stops.push(Act {
+                record: Recorded { event },
+                what: What::Stop(session),
+                pending: Some(path),
+            });
+        }
+        Ok((stops, are_kept))
     }
 
     /// Records that the launch of the session `session`, kept as `act` says, did not begin: by the end
@@ -4293,16 +4411,31 @@ impl Worker {
         said.insert(words.to_owned())
     }
 
-    /// Removes the file in which `act` was kept, where it was. A launch is under way no more then: its harness is
-    /// recorded, or the log holds that it did not begin.
+    /// Removes the file in which `act` was kept, where it was, and before that of a prompt of the person those of the
+    /// stops that it took back. A launch is under way no more then: its harness is recorded, or the log holds that it did
+    /// not begin.
     fn unkept(&self, act: &Act) {
         if let What::Launch(..) | What::NotBegun(_) | What::Cut(_) = act.what {
             self.shared.beginning().remove(&act.what.session());
         }
-        if let Some(pending) = &act.pending
-            && let Err(error) = fs::remove_file(pending)
-            && error.kind() != io::ErrorKind::NotFound
-        {
+        let Some(pending) = &act.pending else {
+            return;
+        };
+        let back = match act.what {
+            What::Prompt(.., true) => stops_before(pending),
+            _ => Ok(Vec::new()),
+        };
+        let removed = back.and_then(|stops| {
+            let is_back = |stop: &Pending| matches!(stop, Pending::TakenBack { .. });
+            let back = stops.iter().filter(|(_, stop)| is_back(stop));
+            back.map(|(path, _)| path)
+                .chain([pending])
+                .try_for_each(|path| match fs::remove_file(path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    removed => removed,
+                })
+        });
+        if let Err(error) = removed {
             self.diagnostics.say(format!(
                 "launched: a command done is still kept in {} ({error}), and the next start does it again",
                 pending.display()
@@ -4537,9 +4670,9 @@ impl Worker {
         let lets = (self.shared.lets.get()).filter(|_| !matches!(steer, Steer::Interrupt));
         match by_steer(lets, session, || self.control.steer(&reach, steer, tested)) {
             Ok(()) => Tried::Done,
-            Err(error) if met_by(&error).is_some_and(NotLet::is) => {
-                not_sent("the daemon lets no prompt into a session now")
-            }
+            Err(error) if met_by(&error).is_some_and(NotLet::is) => Tried::Withheld(format!(
+                "launched: the {what} of the session {session} is not sent: the daemon lets no prompt into a session now"
+            )),
             Err(ControlError::Gone) if absent(&holding.folder.join(REACH)) => {
                 not_sent("the session no longer runs")
             }

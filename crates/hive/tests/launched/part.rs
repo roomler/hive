@@ -6260,7 +6260,9 @@ fn a_stop_reads_the_stream_that_its_follower_gave_up() {
 fn prompt_in(path: &Path) -> ExternalId {
     match serde_json::from_slice(&std::fs::read(path).expect("the file")).expect("it reads") {
         Pending::Prompt { prompt, .. } => prompt,
-        Pending::Stop { .. } => panic!("a stop in the place of a prompt"),
+        Pending::Stop { .. } | Pending::TakenBack { .. } => {
+            panic!("a stop in the place of a prompt")
+        }
     }
 }
 
