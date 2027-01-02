@@ -1,6 +1,6 @@
 //! What the daemon knows of the person's accounts at one time, as the order of `hive-router` asks
-//! for it ([`Known`]): the accounts file, the limits as they were read, and the questions that were
-//! put to the person.
+//! for it ([`Known`]): the accounts file, the limits as they were read, the person's skips, and the
+//! questions that were put to the person.
 //!
 //! It is read from memory under the lock of the hub and reads no file, no clock and no login. An
 //! account is known by its place in the person's file alone, and its limits by what a harness said of
@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 use std::rc::Rc;
 
+use hive_api::contract::views::AccountState;
+use hive_api::server::read::Ordered;
 use hive_core::account::{Account, AccountKind, LimitReading, LimitWindow, Share};
 use hive_core::event::EventId;
 use hive_core::id::AccountId;
@@ -20,10 +22,13 @@ use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::item::{Entry, Given, State};
 use hive_orch::inbox::record::Inbox;
 use hive_registry::kinds::accounts::{BetweenSubscriptions, Using, WhenAllUsed};
-use hive_router::accounts::{self, Answer, Asked, Candidate, Order, Skip};
+use hive_router::accounts::{self, Answer, Asked, Candidate, Order, Question, Skip, Use, uses};
 use hive_store::projections::cost::Point;
 use hive_store::projections::limits::burn::{self, Sample};
 use hive_store::projections::limits::{self, Limits, Reading};
+
+use super::last::Lasts;
+use super::skips::Skips;
 
 /// The milliseconds by which a harness may move the reset of a window within one period, five minutes. A
 /// period that outlasts by no more than that the reset that an item named is the one the item asked about.
@@ -63,6 +68,7 @@ pub struct Look<'a> {
     using: &'a Using,
     listed: limits::Known<'a>,
     read: &'a Limits,
+    skips: &'a Skips,
     seen: OnceCell<limits::Seen<'a>>,
     windows: RefCell<BTreeMap<AccountId, Rc<[LimitReading]>>>,
     readings: RefCell<BTreeMap<(AccountId, LimitWindow), Readings>>,
@@ -79,18 +85,21 @@ pub struct ReadsOfLook {
 }
 
 impl<'a> Look<'a> {
-    /// A look at `now` at what `read` holds of the accounts that `listed` names, in the person's order.
+    /// A look at `now` at what `read` holds of the accounts that `listed` names, in the person's order, with
+    /// the person's skips.
     pub fn new(
         now: Timestamp,
         using: &'a Using,
         listed: limits::Known<'a>,
         read: &'a Limits,
+        skips: &'a Skips,
     ) -> Self {
         Self {
             now,
             using,
             listed,
             read,
+            skips,
             seen: OnceCell::new(),
             windows: RefCell::default(),
             readings: RefCell::default(),
@@ -237,34 +246,69 @@ impl<'a> Look<'a> {
         read <= self.now && (at.checked_add(moment())).is_some_and(|from| from < read)
     }
 
-    /// The first reading after `at` that found a subscription of the list with headroom again: one that had
-    /// none at that time, and has room in each of its windows now. An account that had headroom all the time
-    /// was none that the work could use, so its readings say nothing about an item.
-    fn returned(&self, at: Timestamp) -> Option<EventId> {
-        let below = self.below();
+    /// What gave a subscription of the list back after `at`, where one that no new session could use at that
+    /// time has room in each of its windows now and is not skipped: the first reading that found it with
+    /// headroom again, or the end of its skip, and of two the later. An account that could be used all the
+    /// time was none that the work could use, so its readings say nothing about an item.
+    fn returned(&self, at: Timestamp) -> Option<Ended> {
         let mut subscriptions = (self.listed.accounts.iter())
             .filter(|account| account.kind == AccountKind::Subscription)
             .map(|account| account.id);
         subscriptions.find_map(|account| {
             let windows = self.windows(account);
-            let over_then = |one: &LimitReading| {
-                let readings = self.readings(account, &one.window);
-                let before = readings.partition_point(|((read, _), _)| *read <= at);
-                let samples = of_the_latest_source(&readings[..before]);
-                burn::used_now(&samples, limits::length(&one.window), at)
-                    .is_some_and(|used| used >= below)
-            };
-            let has_room = windows.iter().all(|window| window.used < below);
-            if !has_room || !windows.iter().any(over_then) {
+            let has_room = windows.iter().all(|window| window.used < self.below());
+            if !has_room || self.skipped(account).is_some() {
                 return None;
             }
-            windows.iter().find_map(|one| {
-                let readings = self.readings(account, &one.window);
-                let mut later = (readings.iter()).filter(|reading| self.follows(reading, at));
-                let low = later.find(|(_, reading)| reading.limit.used < below)?;
-                event_of(&low.0)
-            })
+            let read = self.read_again(account, &windows, at);
+            let ends = [read, self.taken_back(account, at)].into_iter().flatten();
+            ends.max_by_key(|(since, _)| *since).map(|(_, by)| by)
         })
+    }
+
+    /// The first reading after `at` that found an account with headroom again, and its time, where one of its
+    /// windows had none at that time.
+    fn read_again(
+        &self,
+        account: AccountId,
+        windows: &[LimitReading],
+        at: Timestamp,
+    ) -> Option<(Timestamp, Ended)> {
+        let below = self.below();
+        let over_then = |one: &LimitReading| {
+            let readings = self.readings(account, &one.window);
+            let before = readings.partition_point(|((read, _), _)| *read <= at);
+            let samples = of_the_latest_source(&readings[..before]);
+            burn::used_now(&samples, limits::length(&one.window), at)
+                .is_some_and(|used| used >= below)
+        };
+        if !windows.iter().any(over_then) {
+            return None;
+        }
+        windows.iter().find_map(|one| {
+            let readings = self.readings(account, &one.window);
+            let mut later = (readings.iter()).filter(|reading| self.follows(reading, at));
+            let (point, _) = later.find(|(_, reading)| reading.limit.used < below)?;
+            Some((point.0, Ended::Cause(event_of(point)?)))
+        })
+    }
+
+    /// The end of the skip of an account that was skipped at `at` and is no longer, and its time: the word of
+    /// the person that took it back, or the end that they gave it.
+    fn taken_back(&self, account: AccountId, at: Timestamp) -> Option<(Timestamp, Ended)> {
+        let then = self.skips.when(account, at, self.now);
+        then.filter(|word| word.skips(at))?;
+        let last = self.skips.last(account)?;
+        match last.skip {
+            None => Some((last.at, Ended::Cause(last.event))),
+            Some(skip) => skip.until.map(|until| (until, Ended::Time)),
+        }
+    }
+
+    /// The person's word that leaves an account out now.
+    fn skipped(&self, account: AccountId) -> Option<EventId> {
+        let last = self.skips.last(account)?;
+        last.skips(self.now).then_some(last.event)
     }
 }
 
@@ -279,6 +323,8 @@ pub struct Known {
     using: Using,
     accounts: Vec<One>,
     asked: Vec<Asked>,
+    /// The item of each question of `asked`, in the same order.
+    items: Vec<NeedsYouId>,
 }
 
 /// An account of the person's list, with what is known of it.
@@ -290,25 +336,88 @@ struct One {
 }
 
 impl Known {
-    /// The accounts of the list, in the person's order, with their limits and the questions about them, as
-    /// `look` finds them.
+    /// The accounts of the list, in the person's order, with their limits, their skips and the questions
+    /// about them, as `look` finds them.
     pub fn at(look: &Look<'_>, inbox: &Inbox) -> Self {
         let accounts = (look.listed.accounts.iter())
             .map(|account| One {
                 account: account.clone(),
                 windows: look.windows(account.id).to_vec(),
-                skip: None,
+                skip: look.skips.of(account.id),
             })
             .collect();
-        let asked = (inbox.limits())
+        let (items, asked) = (inbox.limits())
             .iter()
-            .filter_map(|entry| question(entry, look))
-            .collect();
+            .filter_map(|entry| Some((entry.raised.id, question(entry, look)?)))
+            .unzip();
         Self {
             using: look.using.clone(),
             accounts,
             asked,
+            items,
         }
+    }
+
+    /// How the order uses each account of the list, for the list of the accounts: `live` says on which of
+    /// them a session runs that has not ended. It is what holds wherever work runs, so each account counts
+    /// as signed in and as one that every project may use.
+    ///
+    /// An account whose question is not raised yet is asked about with no item until that is there.
+    pub fn states(
+        &self,
+        live: &dyn Fn(AccountId) -> bool,
+        now: Timestamp,
+    ) -> Vec<(AccountId, AccountState)> {
+        let state = |(account, of): (AccountId, Use)| {
+            let state = match of {
+                Use::Takes => AccountState::InUse {},
+                Use::Behind => AccountState::Fallback {},
+                Use::Held => AccountState::Held {},
+                Use::Skipped { until } => AccountState::Skipped { until },
+                Use::UsedUp(past) => {
+                    let (window, resets_at) = (past.window, past.resets);
+                    if live(account) {
+                        AccountState::Draining { window, resets_at }
+                    } else {
+                        AccountState::UsedUp { window, resets_at }
+                    }
+                }
+                Use::Asked(question) => AccountState::Asking {
+                    item: self.item(&question),
+                },
+            };
+            (account, state)
+        };
+        let all = self.order(&|_| true, &|_| true, |order| uses(order, now));
+        all.into_iter().map(state).collect()
+    }
+
+    /// What the list of the accounts says of each account beside its limits: how the order uses it
+    /// ([`Known::states`]), and the newest decision that chose it.
+    pub fn ordered(
+        &self,
+        lasts: &Lasts,
+        live: &dyn Fn(AccountId) -> bool,
+        now: Timestamp,
+    ) -> Vec<Ordered> {
+        let states = self.states(live, now);
+        let ordered = states.into_iter().map(|(account, state)| Ordered {
+            account,
+            state: Some(state),
+            last: lasts.of(account).cloned(),
+        });
+        ordered.collect()
+    }
+
+    /// The item that waits and asks about this step.
+    fn item(&self, question: &Question) -> Option<NeedsYouId> {
+        let same = |asked: &Asked| {
+            asked.answer.is_none()
+                && asked.question.used_up == question.used_up
+                && asked.question.move_to == question.move_to
+        };
+        let mut all = self.asked.iter().zip(&self.items);
+        all.find(|(asked, _)| same(asked)).map(|(_, item)| *item)
     }
 
     /// Asks the order for the work of a project on a node: `profiled` says which accounts have a
@@ -350,7 +459,8 @@ pub struct Over {
 /// What ended an item of the order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ended {
-    /// The time: the period of its window is over, and the person closed nothing.
+    /// The time: the period of its window is over, or a skip that the person gave an end, and the person closed
+    /// nothing.
     Time,
     /// An event took its cause away. Where the person's file did, as by an account that left their list or by
     /// another rule, no event says so, and this is the event that raised the item.
@@ -469,10 +579,10 @@ fn until(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Timestamp>
 ///   within one period is not asked about twice.
 ///
 /// An item that waits is over as well once the account that is used up left the person's list: nothing is left to
-/// ask. One that nobody answered is over once the account that the work would move to left it: a yes could not do
-/// what it says any more. Where a rule answered, the item stays as it does where the person did, since its answer to
-/// wait holds each step away from the account that is used up. One about the whole order is over once a subscription
-/// has headroom again ([`Look::returned`]).
+/// ask. One that nobody answered is over once the account that the work would move to left it, or once they skip
+/// that one: a yes could not do what it says any more. Where a rule answered, the item stays as it does where the
+/// person did, since its answer to wait holds each step away from the account that is used up. One about the whole
+/// order is over once a subscription can be used again ([`Look::returned`]).
 ///
 /// One that nobody answered is over once the person's file answers it ([`Look::settles`]). An answer that was
 /// given, by the person or by a rule of theirs whose item still waits, holds for the rest of the window, and the
@@ -503,6 +613,9 @@ fn ended(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Ended> {
     if (waits && !look.lists(about.used_up)) || (unanswered && look.settles(entry, about)) {
         return Some(Ended::Cause(entry.raised_by));
     }
+    if unanswered && let Some(skipped) = about.move_to.and_then(|to| look.skipped(to)) {
+        return Some(Ended::Cause(skipped));
+    }
     let anew = |(_, reading): &&(Point, Reading)| {
         let limit = &reading.limit;
         let further = end
@@ -526,7 +639,7 @@ fn ended(entry: &Entry, about: &About<'_>, look: &Look<'_>) -> Option<Ended> {
         }
     }
     if waits && about.move_to.is_none() {
-        return look.returned(at).map(Ended::Cause);
+        return look.returned(at);
     }
     None
 }
@@ -593,4 +706,33 @@ fn closed(entry: &Entry) -> bool {
 /// overturn it any more, and nothing holds their work that they cannot see.
 fn said(entry: &Entry) -> Option<&Given> {
     entry.answer().filter(|_| !closed(entry))
+}
+
+/// What the daemon keeps by which the list of the accounts says how the order uses each of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown<'a> {
+    /// The person's rules.
+    pub using: &'a Using,
+    /// The readings of the limits.
+    pub limits: &'a Limits,
+    /// The person's skips.
+    pub skips: &'a Skips,
+    /// The newest decision on each account.
+    pub lasts: &'a Lasts,
+    /// The items of the inbox.
+    pub inbox: &'a Inbox,
+}
+
+impl Shown<'_> {
+    /// What the list says of each account of `listed` at `at` ([`Known::ordered`]).
+    pub fn ordered(
+        &self,
+        listed: limits::Known<'_>,
+        live: &dyn Fn(AccountId) -> bool,
+        at: Timestamp,
+    ) -> Vec<Ordered> {
+        let look = Look::new(at, self.using, listed, self.limits, self.skips);
+        let known = Known::at(&look, self.inbox);
+        known.ordered(self.lasts, live, at)
+    }
 }

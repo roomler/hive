@@ -54,9 +54,11 @@ use hive_registry::kinds::accounts::{BetweenSubscriptions, Strategy, Using, When
 
 mod asking;
 mod states;
+mod uses;
 
 pub use asking::{Item, asked, resets};
 pub use states::states;
+pub use uses::{Use, uses};
 
 /// What a choice of an account is made from.
 #[derive(Clone, Copy)]

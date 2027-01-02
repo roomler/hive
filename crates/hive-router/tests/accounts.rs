@@ -16,8 +16,8 @@ use hive_core::placement::{AccountRef, AccountSource, DialSetting, Tier};
 use hive_core::time::{Duration, Timestamp};
 use hive_registry::kinds::accounts::{BetweenSubscriptions, Strategy, Using, WhenAllUsed};
 use hive_router::accounts::{
-    Answer, Asked, Candidate, Choice, Moving, Order, Question, Skip, Why, asked, choose, moving,
-    resets, states,
+    Answer, Asked, Candidate, Choice, Moving, Order, Question, Skip, Use, Why, asked, choose,
+    moving, resets, states, uses,
 };
 use hive_router::contract::{
     AccountState, Dial, For, Headroom, NoPlacement, NodeState, Policy, Request, Router as _, State,
@@ -1784,13 +1784,126 @@ fn asks_as_the_page_says(
     Ok(())
 }
 
+/// What the list of the accounts says of each: where a session starts, what waits for an answer, what is
+/// used up and until when, and what the person leaves out, whatever its windows say.
+#[test]
+fn each_account_is_shown_with_what_the_order_makes_of_it() {
+    let shown = |world: &World| -> Vec<Use> {
+        let all = world.asks(uses);
+        let listed: Vec<AccountId> = all.iter().map(|(id, _)| *id).collect();
+        assert_eq!(listed, [id(FIRST), id(SECOND), id(PAID)]);
+        all.into_iter().map(|(_, of)| of).collect()
+    };
+    let used_up = |of: &Use| match of {
+        Use::UsedUp(past) => (past.window.clone(), past.resets),
+        other => panic!("not used up: {other:?}"),
+    };
+    let mut world = World::new(BetweenSubscriptions::Ask);
+    assert_eq!(shown(&world), [Use::Takes, Use::Behind, Use::Behind]);
+
+    // The first one is used up, and the step to the second waits for the person.
+    world.reads(
+        FIRST,
+        &[five_hours(97, Some(hour(3))), week(95, Some(hour(90)))],
+    );
+    let question = world.raise();
+    let now = shown(&world);
+    assert_eq!(used_up(&now[0]), (LimitWindow::Weekly {}, Some(hour(90))));
+    assert_eq!(now[1..], [Use::Asked(question), Use::Held]);
+    world.answer(Answer::Continue);
+    assert_eq!(shown(&world)[1..], [Use::Takes, Use::Behind]);
+
+    // Below rotate_at the first one still takes the sessions while the person is asked.
+    let mut open = World::new(BetweenSubscriptions::Ask);
+    open.reads(FIRST, &[five_hours(92, Some(hour(3)))]);
+    let question = open.raise();
+    assert_eq!(
+        shown(&open),
+        [Use::Takes, Use::Asked(question), Use::Behind]
+    );
+    // The answer to wait asks nothing any more and holds the others, also while the first one goes on
+    // until it is full.
+    open.answer(Answer::Wait);
+    assert_eq!(shown(&open), [Use::Takes, Use::Held, Use::Held]);
+    open.reads(FIRST, &[five_hours(97, Some(hour(3)))]);
+    assert_eq!(shown(&open)[1..], [Use::Held, Use::Held]);
+
+    // Under `never` the second is held once the first is used up, and stands behind it before.
+    let mut never = World::new(BetweenSubscriptions::Never);
+    assert_eq!(shown(&never), [Use::Takes, Use::Behind, Use::Behind]);
+    never.reads(FIRST, &[five_hours(97, Some(hour(3)))]);
+    assert_eq!(shown(&never)[1..], [Use::Held, Use::Takes]);
+
+    // A skip is told before the windows, and is over at its end.
+    world.of(FIRST).skip = Some(Skip {
+        until: Some(hour(1)),
+    });
+    assert_eq!(
+        shown(&world)[0],
+        Use::Skipped {
+            until: Some(hour(1))
+        }
+    );
+    world.clock = SimulatedClock::new(hour(1));
+    assert_eq!(used_up(&shown(&world)[0]).1, Some(hour(90)));
+    world.of(SECOND).skip = Some(Skip { until: None });
+    assert_eq!(shown(&world)[1], Use::Skipped { until: None });
+}
+
 /// Holds one choice of a world to the model.
 fn held_to_the_page(world: &World) -> Result<(), TestCaseError> {
     let now = world.clock.now();
     let all = 0..world.accounts.len();
     let priority = world.using.strategy == Strategy::Priority;
     let choice = world.choose();
+    // The list of the accounts shows the one on which a session starts, and no other, as taking it.
+    let shown = world.asks(uses);
+    let takes: Vec<AccountId> = shown
+        .iter()
+        .filter_map(|(id, of)| (*of == Use::Takes).then_some(*id))
+        .collect();
+    prop_assert_eq!(&takes, &world.starts_on().into_iter().collect::<Vec<_>>());
     let paid = |at: usize| world.accounts[at].account.kind == AccountKind::Api;
+    // One with headroom is held by `never`, by the answer to wait or by a question that nobody answered,
+    // and stands behind another only where that one takes the sessions.
+    for at in all.clone().filter(|at| world.open(*at)) {
+        let provider = |at: usize| &world.accounts[at].account.provider;
+        let mut left = world.leaves(at, None).into_iter();
+        let never = !paid(at)
+            && world.rule(at) == BetweenSubscriptions::Never
+            && left.any(|from| provider(from) == provider(at));
+        // What is paid for is held as well by a question that nobody answered, where none is open that the
+        // person can still answer.
+        let newest = |from: usize| {
+            let mut steps = world.about(from).into_iter();
+            let newest = steps.rfind(|asked| asked.question.move_to.is_some());
+            newest.map(|asked| asked.answer)
+        };
+        let is_open = |from: usize| {
+            let mut steps = world.about(from).into_iter();
+            steps.any(|asked| asked.question.move_to.is_some() && asked.answer.is_none())
+        };
+        let from = world.leaves(at, None);
+        let unanswered = paid(at)
+            && !from.iter().any(|from| is_open(*from))
+            && from
+                .iter()
+                .any(|from| newest(*from) == Some(Some(Answer::Expired)));
+        let held = never || unanswered || world.waits(at, None);
+        let (id, of) = &shown[at];
+        prop_assert_eq!(*id, world.accounts[at].account.id);
+        let fits = match of {
+            Use::Takes => true,
+            Use::Asked(question) => !held && question.move_to == Some(*id),
+            Use::Behind => !held && !takes.is_empty(),
+            Use::Held => held || takes.is_empty(),
+            Use::Skipped { .. } | Use::UsedUp(_) => false,
+        };
+        prop_assert!(
+            fits,
+            "{at} is shown as {of:?}, held: {held}, takes: {takes:?}"
+        );
+    }
     let chosen = match &choice {
         Choice::Use(chosen) => Some(chosen),
         Choice::Ask { meanwhile, .. } => meanwhile.as_ref(),

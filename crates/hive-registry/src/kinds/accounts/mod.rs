@@ -1,5 +1,6 @@
 //! The accounts file: `~/.hive/accounts.toml`, the person's list of accounts, the profiles in which
-//! each is signed in, their order, and the rules for using them. Hive reads it and never writes it.
+//! each is signed in, their order, and the rules for using them. Hive reads it, and writes the one key
+//! `order` where the person gives a new order by a command ([`reordered`]).
 //!
 //! ```toml
 //! order = ["personal-max", "api-work"]
@@ -89,8 +90,10 @@ use crate::problem::{Code, Problem};
 use crate::registry::{Origin, Snapshot};
 use crate::value::Amount;
 
+mod order;
 mod using;
 
+pub use order::{NotReordered, Reordered, reordered};
 use using::using_of;
 pub use using::{BetweenSubscriptions, ProviderUse, Strategy, UseEntry, Using, WhenAllUsed};
 
