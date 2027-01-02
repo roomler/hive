@@ -24,11 +24,9 @@ pub(super) struct Claim<'a> {
 }
 
 impl Claim<'_> {
-    /// Whether the two cannot both stand: they give one id two paths, or one path two ids, or they
-    /// declare one project that the home keeps.
+    /// Whether the two cannot both stand: they give one id two paths, or one path two ids.
     fn disagrees(&self, other: &Self) -> bool {
-        let (id, path) = (self.id == other.id, self.path == other.path);
-        id != path || id && (self.kept || other.kept)
+        (self.id == other.id) != (self.path == other.path)
     }
 
     /// Whether it is a file of a worktree, and `main` one of the main checkout of that worktree.

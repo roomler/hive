@@ -199,11 +199,7 @@ impl File {
 
     /// Whether the two cannot both be right.
     fn clashes(&self, other: &Self) -> bool {
-        match (self.project == other.project, self.path == other.path) {
-            (true, false) | (false, true) => true,
-            (true, true) => self.kept() || other.kept(),
-            (false, false) => false,
-        }
+        (self.project == other.project) != (self.path == other.path)
     }
 }
 
@@ -352,15 +348,17 @@ impl<'a> Model<'a> {
         mains.into_iter()
     }
 
-    /// The files of a project that no main checkout overrules. The home is asked before that.
+    /// The files of a project that no main checkout overrules. The home is asked before that: where it
+    /// keeps the project in one folder, those that say the same are open beside that file.
     fn open(&self, project: u8) -> impl Iterator<Item = &'a File> {
-        let kept = self.files(project).any(File::kept);
+        let kept: Vec<&File> = self.files(project).filter(|file| file.kept()).collect();
         let mut open: Vec<&File> = self.files(project).collect();
         open.retain(|file| {
-            if kept {
-                file.kept()
-            } else {
-                self.mains(file).next().is_none()
+            let is_free = self.mains(file).next().is_none();
+            match kept[..] {
+                [] => is_free,
+                [kept] => file.kept() || is_free && !file.clashes(kept),
+                _ => file.kept(),
             }
         });
         open.into_iter()
@@ -391,8 +389,10 @@ impl<'a> Model<'a> {
     /// The file that stands over a file: the first that the rule names.
     fn over(&self, file: &File) -> Option<&'a File> {
         let kept: Vec<&File> = self.files(file.project).filter(|one| one.kept()).collect();
-        if let ([kept], false) = (&kept[..], file.kept()) {
-            return Some(*kept);
+        if let [kept] = kept[..]
+            && file.clashes(kept)
+        {
+            return Some(kept);
         }
         let mut mains: Vec<&File> = self.mains(file).collect();
         mains.sort_by_key(|main| (main.project != file.project, Path::new(&main.folder)));
@@ -480,8 +480,8 @@ impl<'a> Model<'a> {
 }
 
 /// The projects that the tree held before a file could stand over another: those of which every file
-/// said the same, kept in the home or in repositories and not in both, at a path that no other such
-/// project had, below one that was held too.
+/// said the same, at a path that no other such project had, below one that was held too. A project that
+/// the home keeps and a repository declares in the same words was none of them, and is held as they are.
 fn held_before(world: &World) -> BTreeSet<u8> {
     let of = |project: u8| {
         world
@@ -490,7 +490,6 @@ fn held_before(world: &World) -> BTreeSet<u8> {
             .filter(move |file| file.project == project)
     };
     let alone: BTreeMap<u8, &str> = (0..10)
-        .filter(|project| of(*project).count() == 1 || !of(*project).any(File::kept))
         .filter_map(|project| Some((project, only(of(project).map(|file| file.path))?)))
         .collect();
     let at = |path: &str| {
@@ -733,8 +732,15 @@ proptest! {
         let mut home = world.clone();
         home.files.retain(File::kept);
         let (alone, all) = (home.made(), world.made());
-        for (project, record) in &alone.tree {
-            prop_assert_eq!(all.tree.get(project), Some(record), "{}", RULE);
+        for (project, (name, parent, sealed)) in &alone.tree {
+            let now = all.tree.get(project);
+            let place = now.map(|(name, parent, _)| (name, parent));
+            prop_assert_eq!(place, Some((name, parent)), "{}", RULE);
+            // A repository may seal it, by a file that says the same, and never frees it of a seal.
+            let is_sealed = now.is_some_and(|(.., sealed)| *sealed);
+            let seals = |file: &File| !file.kept() && file.sealed && id(file.project) == *project;
+            prop_assert!(is_sealed || !sealed, "{}", RULE);
+            prop_assert!(!is_sealed || *sealed || world.files.iter().any(seals), "{}", RULE);
         }
     }
 
