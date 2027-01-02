@@ -19,6 +19,11 @@
 //!   milliseconds later. So the log can know that a turn runs before it knows which, and the next one that it names is
 //!   that one, and of before the question. Without this each question that comes within those milliseconds leaves the
 //!   doubt above, where no call of that turn takes it in.
+//! - **That can be wrong where the stream is read late.** The line on a prompt that is read behind the end of its own turn
+//!   looks like one that begins a turn, and so does that on a prompt which the agent took in as a hook sent it on. The next
+//!   turn that the log names counts as of before then, also where it is that of the question. Is the line of the question
+//!   read behind the end of that turn too, no doubt is left, and the end of a later turn counts as the answer. The log alone
+//!   cannot tell, and no handoff comes of it, by what stands below on the transcript.
 //!
 //! Where nothing counts as the answer, whoever waits goes on until the time is up. That costs the handoff, and no work.
 //! It is so as well where a notice of work in the background began a turn right before the question: no line says so, and

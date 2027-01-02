@@ -274,9 +274,10 @@ impl Gather {
         }
     }
 
-    /// Takes note of a line that whoever reads the transcript could not read. It may have held a prompt or an
-    /// answer.
+    /// Takes note of a line that whoever reads the transcript could not read, or of a block of the agent that the reader
+    /// does not know. It may have held a prompt, an answer or a call, so no answer stands behind it.
     pub fn passed_over(&mut self) {
+        self.answer = None;
         self.before_command = None;
         self.unread += 1;
     }
@@ -328,7 +329,8 @@ impl Gather {
     /// What the agent answered to Hive's question for its handoff, or `None` where it was not asked, said
     /// nothing yet, was prompted again since, or went on behind its answer. It goes on in the same turn where that
     /// one ran already as it took the question in, and in a later one where a hook at the end of its turn or a notice
-    /// of work in the background sends it on. No answer tells of what was done after it, so any call takes it back.
+    /// of work in the background sends it on. No answer tells of what was done after it, so any call takes it back, and so
+    /// does what the reader does not know, as a tool that the provider runs itself: it may be one.
     pub fn answer(&self) -> Option<&str> {
         self.answer.as_ref().map(Raw::as_str)
     }
