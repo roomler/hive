@@ -480,8 +480,11 @@ test("every thing of this checkout has a test or a written reason, whatever the 
 test("a new event kind without a golden file fails the check: the seeded fault", async () => {
   const { load } = await import("../../plan/lib.mjs");
   const base = checkoutTree();
-  const seeded = overlay(base, { [SOURCES.kind]: base.source(SOURCES.kind) + "run run.paused 1 aa bb\n" });
+  // A kind that Hive never gets: a name that it might have would be there one day, with its golden file.
+  const kind = "run.seeded_by_this_test";
+  assert.ok(!base.source(SOURCES.kind).includes(kind));
+  const seeded = overlay(base, { [SOURCES.kind]: `${base.source(SOURCES.kind)}run ${kind} 1 aa bb\n` });
   const ledger = ledgerOf(seeded, load().blocks);
-  assert.deepEqual(ledger.missing, ["kind run.paused"]);
-  assert.equal(line(ledger, "kind", "run.paused").state, "missing");
+  assert.deepEqual(ledger.missing, [`kind ${kind}`]);
+  assert.equal(line(ledger, "kind", kind).state, "missing");
 });
