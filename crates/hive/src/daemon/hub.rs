@@ -2578,6 +2578,8 @@ pub struct Works {
     pub(super) named: Commanding,
     /// Its work.
     pub(super) work: Work,
+    /// Where the work asks whether the command passes still.
+    pub(super) judged: served::Judged,
     /// The answer to its id sent again with another path or body.
     pub(super) conflict: Answer,
     /// Where the work runs.
@@ -3435,10 +3437,12 @@ where
                 let Works {
                     named,
                     work,
+                    judged,
                     conflict,
                     under,
                     ..
                 } = *works;
+                judged.by(|| Ok(()));
                 let handed = self.command_of(named, Command::worked(work(), conflict), None);
                 let answer = match handed {
                     Served::Waits(waiting) => self.answer_kept(waiting.kept_now()),
@@ -4990,7 +4994,11 @@ where
         &mut self,
         request: &Request<'_>,
         route: &'static str,
-        Working { work, conflict }: Working,
+        Working {
+            work,
+            judged,
+            conflict,
+        }: Working,
         by_steer: bool,
     ) -> Served {
         let named = match commanding(request, route, by_steer) {
@@ -5013,6 +5021,7 @@ where
         Served::Working(Box::new(Works {
             named,
             work,
+            judged,
             conflict,
             room: self.works.of(route),
             under,

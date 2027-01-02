@@ -5451,14 +5451,15 @@ where
 }
 
 /// The answer to a command with work before it (`served.rs`, Work before a command), which `posted` sent: the
-/// work runs in its room, the command is judged once more, and its job goes to the writer. `None` where the
-/// work or a call on the hub panicked.
+/// work runs in its room, the command is judged once more, by the work itself right before it acts or else after
+/// it, and its job goes to the writer. `None` where the work or a call on the hub panicked.
 async fn worked<S>(
     hub: Arc<Mutex<Hub<S>>>,
     posted: Posted,
     Works {
         named,
         work,
+        judged,
         conflict,
         room,
         under,
@@ -5468,12 +5469,26 @@ where
     S: Store + Send + 'static,
     S::Reader: Reader + Send + Sync,
 {
+    let (posted, passed) = (Arc::new(posted), Arc::new(AtomicBool::new(false)));
+    let (judging, asked, passes) = (Arc::clone(&hub), Arc::clone(&posted), Arc::clone(&passed));
+    let runtime = tokio::runtime::Handle::current();
+    // The work runs on a thread that may block, so it waits there for what the hub says.
+    judged.by(
+        move || match runtime.block_on(refused_since(&judging, &asked)) {
+            Some(refused) => Err(refused),
+            None => {
+                passes.store(true, Ordering::Release);
+                Ok(())
+            }
+        },
+    );
     let gave = match room.done(work).await {
         Ok(gave) => gave,
         Err(Ran::Busy) => return Some(too_much()),
         Err(_) => return None,
     };
     if gave.is_ok()
+        && !passed.load(Ordering::Acquire)
         && let Some(refused) = refused_since(&hub, &posted).await
     {
         return Some(refused);
