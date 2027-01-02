@@ -13,25 +13,28 @@
 //! Claude Code 2.1.354 was seen to need each of them. While a hook at `Stop` runs for which the turn waits, no `idle`
 //! comes. A command in the background goes on behind the `idle`, and wakes the agent at its end. So does a
 //! hook for which the turn does not wait (`asyncRewake`), where it ends with the code 2, and it is in no set. A command,
-//! a watch and a worker in the background are in the set. Beside a worker there the end of a turn has no `idle`, so the
+//! a monitor and a worker in the background are in the set. Beside a worker there the end of a turn has no `idle`, so the
 //! session works by its last word.
 //!
 //! **The end of one of them is no rest yet.** The word `running` came 3 to 5 ms after the line that the command or the
 //! hook was over, and a session that is ended between the two never answers what woke it. No line says that nobody is
 //! woken: a hook that is not to wake the agent ends with the same line and the same code. So nobody can say that the
 //! session rests for [`WAKES_WITHIN`] from then on, and after it the other three count alone. It is so of an end in the
-//! turn as well, since the harness may say just before the `idle` what wakes the agent just behind it.
+//! turn as well, since the harness may say just before the `idle` what wakes the agent just behind it. An end long before
+//! that of the turn needs no more: the turn that it brings was seen right behind the `result`, with no `idle` between.
 //!
 //! | What ended | The session |
 //! |---|---|
 //! | a task: the set names fewer than before | is held for that while |
-//! | a task that the harness calls `ambient`, as a watch | is not: the page of the harness says that it is none of the work. While it runs it holds the session as any other, since it ends with the process, and the person may have asked for it |
+//! | a task that the harness calls `ambient`, and so none of the work of the session | is as well: nobody has seen one, nor whether its end wakes the agent |
 //! | a hook with the code 2 | is held for that while |
-//! | a hook with any other code, as one that failed or whose time was up | is not: with the codes 1 and 143 nothing followed in 14 s |
+//! | a hook with any other code, as one that failed or whose time was up | is not: with the codes 1 and 143 nothing followed in 14 s. One of the type `http` says the status of its answer there, as 200 |
 //! | a hook without a code, which was never seen | is held for that while, but where it says that it ended well |
 //!
 //! The while is counted by the clock of Hive, from the moment at which it read the line. Where the clock was set back it
-//! is counted anew. Where a control was given no clock nobody counts, and what ended holds the session for good.
+//! is counted anew. Where it was set on, or the machine slept meanwhile, it is over at once: no more than the few
+//! milliseconds of the harness have to lie in it. Where a control was given no clock nobody counts, and what ended holds
+//! the session for good.
 //!
 //! **The last state counts, wherever it stands.** The page of the harness says that a state can come more than once, and
 //! that the `idle` of a turn can come before its `result`. So no line is taken for a change, and none for the end of a
@@ -45,13 +48,22 @@
 //! is set back changes nothing. After a start of the daemon the stream is read again from its first line, and nothing is
 //! said before the reading came to the end that the stream had then.
 //!
+//! **What ends each of them**, as it was seen. An interrupt ends a hook that runs with the word `cancelled` and the code
+//! 1, at a call, before a prompt and at the end of a turn, and an `idle` follows. A prompt that waits in the harness then
+//! begins 2 ms later, or is `cancelled` where the interrupt asks for that. One that a hook of the person refuses is
+//! `started` and `completed` and holds nothing, so that it was `started` is no proof that the model was given it. A hook
+//! that asks for a permission runs on behind the `idle` where the host answered before it, and holds the session until
+//! it is over.
+//!
 //! **What the stream does not say.** It is the word of one process: another one that went on with the same session
 //! is not in it. A prompt or an alarm that waits for its time is in no line: the count at the end of the turn has it
 //! ([`hive_core::event::turn::GoesOn`]), which a hook tells and which may still lie in the spool. Whether the set has a
 //! teammate, a workflow or a session on a machine of the provider nobody has seen. Of a hook at `Notification`,
-//! `SessionEnd`, `PreCompact` and `PostCompact` the harness never says that it began. A hook or a prompt of which the
-//! harness says that it began and never that it is over holds the session for as long as its process lives: nobody has
-//! seen whether the harness says it of each, as of a hook in a turn that is interrupted.
+//! `SessionEnd`, `PreCompact` and `PostCompact` the harness never says that it began. Of one of the types `prompt` and
+//! `agent` it says nothing at all, but the turn waits for it, and no `idle` comes before its end. What a hook for which
+//! the turn does not wait answers as JSON waits for the next turn: a session that rests may hold such an answer, which
+//! goes with its process. A hook or a prompt of which the harness says that it began and never that it is over holds the
+//! session for as long as its process lives.
 
 use core::fmt;
 use std::borrow::Cow;
@@ -60,6 +72,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_adapter::HarnessVersion;
 use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -104,8 +117,6 @@ pub struct Rest {
     state: Option<State>,
     /// How many tasks the last set named.
     background: usize,
-    /// How many of them are work of the session, whose end the agent hears of.
-    work: usize,
     /// The hooks that run, by their ids, each with the point at which it does.
     hooks: BTreeMap<String, String>,
     /// What ended last of which the harness may tell the agent.
@@ -124,6 +135,8 @@ pub struct Rest {
 pub enum Busy {
     /// Hive reads no stream of it: it did not launch the process, or that is gone, or its stream was given up.
     Unheld,
+    /// It was asked to stop, and nobody knows yet that it ended.
+    Stopped,
     /// Its stream is not read yet to the end that it had as Hive took the session up.
     Behind,
     /// It runs this version of the harness, or one that it does not name, which was not seen to say it.
@@ -150,6 +163,7 @@ impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unheld => f.write_str("runs in no process of which Hive reads the output"),
+            Self::Stopped => f.write_str("was asked to stop"),
             Self::Behind => {
                 f.write_str("was taken up again, and its output is not read to the end yet")
             }
@@ -197,14 +211,6 @@ struct Told<'a> {
     exit_code: Option<&'a RawValue>,
     #[serde(borrow)]
     command_uuid: Option<&'a RawValue>,
-}
-
-/// A task of the set that runs in the background.
-#[derive(Deserialize)]
-struct Task<'a> {
-    /// Whether it is none of the work of the session, as a watch.
-    #[serde(borrow)]
-    ambient: Option<&'a RawValue>,
 }
 
 /// What of a line that tells of a hook is kept: which hook it is, by its id, where it runs and how it ended. Its name
@@ -306,12 +312,10 @@ impl Rest {
                 });
             }
             "background_tasks_changed" => {
-                let set: Vec<Task<'_>> = read(told.tasks)?;
-                self.background = set.len();
-                let is_work = |task: &&Task<'_>| read(task.ambient) != Some(true);
-                let before = std::mem::replace(&mut self.work, set.iter().filter(is_work).count());
+                let set: Vec<IgnoredAny> = read(told.tasks)?;
+                let before = std::mem::replace(&mut self.background, set.len());
                 // Where one ends as another begins, that one holds the session, and its end counts.
-                return Some(self.work < before);
+                return Some(self.background < before);
             }
             "hook_started" => {
                 let point: String = read(told.hook_event)?;

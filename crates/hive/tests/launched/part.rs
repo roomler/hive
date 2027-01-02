@@ -1383,8 +1383,17 @@ fn one_session_of(
     home: &Path,
     kit: &Path,
 ) -> (Daemon, Launched, SessionId, PathBuf) {
+    one_session_kept_by(daemon, home, helper(kit, AGAIN_MOST))
+}
+
+/// The same with the keeper `keeper`.
+fn one_session_kept_by(
+    daemon: Daemon,
+    home: &Path,
+    keeper: Keeper,
+) -> (Daemon, Launched, SessionId, PathBuf) {
     let taken = Arc::new(Taken::default());
-    let mut launched = part(every_seam(home), kit, &taken);
+    let mut launched = part_kept_by(every_seam(home), &taken, keeper);
     daemon.start(&mut launched);
     let session = daemon
         .ask(
@@ -6523,8 +6532,8 @@ fn a_session_rests_by_the_word_of_its_harness() {
 }
 
 /// A session at rest is held by a prompt that Hive keeps for it, from before its record until the keeper took it, also
-/// where the keeper does not answer meanwhile. One that the keeper refuses is given up and holds it no more, and so is a
-/// file of a stop. Once its process ended by itself the session is at rest no more, though the part still holds it.
+/// where the keeper does not answer meanwhile. One that the keeper refuses is given up and holds it no more. A stop that
+/// is not done yet holds it as well, so that nobody goes on in the place of a session that the person stopped. Once its process ended by itself the session is at rest no more, though the part still holds it.
 #[test]
 fn a_session_rests_neither_before_a_prompt_that_waits_nor_after_its_process() {
     let home = Home::new("launched-part-kept-rest").expect("a folder");
@@ -6591,15 +6600,68 @@ fn a_session_rests_neither_before_a_prompt_that_waits_nor_after_its_process() {
         event: EventId::new(at(), [3; RANDOM_BYTES]),
     };
     let stop = serde_json::to_vec(&stop).expect("a command kept");
-    for (bytes, expected) in [(&stop[..], None), (b"{", Some(Busy::Prompted))] {
+    for (bytes, expected) in [(&stop[..], Busy::Stopped), (b"{", Busy::Prompted)] {
         std::fs::write(&kept, bytes).expect("the command kept");
-        assert_eq!(rests.busy(session), expected);
+        assert_eq!(rests.busy(session), Some(expected));
     }
     std::fs::remove_file(&kept).expect("it was there");
+    becomes(None);
+    // Of a folder that nobody can list nobody knows that it keeps no prompt.
+    let pending = folder.join(PENDING);
+    std::fs::remove_dir(&pending).expect("the folder keeps nothing");
+    std::fs::write(&pending, "no folder").expect("a file in its place");
+    assert_eq!(rests.busy(session), Some(Busy::Prompted));
+    std::fs::remove_file(&pending).expect("it was there");
 
     prompts("Go on.");
     becomes(Some(Busy::Unheld));
     assert_eq!(launched.held(), [session], "the part holds it still");
+}
+
+/// A prompt that no keeper takes is given up at the bound of the tries, and holds its session no more.
+#[test]
+fn a_prompt_that_is_given_up_at_the_bound_does_not_keep_its_session_from_rest() {
+    let home = Home::new("launched-part-rests-bound").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    Installed::at(kit.clone())
+        .install(Some(SAYS[0]))
+        .expect("the harness of this version");
+    let steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        // Hive's own hook before a call, by which the stream shows that it tells of hooks.
+        Step::Tool {
+            id: "call-1".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"ls"}"#.into(),
+            takes_ms: 0,
+            ends: ToolEnd::Result {
+                text: "Done.".into(),
+            },
+        },
+        Step::Stop,
+        Step::Await(Awaited::FollowUp),
+        Step::End { exit: 0 },
+    ];
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let keeper = Keeper {
+        act_most: 1_500,
+        ..helper(&kit, AGAIN_MOST)
+    };
+    let (daemon, launched, session, folder) = one_session_kept_by(daemon, home.folder(), keeper);
+    let rests = launched.rests();
+    daemon.within("the session rests", || rests.busy(session).is_none());
+    let own = busy_keeper(&folder);
+    daemon
+        .ask(&launched, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    assert_eq!(rests.busy(session), Some(Busy::Prompted));
+    daemon.within("the prompt is given up", || {
+        daemon.diagnosed().contains("is given up") && left_pending(&folder) == 0
+    });
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    daemon.within("the session rests again", || rests.busy(session).is_none());
 }
 
 /// An intake that asks the part at each line whether it may hold a session, as the daemon asks at each
