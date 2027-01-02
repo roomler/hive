@@ -31,21 +31,23 @@
 //! (`keeper_is_gone`). Only where a record tells no start are times of day put in an order, and never against a keeper
 //! that answers.
 //!
-//! A session that ends by itself, with no stop, gets its end in the log from the part (`Ender`), since a harness
-//! that is killed, or whose hook does not reach Hive, tells of none: `closed` where its process ended with the
-//! exit code 0, `crashed` with another, `killed` where a signal ended it on Linux or macOS, and `lost` where
-//! nothing says how it ended, as where it ended while no daemon ran and its keeper is gone. Where a keeper went without
-//! a word, no end is written before its harness is gone. A loss is at the last
-//! time that the session showed life, as every loss is (`Tree::lost_at`), and not at the time at which the part
-//! found it. Where an end of the session stands already, by the rule of the tree, the part writes none. One that
-//! stands no more, since the session went on after it, counts for nothing, but where it was a stop that no
-//! person prompted the session after: a line that came after the record of the stop takes that back, and the
-//! session then ends `stopped` once more, by who stopped it. So it does while the part stops it, or a stop of it
-//! is kept that no person took back, whatever came after the record of that stop: the first hook of a session
-//! that was stopped as it started, or the end that a hook of the stopped harness told, which then counts for
-//! nothing. The part lets go of no session that ended or was stopped before an end of it stands in the log, and an end that the log does not take holds up no other. A
-//! session that somebody resumed by hand in a terminal runs in a process that no keeper holds: the part writes
-//! no loss of it, and the daemon's watch of the processes that the hooks name says when it ends.
+//! A session that ends by itself, with no stop, gets its end in the log from the part (`Ender`), since a harness that
+//! is killed, or whose hook does not reach Hive, tells of none: `closed` where its process ended with the exit code
+//! 0, `crashed` with another, `killed` where a signal ended it on Linux or macOS, and `lost` where nothing says how
+//! it ended, as where it ended while no daemon ran and its keeper is gone. Where a keeper went without a word, no end
+//! is written before its harness is gone. A loss is at the last time that the session showed life, as every loss is
+//! (`Tree::lost_at`), and not at the time at which the part found it. Where an end of the session stands already, by
+//! the rule of the tree, the part writes none. One that stands no more, since the session went on after it, counts
+//! for nothing, but where it was a stop that no person prompted the session after: a line that came after the record
+//! of the stop takes that back, and the session then ends `stopped` once more, by who stopped it. So it does while
+//! the part stops it, or a stop of it is kept that no person took back, whatever came after the record of that stop:
+//! the first hook of a session that was stopped as it started, or the end that a hook of the stopped harness told,
+//! which then counts for nothing. The part lets go of no session that ended or was stopped before an end of it stands
+//! in the log, and an end that the log does not take holds up no other. A session that somebody resumed by hand in a
+//! terminal runs in a process that no keeper holds: the part writes no loss of it, and the daemon's watch of the
+//! processes that the hooks name says when it ends. Where the log holds no end of the harness that Hive started, the
+//! part writes the loss of that one at the time at which the other process took the session up. So the session goes
+//! on, and the log says whose process runs it (`Last::in_it_since` of the run tree).
 //!
 //! Of a session that ended before it started, as one whose harness refused an option, the log holds no start, and the
 //! run that its launch opened would stand as one that runs for ever. The part records the end `not_started` of that run
@@ -275,6 +277,7 @@ use hive_store::contract::{Entry, Projection as _, Scope, StoreError, Stored};
 
 use super::acts::{Acting, NotLet, by_steer};
 use super::commands::{Commands, LaunchSeams, Recorded, text_of};
+use super::ending::{Own, Processes};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
 use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, start_of, the_prompt};
@@ -4041,7 +4044,7 @@ impl Worker {
             Some(false) => {}
             None => return not_yet("whether the log holds it is not known".into()),
         }
-        match self.ends_launch(&launching, run_end, false) {
+        match self.ends_launch(&launching, run_end, (ran.is_some(), false)) {
             Ok(wrote) => {
                 if let Some(folder) = &ran {
                     unstarted(folder, wrote == Some(true));
@@ -4059,6 +4062,8 @@ impl Worker {
     /// Writes the ends of the launch `launching` that did not begin: that of its session, where it has none, and that of its
     /// run under the id `run_end`, where that goes on for nobody else. It says whether it wrote that of the session.
     /// `None` where `unless_it_works` is set and the log says that the session works ([`works`]): it writes nothing then.
+    /// Where no harness of it can have run, as `may_have_run` says, the end of the session stands right behind the record of
+    /// the launch, whenever it is written (`ending.rs`).
     ///
     /// # Errors
     ///
@@ -4067,7 +4072,7 @@ impl Worker {
         &self,
         launching: &Launching,
         run_end: Option<EventId>,
-        unless_it_works: bool,
+        (may_have_run, unless_it_works): (bool, bool),
     ) -> Result<Option<bool>, String> {
         let session_ended = EventFields {
             id: launching.end,
@@ -4094,17 +4099,22 @@ impl Worker {
             ..session_ended.clone()
         });
         let (run, agent) = (launching.run, launching.agent);
-        let session = launching.session;
+        let (session, launch) = (launching.session, launching.event);
         let found = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
         let finds = Arc::clone(&found);
         let written = self.writer.write(Box::new(move |writing| {
             let (mut ended, mut over, mut at_work) = (false, false, false);
+            let (mut recorded, mut processes) = (None, Processes::default());
             let mut read = Ok(());
             writing.view(&mut |reader| {
                 read = each_stored(reader, &Scope::Session(session), &mut |stored| {
                     at_work |= unless_it_works && works(&stored.event);
                     if let ReadEvent::Read(event) = &stored.event {
                         ended |= matches!(event.data, Data::SessionEnded(_));
+                        processes.takes(event);
+                        if event.id == launch {
+                            recorded = Some(event.at);
+                        }
                     }
                 })
                 .and_then(|()| {
@@ -4121,9 +4131,17 @@ impl Worker {
             if at_work {
                 return Ok(());
             }
-            finds.1.store(!ended, Ordering::SeqCst);
+            let own = match recorded {
+                Some(recorded) if !may_have_run => Own::NeverBegan(recorded),
+                _ => Own::Ran(session_ended.at),
+            };
+            let at = (processes.end(own, session_ended.id)).filter(|_| !ended);
+            finds.1.store(at.is_some(), Ordering::SeqCst);
             let texts = [
-                (!ended).then_some(session_ended),
+                at.map(|at| EventFields {
+                    at,
+                    ..session_ended
+                }),
                 run_ended.filter(|_| !over),
             ]
             .into_iter()
@@ -4259,7 +4277,7 @@ impl Worker {
             Ok(true) => return not_yet("a hook of it is not in the log yet"),
             Err(error) => return not_yet(&format!("the spool does not read: {error}")),
         }
-        match self.ends_launch(launching, launching.run_end, true) {
+        match self.ends_launch(launching, launching.run_end, (true, true)) {
             Ok(Some(_)) => Ok(()),
             Ok(None) => goes_on(
                 "before the session had its brief, and the log holds a prompt or a turn of it",
@@ -5437,12 +5455,11 @@ impl Ender {
     /// more and no person prompted the session after it, the end is that stop again. So it is while a stop is
     /// kept that nobody took back ([`stop_meant`]), also where the session was resumed since: the hook of a
     /// session that was stopped as it started comes as a resume. An end of another cause does not stand then,
-    /// since the harness that Hive stops tells one by its hook, and the stop is written after it. Where no stop
-    /// is meant, the session was
-    /// resumed since its last end and nothing says how it ended, it writes none: the session runs in a process
-    /// of the person, whose end the watch of the processes sees. The end is at `seen`, when the
-    /// part saw it, and a loss at the last time that the session showed life: that of its launch, where the log
-    /// holds no start of it.
+    /// since the harness that Hive stops tells one by its hook, and the stop is written after it. The end is at
+    /// `seen`, when the part saw it, and a loss at the last time that the session showed life: that of its launch,
+    /// where the log holds no start of it. Where no stop is meant and a process of the person is in the session, the
+    /// end stands before the start of that one, or none is written where the log holds it already (`ending.rs`): the
+    /// watch of the processes sees when that one ends.
     ///
     /// Where the keeper went without a word on its harness (`code` is `None`), it writes nothing before that harness is
     /// gone, and gives an error, so that it is asked again: a session whose harness runs did not end, whether a stop is
@@ -5543,7 +5560,8 @@ impl Ender {
         let written = self.writer.write(Box::new(move |writing| {
             let (mut launch, mut ended, mut read) = (None, false, Ok(()));
             let mut last = None;
-            let (mut stopped, mut resumed) = (None, false);
+            let mut stopped = None;
+            let mut processes = Processes::default();
             // When Hive last took an end back since the harness ran on (`inbox/unstopped.rs`).
             let mut taken_back = None;
             let mut meant_by = None;
@@ -5554,10 +5572,11 @@ impl Ender {
                         if meant == Some(event.id) {
                             meant_by.clone_from(&event.actor);
                         }
+                        processes.takes(event);
                         match &event.data {
                             Data::SessionLaunched(_) => launch = Some((event.node, event.at)),
                             Data::SessionEnded(end) => {
-                                (ended, resumed, last) = (true, false, Some(event.id));
+                                (ended, last) = (true, Some(event.id));
                                 stopped = (end.cause == EndCause::Stopped {})
                                     .then(|| event.actor.clone())
                                     .flatten();
@@ -5566,7 +5585,7 @@ impl Ender {
                             Data::SessionResumed(_) if event.source == Source::Hive => {
                                 (ended, taken_back) = (false, taken_back.max(Some(event.at)));
                             }
-                            Data::SessionResumed(_) => (stopped, resumed) = (None, true),
+                            Data::SessionResumed(_) => stopped = None,
                             Data::SessionPrompted(_)
                                 if matches!(event.actor, Some(Actor::Person { .. })) =>
                             {
@@ -5589,9 +5608,6 @@ impl Ender {
                 .map(|end| end.at);
             let stands = told.is_none() && record.map_or(ended, |record| record.end.is_some());
             let stopped = meant_by.or(stopped);
-            if resumed && stopped.is_none() && cause == (EndCause::Lost {}) {
-                return Ok(());
-            }
             if let Some(last) = last.filter(|_| stands) {
                 let _ = found.set(last);
             }
@@ -5603,9 +5619,22 @@ impl Ender {
             let (Some((node, launched)), false) = (launch, stands) else {
                 return Ok(());
             };
-            let at = match cause {
+            let seen = match cause {
                 EndCause::Lost {} => tree.lost_at(session).unwrap_or(launched).min(seen),
                 _ => seen,
+            };
+            let id = EventId::new(now, random);
+            // A stop is the word of the person on the session. Each other end is that of the process of Hive alone.
+            let at = match &stopped {
+                Some(_) => Some(seen),
+                None => processes.end(Own::Ran(seen), id),
+            };
+            let Some(at) = at else {
+                // Another process is in the session, and the one of Hive is over by an end that the log holds.
+                if let Some(last) = last {
+                    let _ = found.set(last);
+                }
+                return Ok(());
             };
             // Of two ends at one time the one of the later id stands, so the stop comes after the end told.
             let after = |told: Timestamp| {
@@ -5620,7 +5649,6 @@ impl Ender {
                 Some(_) => EndCause::Stopped {},
                 None => cause,
             };
-            let id = EventId::new(now, random);
             let end = EventFields {
                 id,
                 at,

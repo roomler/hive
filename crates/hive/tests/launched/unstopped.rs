@@ -1711,6 +1711,7 @@ fn a_launch_cut_before_its_keeper_started_ends_once_as_one_that_did_not_begin() 
     std::fs::write(folder.join(KEPT), kept).expect("the record");
     let told = Told::before(&daemon.memory, false);
     daemon.writer = Arc::clone(&told) as Arc<dyn Write>;
+    daemon.clock = after_the_start(3_600_000);
     told.holds.store(true, Ordering::SeqCst);
     let mut next = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
     daemon.start(&mut next);
@@ -1725,6 +1726,13 @@ fn a_launch_cut_before_its_keeper_started_ends_once_as_one_that_did_not_begin() 
     });
     assert_eq!(ends(&daemon), ["lost"]);
     assert_eq!(run_ends(&daemon), [RunOutcome::NotStarted]);
+    // The start of the person's own terminal on it may reach the log later, and stands behind this end.
+    let at = |kind| of_kind(&daemon, kind).remove(0).at.unix_millis();
+    assert_eq!(
+        at("session.ended") - at("session.launched"),
+        1,
+        "the end stands where it was looked for, an hour later: look at launched/ending.rs"
+    );
 }
 
 mod runs;
