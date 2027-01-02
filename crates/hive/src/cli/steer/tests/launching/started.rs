@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 
+use hive_core::event::secret::Delivery;
 use serde_json::{Value, json};
 
 use super::super::super::session::Daemon;
@@ -301,6 +302,8 @@ fn a_session_that_pays_by_a_key_says_on_which_account_and_what_is_left_today() {
     let at = At::new("steer-launch-pays");
     at.set_up(".claude-paid");
     at.set_up(".claude-spare");
+    let keys = ["paid", "spare"].map(|name| (name, Delivery::Environment));
+    at.stores(&keys);
     let placed = |on: &str| {
         let (kind, mut data) = decided("advise", DEEP, None);
         data["placement"]["account"] = json!({"kind": "listed", "account": on});

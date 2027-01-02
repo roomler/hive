@@ -11,14 +11,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hive_core::clock::Draw;
+use hive_core::event::secret::Delivery;
+use hive_core::handle::{Handle, Reach, Scope};
 use hive_core::id::{NodeId, RANDOM_BYTES, WorkspaceId};
 use hive_core::place::System;
 use hive_core::time::Timestamp;
 use hive_registry::file::Disk as FilesOnDisk;
 use hive_testkit::runner::home::Home as TestHome;
+use hive_vault::backends::Secret;
+use hive_vault::vault::Add;
 use serde_json::{Value, json};
 
-use super::super::brought::{LINES, SET_UP_FIRST};
+use super::super::brought::{LINES, SET_UP_FIRST, no_session_on};
 use super::super::launch::{
     self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_ASKED_OF_BOTH, NOT_ASKED_OF_EVENTS,
     NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID, NOT_STARTED, TEXT_MOST,
@@ -30,8 +34,8 @@ use crate::cli::client::{Answered, Api, Commanded};
 use crate::cli::code::Code;
 use crate::cli::out::{Out, Style};
 use crate::cli::words::{Asked, Call, engine};
-use crate::daemon::defined::folder_there;
-use crate::daemon::ids::{kept, write_ids};
+use crate::daemon::defined::{OfFiles, folder_there};
+use crate::daemon::ids::{kept, read_ids, write_ids};
 use crate::daemon::launched::closed;
 use crate::daemon::launched::conversation::testing::others_may_write;
 use crate::daemon::launched::said::{self, NO_YES};
@@ -42,6 +46,8 @@ use crate::daemon::sources::SystemClock;
 use crate::enforce::launch::lost;
 use crate::setup::claude::files::OsFiles;
 use crate::setup::claude::{Context, OsDaemon, run as setup};
+use crate::vault::open_over;
+use crate::vault::tests::Store;
 
 mod started;
 
@@ -801,7 +807,33 @@ fn a_prompt_goes_to_the_session_with_its_text() {
     }
 }
 
+/// The handle of the key of the account `name`, which pays by one.
+fn handle(name: &str) -> String {
+    format!("vault:orchard/{name}")
+}
+
 impl At {
+    /// Makes the vault of the home with an invented key of each account of `names`, for the use that stands beside it.
+    fn stores(&self, names: &[(&str, Delivery)]) {
+        let store = Store(Arc::default());
+        let node = fake::NODE.parse().expect("the node");
+        let vault = open_over(&self.hive(), node, Ok(Box::new(store))).expect("the vault opens");
+        for (name, delivery) in names {
+            let add = Add {
+                handle: Handle::try_from(handle(name)).expect("a handle"),
+                backend: None,
+                delivery: Some(*delivery),
+                scope: Scope {
+                    projects: Reach::Every {},
+                    roles: Reach::Every {},
+                    nodes: Reach::Every {},
+                },
+            };
+            let value = Secret::new(b"sk-ant-invented-plum-5b1a90d2".to_vec());
+            vault.add(add, value).expect("it is stored");
+        }
+    }
+
     /// Sets up the profile in the folder `name` of the person for the home, as `hive setup claude` does.
     fn set_up(&self, name: &str) {
         self.set_up_for(&self.hive(), name);
@@ -1236,8 +1268,12 @@ fn a_daemon_that_finds_another_list_is_told_from_one_that_refuses() {
 
 /// An account of the accounts file with one profile, of the kind `kind`.
 fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
+    let key = match kind {
+        "api" => format!("key = \"{}\"\n", handle(name)),
+        _ => String::new(),
+    };
     format!(
-        "[[account]]\nid = \"019af463-8f9b-7003-8203-0405060708{n:02}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"{kind}\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/{profile}\"\n\n"
+        "[[account]]\nid = \"019af463-8f9b-7003-8203-0405060708{n:02}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"{kind}\"\n{key}\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = \"~/{profile}\"\n\n"
     )
 }
 
@@ -1256,6 +1292,7 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
         account(5, "gone", "subscription", ".claude-gone"),
     ];
     at.write("hive/accounts.toml", &accounts.concat());
+    at.stores(&[("paid", Delivery::Environment)]);
     for profile in [".claude", ".claude-studio", ".claude-paid", ".claude-other"] {
         if profile == ".claude-other" {
             at.set_up_for(&at.folder("other-hive"), profile);
@@ -1314,8 +1351,8 @@ fn each_profile_that_the_launch_may_run_on_is_listed_once() {
     assert!(!at.said().contains(".claude-other"), "{}", at.said());
 }
 
-/// Where the one account of the list pays by a key, the launch goes to the daemon, which says whether the session
-/// gets that key.
+/// Where the one account of the list pays by a key that the vault holds, the launch goes to the daemon, which says whether
+/// the session gets that key in its project.
 #[test]
 fn a_launch_goes_to_the_daemon_where_the_one_account_pays_by_a_key() {
     let at = At::new("steer-launch-by-key");
@@ -1323,6 +1360,7 @@ fn a_launch_goes_to_the_daemon_where_the_one_account_pays_by_a_key() {
         "hive/accounts.toml",
         &account(3, "paid", "api", ".claude-paid"),
     );
+    at.stores(&[("paid", Delivery::Environment)]);
     at.set_up(".claude-paid");
     let shop = at.folder("shop");
     for words in WAYS {
@@ -1341,6 +1379,7 @@ fn an_account_that_pays_by_a_key_gets_no_launch_where_hive_could_not_count() {
     let at = At::new("steer-launch-uncounted");
     let paid = account(3, "paid", "api", ".claude-paid");
     let both = account(1, "home", "subscription", ".claude") + &paid;
+    at.stores(&[("paid", Delivery::Environment)]);
     at.set_up(".claude-paid");
     let transcripts = at.home.folder().join("person/.claude-paid/projects");
     std::fs::create_dir_all(&transcripts).expect("the folder of the transcripts");
@@ -1565,7 +1604,7 @@ fn a_default_profile_that_no_account_names_counts_for_nothing() {
 
 /// Where the first account names a default profile that Hive did not set up, or not any more, the launch goes on the second
 /// one. So the command says of the first that no session starts there, by its name, and not that nothing would report this
-/// one. Without the second account it says that, and launches nothing.
+/// one. Without the second account it says the same and launches nothing.
 #[test]
 fn a_default_profile_of_the_list_that_was_not_set_up_is_said_by_its_name() {
     let at = At::not_set_up("steer-launch-taken-back");
@@ -1575,7 +1614,7 @@ fn a_default_profile_of_the_list_that_was_not_set_up_is_said_by_its_name() {
     let own = account(1, "own", "subscription", ".claude");
     let studio = account(2, "studio", "subscription", ".claude-studio");
     let shop = at.folder("shop");
-    let says = "Hive starts no session on the default profile, which is the profile of the account own: Hive did not set it up, so nothing would report the session: run hive setup claude first.\n";
+    let says = "Hive starts no session on the default profile, which is the profile of the account own: Hive did not set up this profile, so nothing would report the session: run hive setup claude first.\n";
     for (list, goes) in [(format!("{own}{studio}"), true), (own.clone(), false)] {
         at.write("hive/accounts.toml", &list);
         for words in WAYS {
@@ -1583,8 +1622,89 @@ fn a_default_profile_of_the_list_that_was_not_set_up_is_said_by_its_name() {
             let ran = at.launch(&stub, &shop, words, b"yes\n");
             let sent = stub.commands.borrow().len();
             assert_eq!(sent, usize::from(goes), "{}", ran.errors);
-            assert_eq!(ran.errors.contains(says), goes, "{}", ran.errors);
-            assert_eq!(ran.errors.contains(SET_UP_FIRST), !goes, "{}", ran.errors);
+            assert!(ran.errors.contains(says), "{}", ran.errors);
+            assert!(!ran.errors.contains(SET_UP_FIRST), "{}", ran.errors);
+        }
+    }
+}
+
+/// Each reason for which no session can start on an account, whatever the project is, is one of the launch and one of the
+/// list of the accounts, in the same words. The launch goes on the account that is left, and nowhere without it. An
+/// account of which neither says anything takes the launch.
+#[test]
+fn the_launch_and_the_list_of_the_accounts_say_the_same_of_each_account() {
+    let at = At::new("steer-launch-beside");
+    let folder = |name: &str| at.home.folder().join("person").join(name);
+    for name in ["spare", "off", "stripped", "paid", "helper", "stored"] {
+        at.set_up(&format!(".claude-{name}"));
+    }
+    at.write("person/.claude-off/remote-settings.json", REFUSES);
+    at.write("person/.claude-stripped/settings.json", "{}");
+    std::fs::create_dir_all(folder(".claude-bare")).expect("a folder that nobody set up");
+    at.set_up_for(&at.folder("other-hive"), ".claude-other");
+    at.stores(&[
+        ("helper", Delivery::Helper),
+        ("stored", Delivery::Environment),
+    ]);
+    let spare = account(1, "spare", "subscription", ".claude-spare");
+    let own = |name: &str, kind: &str| account(2, name, kind, &format!(".claude-{name}"));
+    let keyless = own("paid", "api").replace("key = ", "# key = ");
+    let codex = own("codex", "subscription").replace("claude-code", "codex");
+    let elsewhere = own("paid", "api").replace("\"anthropic\"", "\"openai\"");
+    link_to(&folder(".claude-spare"), &folder(".claude-shared"));
+    let shop = at.folder("shop");
+    for (name, entry, says) in [
+        ("codex", codex, "it has no profile of Claude Code"),
+        ("gone", own("gone", "subscription"), "which is not there"),
+        ("bare", own("bare", "subscription"), "Hive did not set up"),
+        ("other", own("other", "subscription"), "Hive did not set up"),
+        (
+            "off",
+            own("off", "subscription"),
+            "`disableAllHooks` in the profile",
+        ),
+        (
+            "stripped",
+            own("stripped", "subscription"),
+            "not set up for Hive",
+        ),
+        ("paid", keyless, "names none for it"),
+        ("paid", elsewhere, "with a key of anthropic alone"),
+        ("paid", own("paid", "api"), "holds no handle"),
+        ("helper", own("helper", "api"), "has the delivery helper"),
+        (
+            "shared",
+            own("shared", "subscription"),
+            "has the folder of the account spare",
+        ),
+        ("stored", own("stored", "api"), ""),
+        ("own", account(2, "own", "subscription", ".claude"), ""),
+    ] {
+        at.write("hive/accounts.toml", &(spare.clone() + &entry));
+        let ids = read_ids(&at.hive()).expect("the ids").expect("a home");
+        let person = Some(at.home.folder().join("person"));
+        let files = OfFiles::read(&at.hive(), ids, &FilesOnDisk, person);
+        let listed = no_session_on(&files, &files.snapshot(), &[], &|| Ok(None));
+        let why = match &listed[..] {
+            [] => "",
+            [(of, why)] if of == name => why,
+            _ => panic!("{name}: {} accounts", listed.len()),
+        };
+        assert_eq!(why.is_empty(), says.is_empty(), "{name}");
+        assert!(why.contains(says), "{name}: {says}");
+        // The second account has the folder of the first, so it takes no session with the first alone.
+        let alone = (name != "shared").then_some((&entry, says.is_empty()));
+        for (list, goes) in [(&(spare.clone() + &entry), true)].into_iter().chain(alone) {
+            at.write("hive/accounts.toml", list);
+            for words in WAYS {
+                let stub = takes();
+                let ran = at.launch(&stub, &shop, words, b"yes\n");
+                let sent = stub.commands.borrow().len();
+                assert_eq!(sent, usize::from(goes), "{name}: {}", ran.errors);
+                let starts_none = ran.errors.contains("Hive starts no session on ");
+                assert_eq!(starts_none, !why.is_empty(), "{name}: {}", ran.errors);
+                assert!(ran.errors.contains(why), "{name}: {}", ran.errors);
+            }
         }
     }
 }
