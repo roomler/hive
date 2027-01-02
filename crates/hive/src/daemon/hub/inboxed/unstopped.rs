@@ -277,7 +277,10 @@ fn a_session_that_a_stop_did_not_end_goes_on_and_the_person_has_one_item_about_i
 /// end is taken back and the person has one item, which says who had the agent rotated, and no other word of a stop.
 #[test]
 fn a_session_that_a_rotation_did_not_end_goes_on_and_the_person_has_one_item_about_it() {
-    for (by_a_person, who) in [(true, "You had the agent"), (false, "A rule had the agent")] {
+    for (by_a_person, who) in [
+        (true, "You had the session"),
+        (false, "A rule had the session"),
+    ] {
         let mut case = Case::not_stopped(true);
         let end = case.rotated(by_a_person);
         assert_eq!(case.state().0, "ended");
@@ -297,6 +300,79 @@ fn a_session_that_a_rotation_did_not_end_goes_on_and_the_person_has_one_item_abo
         case.over(end);
         assert_eq!(case.items(), Vec::<Value>::new());
     }
+}
+
+/// A rotation that was given up and that ended its session all the same is told once, in place of the item that said that
+/// the session goes on. The end that stands stays: it is that of the rotation, and no stop of the person.
+#[test]
+fn a_rotation_that_came_too_late_is_told_once() {
+    for (by_a_person, who) in [
+        (true, "You had the session"),
+        (false, "A rule had the session"),
+    ] {
+        for is_told in [true, false] {
+            let mut case = Case::not_stopped(true);
+            let given_up = case.rotated(by_a_person);
+            case.clock.advance(ms(20_000));
+            if is_told {
+                case.told_of(given_up, Found::Runs(4321), true);
+                // Nobody writes that it came late while the session goes on.
+                case.told_of(given_up, Found::EndedLate, true);
+                assert_eq!(case.written(), [1, 1, 0], "{who}");
+                case.clock.advance(ms(5_000));
+                case.rotated(by_a_person);
+            }
+            for restarts in [false, true] {
+                if restarts {
+                    case.restarts();
+                }
+                case.told_of(given_up, Found::EndedLate, true);
+                let told = usize::from(is_told);
+                assert_eq!(case.written(), [told, 1 + told, told], "{who}, {restarts}");
+                let end = &case.state().1;
+                assert_eq!(end["cause"], json!({"kind": "rotated"}), "{who}");
+                let end = of_kind(&case.hubbed, "session.ended").pop();
+                for taken in of_kind(&case.hubbed, "needs_you.withdrawn") {
+                    let end = end.as_ref().expect("the end");
+                    assert_eq!(taken["data"]["cause"], end["id"], "what the end took away");
+                }
+                if restarts {
+                    // The words are in the store of the daemon before.
+                    assert_eq!(case.items().len(), 1, "{who}");
+                    continue;
+                }
+                let words = case.words();
+                for part in [who, "ended after that all the same", "No new session began"] {
+                    assert!(words.contains(part), "{part}: {words}");
+                }
+            }
+        }
+    }
+}
+
+/// A stop of the person after a rotation is theirs: nothing is written of the rotation from then on, so the end of that
+/// stop is not taken back for it.
+#[test]
+fn nothing_is_told_of_a_rotation_once_the_person_stopped_the_session() {
+    let mut case = Case::not_stopped(true);
+    let given_up = case.rotated(true);
+    case.clock.advance(ms(20_000));
+    case.told_of(given_up, Found::Runs(4321), true);
+    case.clock.advance(ms(5_000));
+    case.ends(true, 0);
+    for found in [
+        Found::Runs(4321),
+        Found::Unknown(Some(4321)),
+        Found::EndedLate,
+    ] {
+        case.told_of(given_up, found, true);
+        assert_eq!(case.written(), [1, 1, 0], "{found:?}");
+        let end = &case.state().1;
+        assert_eq!(end["cause"], json!({"kind": "stopped"}), "{found:?}");
+    }
+    case.told(Found::Runs(4321));
+    assert_eq!(case.written(), [2, 2, 1]);
+    assert!(case.words().starts_with("You stopped the session"));
 }
 
 /// The command that ends the harness is one whole row wherever a terminal of 80 columns shows the item, so that it can

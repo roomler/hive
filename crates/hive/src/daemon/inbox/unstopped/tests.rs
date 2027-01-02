@@ -49,6 +49,7 @@ fn an_end_that_stands_is_taken_back_after_its_time() {
         interrupts: Vec::new(),
         stands,
         last: Timestamp::from_unix_millis(Timestamp::MIN.unix_millis() + last).ok(),
+        end: None,
     };
     let (resumed, raised) = ("session.resumed", "needs_you.raised");
     let runs = Harness::Runs(4321);
@@ -123,18 +124,8 @@ fn a_question_says_who_asked_for_the_end_and_what_becomes_of_the_agent() {
             "You stopped the session",
             false,
         ),
-        (
-            EndCause::Rotated {},
-            &person,
-            "You had the agent of the session",
-            true,
-        ),
-        (
-            EndCause::Rotated {},
-            &rule,
-            "A rule had the agent of the session",
-            true,
-        ),
+        (EndCause::Rotated {}, &person, "You had the session", true),
+        (EndCause::Rotated {}, &rule, "A rule had the session", true),
     ] {
         let asked = Asked::of(cause, Some(actor)).expect("a command of Hive");
         for harness in [
@@ -145,6 +136,30 @@ fn a_question_says_who_asked_for_the_end_and_what_becomes_of_the_agent() {
             let words = question(session, asked, harness, true);
             assert!(words.starts_with(&format!("{begins} {session}")), "{words}");
             assert_eq!(words.contains("No new session begins."), no_new, "{words}");
+        }
+    }
+    for (actor, begins) in [
+        (&person, "You had the session"),
+        (&rule, "A rule had the session"),
+    ] {
+        let asked = Asked::of(EndCause::Rotated {}, Some(actor)).expect("a command of Hive");
+        let runs = question(session, asked, Harness::Runs(4321), true);
+        for part in [begins, "Hive gave that up, so the session goes on."] {
+            assert!(runs.contains(part), "{part}: {runs}");
+        }
+        for part in ["every minute", "by hand", "taskkill"] {
+            assert!(!runs.contains(part), "{part}: {runs}");
+        }
+        let late = question(session, asked, Harness::EndedLate, true);
+        for part in [
+            begins,
+            "ended after that all the same",
+            "No new session began",
+        ] {
+            assert!(late.contains(part), "{part}: {late}");
+        }
+        for found in Found::ALL {
+            assert!(!asked.seen(found).contains("trying to stop"), "{found:?}");
         }
     }
     for cause in [EndCause::Closed {}, EndCause::Lost {}] {
@@ -242,13 +257,13 @@ fn the_id_of_an_item_is_that_of_its_stop_its_sort_and_its_number() {
     let ((session, stop), (_, later)) = (of(1), of(2));
     let mut ids = Vec::new();
     for stop in [stop, later] {
-        for runs in [true, false] {
+        for found in Found::ALL {
             for number in [0, 1] {
-                let id = item_of(session, stop, runs, number).expect("an id");
+                let id = item_of(session, stop, found, number).expect("an id");
                 assert!(!ids.contains(&id));
                 ids.push(id);
             }
         }
     }
-    assert_eq!(item_of(session, stop, true, 0), Some(ids[0]));
+    assert_eq!(item_of(session, stop, Found::Runs, 0), Some(ids[0]));
 }

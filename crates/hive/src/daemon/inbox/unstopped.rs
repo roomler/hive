@@ -11,6 +11,7 @@
 //! |---|---|
 //! | The harness runs: the process of its id, of its time of creation and of this boot | `session.resumed`, where an end stands, and an item that says so |
 //! | The system does not say whether it runs | no `session.resumed`: an item that says that Hive does not know |
+//! | It ended, though Hive had given the rotation up | an item that says so, and the end that stands stays |
 //!
 //! **Nothing is written of what the log does not hold**: a session that Hive did not launch, or a stop that is not
 //! recorded. A process that can be no harness, as the first one of the system or the daemon itself, is taken for one that
@@ -26,7 +27,10 @@
 //! it asked and nothing goes in. A session has one at a time. A later stop, and another thing that the part found, take it
 //! away and raise another one. What was told last of a stop is not told again, however often the daemon starts, and not
 //! after the person has seen it either. It says who asked for the end, and of a rotation that no new session begins: the
-//! part gives the next one up as it finds that the one before runs on. Nothing in the inbox takes such an item away. The
+//! part gives the rotation up as it finds that the session before may run on, and asks for the end of that one no more. So
+//! the item of one that runs names no command that ends it. What was asked before that may still be carried out: the item that says so takes
+//! the place of the first one. Of a rotation nothing is written once a later stop is recorded, which is told in its place.
+//! Nothing in the inbox takes such an item away. The
 //! part does it ([`Write::stop_over`](crate::daemon::served::Write::stop_over)) at each end of the session that it makes
 //! stand, and where the person prompts the session after the stop.
 //!
@@ -58,6 +62,8 @@ pub enum Harness {
     Runs(u32),
     /// The system does not say whether it runs. It was the process of this id, where the part knows one.
     Unknown(Option<u32>),
+    /// It ended, after the rotation that had asked for that was given up.
+    EndedLate,
 }
 
 impl Harness {
@@ -70,6 +76,37 @@ impl Harness {
             Self::Runs(process) if can_be(process) => self,
             Self::Unknown(process) => Self::Unknown(process.filter(|process| can_be(*process))),
             Self::Runs(_) => Self::Unknown(None),
+            Self::EndedLate => self,
+        }
+    }
+
+    /// What an item says of it.
+    const fn found(self) -> Found {
+        match self {
+            Self::Runs(_) => Found::Runs,
+            Self::Unknown(_) => Found::Unknown,
+            Self::EndedLate => Found::EndedLate,
+        }
+    }
+}
+
+/// What an item about a stop says of the harness. A stop has one item at a time, and another one for each of these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Found {
+    Runs,
+    Unknown,
+    EndedLate,
+}
+
+impl Found {
+    const ALL: [Self; 3] = [Self::Runs, Self::Unknown, Self::EndedLate];
+
+    /// Its word in the id of the item.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Unknown => "unknown",
+            Self::EndedLate => "ended-late",
         }
     }
 }
@@ -108,7 +145,7 @@ impl Asked {
             Self::RotationByRule => "A rule",
         };
         format!(
-            "{who} had the agent of the session {session} go on in a new session, and Hive could not end this one first"
+            "{who} had the session {session} end for its agent to go on in a new one, and Hive could not carry that out"
         )
     }
 
@@ -117,6 +154,25 @@ impl Asked {
         match self {
             Self::Stop => "",
             Self::Rotation | Self::RotationByRule => "No new session begins. ",
+        }
+    }
+
+    /// Whether it is given up where it cannot be carried out.
+    const fn is_given_up(self) -> bool {
+        matches!(self, Self::Rotation | Self::RotationByRule)
+    }
+
+    /// What follows the one option of an item that says `found`.
+    const fn seen(self, found: Found) -> &'static str {
+        match (self, found) {
+            (Self::Stop, _) => {
+                "The point leaves the inbox. Hive goes on trying to stop the session."
+            }
+            (_, Found::Unknown) => {
+                "The point leaves the inbox. Hive goes on looking whether the session runs."
+            }
+            (_, Found::Runs) => "The point leaves the inbox. The session goes on.",
+            (_, Found::EndedLate) => "The point leaves the inbox.",
         }
     }
 }
@@ -139,19 +195,15 @@ pub struct NotStopped {
 /// Asks once more whether what the part found holds, in the job that writes it. It runs on the thread of the writer.
 pub type Still = Box<dyn FnOnce() -> bool + Send>;
 
-/// The one option of the items, with what follows it.
-const SEEN: (&str, &str) = (
-    "I have seen it",
-    "The point leaves the inbox. Hive goes on trying to stop the session.",
-);
+/// The one option of the items.
+const SEEN: &str = "I have seen it";
 
 /// How many events of a session one read of the log takes.
 const PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("not zero");
 
-/// The id of the item number `number`, from 0, about the stop that `stop` records: of the one that says that the session
-/// runs, or of the one that says that Hive does not know.
-fn item_of(session: SessionId, stop: EventId, runs: bool, number: u32) -> Option<NeedsYouId> {
-    let what = if runs { "runs" } else { "unknown" };
+/// The id of the item number `number`, from 0, about the stop that `stop` records, which says `found` of the session.
+fn item_of(session: SessionId, stop: EventId, found: Found, number: u32) -> Option<NeedsYouId> {
+    let what = found.word();
     let named = ExternalId::from_reported(&format!("hive:stop:{stop}:{what}:{number}")).ok()?;
     Some(NeedsYouId::derived(session, &named))
 }
@@ -172,11 +224,21 @@ fn by_hand(process: u32, on_windows: bool) -> String {
 /// The question of the item about a stop of `session` that was `asked` for, of a daemon that runs on Windows or not. The
 /// command stands on the last line alone, so that no surface breaks it between two rows.
 fn question(session: SessionId, asked: Asked, harness: Harness, on_windows: bool) -> String {
+    let is_given_up = asked.is_given_up();
     let (asked, next) = (asked.words(session), asked.next());
     match harness {
+        Harness::Runs(process) if is_given_up => format!(
+            "{asked}: its harness still runs, as the process {process} of this node. \
+             Hive gave that up, so the session goes on. {next}\
+             What Hive had asked for may still end it in the next minutes, and then another point says so."
+        ),
+        Harness::EndedLate => format!(
+            "{asked}. Hive gave that up, and the session ended after that all the same. \
+             No new session began, so nobody goes on with its work. Continue the session to have that done."
+        ),
         Harness::Runs(process) => format!(
             "{asked}: its harness still runs, as the process {process} of this node. \
-             {next}Hive tries it again every minute, and this point goes by itself once the process has ended. \
+             Hive tries it again every minute, and this point goes by itself once the process has ended. \
              To end it by hand, run on this node:\n{}",
             by_hand(process, on_windows)
         ),
@@ -206,14 +268,15 @@ pub struct Ends {
     stands: bool,
     /// The time of its latest end, whether it stands or not.
     last: Option<Timestamp>,
+    /// The end that the log took last, whether it stands or not.
+    end: Option<EventId>,
 }
 
 /// An item about a stop, as the inbox holds it.
 struct Point {
     item: NeedsYouId,
     number: u32,
-    /// Whether it says that the session runs, and not that Hive does not know.
-    runs: bool,
+    found: Found,
     state: State,
 }
 
@@ -253,7 +316,7 @@ impl Ends {
                     Data::SessionLaunched(_) => ends.launched = true,
                     Data::SessionEnded(end) => {
                         ends.last = ends.last.max(Some(event.at));
-                        ends.stands = true;
+                        (ends.stands, ends.end) = (true, Some(event.id));
                         let asked = Asked::of(end.cause, event.actor.as_ref());
                         ends.stops.extend(asked.map(|asked| (event.id, asked)));
                     }
@@ -277,13 +340,13 @@ impl Ends {
     /// The items about the stop `stop` that `inbox` holds, the last one last.
     fn told_of(inbox: &Inbox, session: SessionId, stop: EventId) -> Vec<Point> {
         let of = |number| {
-            [true, false].into_iter().find_map(|runs| {
-                let item = item_of(session, stop, runs, number)?;
+            Found::ALL.into_iter().find_map(|found| {
+                let item = item_of(session, stop, found, number)?;
                 let state = inbox.entry(item)?.state();
                 Some(Point {
                     item,
                     number,
-                    runs,
+                    found,
                     state,
                 })
             })
@@ -392,7 +455,17 @@ pub fn told(
         return Ok(events);
     };
     let harness = harness.checked();
-    let runs = matches!(harness, Harness::Runs(_));
+    let found = harness.found();
+    // Who stopped the session after a rotation wants it ended, whatever became of that.
+    let last = ends.stops.last();
+    let holds = match found {
+        Found::EndedLate => ends.stands && last.is_some_and(|(_, asked)| asked.is_given_up()),
+        _ => !asked.is_given_up() || last.is_some_and(|(of, _)| *of == stop),
+    };
+    if !holds {
+        return Ok(events);
+    }
+    let runs = found == Found::Runs;
     let mut at = around.clock.now();
     if runs {
         // An end that a clock set back since left ahead of the time is taken back too, and once.
@@ -410,15 +483,20 @@ pub fn told(
     }
     let last = Ends::told_of(inbox, session, stop).pop();
     // What the person was told of this stop, where the part found the same as then.
-    let same = last.as_ref().filter(|last| last.runs == runs);
+    let same = last.as_ref().filter(|last| last.found == found);
     let mut others = ends.waiting(inbox, session);
     others.retain(|item| same.is_none_or(|same| same.item != *item));
-    let cause = (at, events.first().map_or(stop, |resumed| resumed.id));
+    let settled = if found == Found::EndedLate {
+        ends.end
+    } else {
+        events.first().map(|resumed| resumed.id)
+    };
+    let cause = (at, settled.unwrap_or(stop));
     events.extend(withdrawn(others, inbox, cause, around)?);
     let is_told =
         same.is_some_and(|same| same.state.waits() || matches!(same.state, State::Answered(_)));
     let number = last.as_ref().map_or(0, |last| last.number + 1);
-    let item = item_of(session, stop, runs, number);
+    let item = item_of(session, stop, found, number);
     let Some(item) = item.filter(|_| raises && !is_told) else {
         return Ok(events);
     };
@@ -428,8 +506,8 @@ pub fn told(
         kind: NeedsYouKind::Question {},
         question: body(&question(session, *asked, harness, cfg!(windows)))?,
         options: vec![NeedsYouOption {
-            text: body(SEEN.0)?,
-            then: body(SEEN.1)?,
+            text: body(SEEN)?,
+            then: body(asked.seen(found))?,
         }],
         recommended: None,
         deadline: None,
