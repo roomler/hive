@@ -22,6 +22,8 @@
 //!   so it asks nothing.
 //! - `hive steer over [<session>]`: the person says that a session is over of which Hive knows no process, which it
 //!   asks at a terminal alone. Without a session it lists those of which that can be said ([`over`]).
+//! - `hive steer budget`: lists the caps that the person set on what a run, a project or an account may spend, with what is
+//!   left, and sets, changes and takes one away, `budgets.set` ([`budget`]).
 //! - `hive steer rules`: shows the standing rules that the definition files declare, and with
 //!   `--confirm` confirms them as a whole, `inbox.rules.declared` and `inbox.rules.confirm` ([`rules`]).
 //!
@@ -33,6 +35,7 @@
 
 pub mod all;
 mod brought;
+pub mod budget;
 pub mod launch;
 pub mod over;
 pub mod rules;
@@ -54,10 +57,20 @@ pub const COMMAND: Command = Command {
     phase: 2,
     block: "B38",
     kind: Kind::Local,
-    about: "Turns steer on or off, launches, prompts and stops a session.",
+    about: "Turns steer on or off, runs sessions and caps what they spend.",
     words: &[],
     clashes: &[],
-    subcommands: &[ON, OFF, LAUNCH, PROMPT, STOP, PAUSE, OVER, RULES],
+    subcommands: &[
+        ON,
+        OFF,
+        LAUNCH,
+        PROMPT,
+        STOP,
+        PAUSE,
+        OVER,
+        budget::BUDGET,
+        RULES,
+    ],
     run: Run::Group,
 };
 

@@ -20,10 +20,13 @@
 //! no answer, so a name that is wider than it goes on in the next line. What became of the command
 //! stands on the screen under the same words ([`Ask::what`]).
 //!
+//! No key sets a budget. What the command line says of one stands in [`budget`].
+//!
 //! The session of a row is that of an item of NEEDS YOU, or the live one of a card
 //! ([`Page::session_of`]). Where no row is marked, or the marked row has no live session, a key
 //! says so and does nothing.
 
+pub mod budget;
 pub mod chat;
 pub mod inbox;
 

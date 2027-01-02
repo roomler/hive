@@ -317,7 +317,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive proposals` | 2 | B37 | yes | What the optimizer finds in your instruction files. |
 | `hive rotate` | 2 | B35 | no | Continues an agent in a new session. |
 | `hive sanitize` | 2 | B30 | yes | The sanitizer, on a text. |
-| `hive steer` | 2 | B38 | yes | Turns steer on or off, launches, prompts and stops a session. |
+| `hive steer` | 2 | B38 | yes | Turns steer on or off, runs sessions and caps what they spend. |
 | `hive project` | 2 | B27 | yes | Projects that moved or are gone, to confirm them. |
 | `hive tasks` | 3 | B42 | yes | The tasks of the runs, and who has to tick what is open in each. |
 | `hive plan` | 3 | B45 | no | A plan for a goal, before it runs. |
