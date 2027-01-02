@@ -16,6 +16,10 @@ use crate::daemon::sources::Shown;
 
 /// The reads that are the person's alone, each with what it gives.
 const THE_PERSONS: &[(&str, &str)] = &[
+    (
+        "caps.list",
+        "which command set a cap and when, and the files that hold one",
+    ),
     ("events.get", "an event as it came"),
     ("events.list", "the events as they came"),
     ("events.live", "the events as they come"),
@@ -36,6 +40,11 @@ const THE_PERSONS: &[(&str, &str)] = &[
 /// The reads that ask who sent the request and judge it themselves once a daemon serves them, by the word of
 /// the contract: an agent reads the words of a task of its own run.
 const JUDGED_BY_THEMSELVES: &[&str] = &["kept-tasks.words"];
+
+/// The reads that are judged and that the contract does not hold yet: the caps that stand, which join it with a
+/// change of their own. The change after that one takes the name out again. Each test that looks a name of
+/// [`TOLD_TO_A_SESSION`] or of [`THE_PERSONS`] up among the routes lets these through and no other.
+pub(super) const TO_COME: &[&str] = &["caps.list"];
 
 /// A served resource of a test: that of the tasks that Hive keeps where it `asks` or not who sent a request,
 /// or none at all.
@@ -84,7 +93,8 @@ fn every_read_of_the_contract_was_judged() {
     }
     let persons = THE_PERSONS.iter().map(|(id, _)| id);
     for id in persons.chain(TOLD_TO_A_SESSION).chain(JUDGED_BY_THEMSELVES) {
-        assert!(reads().any(|route| route.id == *id), "{id} is no read");
+        let is_read = reads().any(|route| route.id == *id);
+        assert!(is_read || TO_COME.contains(id), "{id} is no read");
     }
 }
 
