@@ -99,9 +99,13 @@ impl Secret {
     }
 
     /// Takes its bytes out, in the memory that held them and with no copy, for whoever wipes them
-    /// from then on.
+    /// from then on. What lies in that memory behind their end is wiped here, since whoever takes
+    /// them wipes no further than that: a value read from an encrypted file was moved to the front
+    /// of its memory, and the end of its first place stands there.
     pub(crate) fn into_bytes(mut self) -> Vec<u8> {
-        core::mem::take(&mut self.0)
+        let mut bytes = core::mem::take(&mut self.0);
+        bytes.spare_capacity_mut().zeroize();
+        bytes
     }
 }
 

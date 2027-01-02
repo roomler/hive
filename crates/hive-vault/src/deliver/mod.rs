@@ -42,9 +42,9 @@
 //!
 //! A value lives in a [`Secret`], which wipes its bytes when it drops. A delivery makes no copy of
 //! a value of its own: [`Environment::apply`] lends the bytes of each value to the command and
-//! drops it, [`Environment::hand`] gives the memory that held it, which its taker wipes, and a
-//! token is written into its [`Secret`] where it is made. The test `wipe` of the
-//! crate holds that no block of memory that the vault gives back to the allocator during a
+//! drops it, [`Environment::hand`] gives the memory that held it, which its taker wipes and behind
+//! whose end nothing of the value is left, and a token is written into its [`Secret`] where it is
+//! made. The test `wipe` of the crate holds that no block of memory that the vault gives back to the allocator during a
 //! delivery still holds the value, and that none that it still holds after it drops does.
 //!
 //! Three copies of a value stay unwiped, as a review measured them, and none is the vault's own:
