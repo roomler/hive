@@ -359,6 +359,7 @@ use super::spool::Named;
 
 mod keepers;
 mod kept;
+pub mod ran;
 
 #[cfg(test)]
 pub(crate) use keepers::tests::{record_of, record_under, write_reach, write_record};
