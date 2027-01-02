@@ -2099,12 +2099,14 @@ impl<S: Store> Deciding for Decides<'_, S> {
         let laid = self.laid.as_deref();
         let became = spawned.launch(asked, self.rules, laid, views, self.made);
         let mut became = became.map_err(StoreError::new)?;
-        self.place = became.placed.is_ok().then(|| Placed {
+        // The job has it once all of this is done: where an item is not written below, the price is let go again.
+        let place = became.placed.is_ok().then(|| Placed {
             session: asked.session,
             laid: self.laid.clone(),
             from: viewed.at,
         });
         let Some(Switched { sanitizer, .. }) = self.switched else {
+            self.place = place;
             return Ok(became);
         };
         let (clock, entropy) = self.made;
@@ -2119,6 +2121,7 @@ impl<S: Store> Deciding for Decides<'_, S> {
             spawned.refuses();
         }
         became.events.extend(raised.map_err(StoreError::new)?);
+        self.place = place;
         Ok(became)
     }
 
