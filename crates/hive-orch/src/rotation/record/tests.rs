@@ -464,10 +464,8 @@ proptest! {
             prop_assert_eq!(usize::try_from(session.generation.get()).ok(), Some(at + 1));
             prop_assert_eq!(session.rotation, *cause);
             prop_assert_eq!(session.end.as_ref().map(|end| end.cause), sessions[at].end);
-            // Of a first session with which Hive went on at somebody's word this says nothing.
-            if at > 0 || !went_on.contains(&at) {
-                prop_assert_eq!(tree.launched(session.id), at > 0);
-            }
+            // Hive started the process of each but the first one, and that of the first one where it went on with it.
+            prop_assert_eq!(tree.launched(session.id), at > 0 || went_on.contains(&at));
         }
         let living = generations.iter().filter(|session| session.end.is_none());
         prop_assert!(living.count() <= 1);

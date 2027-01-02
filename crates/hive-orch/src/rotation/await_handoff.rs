@@ -27,6 +27,7 @@ use hive_core::spine::EndCause;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use super::listen::Words;
 use crate::handoff::ask::answer;
 use crate::handoff::format::{Sections, Stands};
 
@@ -51,7 +52,7 @@ pub enum For {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Heard {
     /// The turn of the question finished, and these were the last words of the agent in it.
-    Words(String),
+    Words(Words),
     /// The turn failed, and nothing runs.
     Failed,
     /// Somebody stopped the turn, and nothing runs.
@@ -68,7 +69,7 @@ pub enum Heard {
 impl fmt::Debug for Heard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Words(words) => write!(f, "Words({} bytes)", words.len()),
+            Self::Words(words) => write!(f, "Words({} bytes)", words.as_str().len()),
             Self::Failed => f.write_str("Failed"),
             Self::Interrupted => f.write_str("Interrupted"),
             Self::Runs => f.write_str("Runs"),
@@ -137,7 +138,7 @@ pub fn settle(
     pack: impl FnOnce() -> Sections,
 ) -> Result<Document, LetGo> {
     let written = match heard {
-        Heard::Words(words) => answer(words),
+        Heard::Words(words) => answer(words.as_str()),
         Heard::Failed | Heard::Interrupted | Heard::Runs if wanted == For::Person => None,
         Heard::Ended(cause) if cause.is_loss() => None,
         Heard::Failed => return Err(LetGo::Failed),

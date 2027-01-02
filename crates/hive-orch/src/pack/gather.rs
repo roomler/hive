@@ -60,14 +60,15 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use hive_adapter::{By, Line, Raw, Said, What};
+use hive_core::body::BodyRef;
 use hive_core::event::session::CarryHow;
 use hive_core::event::tool::ToolOutcome;
 use hive_core::handle::SecretRef;
 use hive_core::task::TaskStatus;
 
 use super::tools::{Does, Prompt, Tools};
-use crate::handoff::ask;
 use crate::handoff::format::{Sections, Stands, Title, document};
+use crate::rotation::kept::{questions, reference};
 
 mod before;
 mod prompts;
@@ -100,8 +101,8 @@ pub struct Gather {
     tools: Option<&'static Tools>,
     /// What the session was launched with, as the log says it.
     carried: Option<CarryHow>,
-    /// What Hive asks an agent for its handoff.
-    question: String,
+    /// What Hive asks an agent for its handoff, and what earlier builds of it asked, as the log names a prompt.
+    questions: Vec<BodyRef>,
     /// Whether the agent answers that question now.
     asked: bool,
     /// What it said last to it, where nobody asked it anything after that.
@@ -209,7 +210,7 @@ impl Gather {
         Self {
             tools,
             carried,
-            question: ask::prompt(),
+            questions: questions(),
             ..Self::default()
         }
     }
@@ -325,7 +326,9 @@ impl Gather {
     }
 
     /// What the agent answered to Hive's question for its handoff, or `None` where it was not asked, said
-    /// nothing yet, or was prompted again since.
+    /// nothing yet, was prompted again since, or went on behind its answer. It goes on in the same turn where that
+    /// one ran already as it took the question in, and in a later one where a hook at the end of its turn or a notice
+    /// of work in the background sends it on. No answer tells of what was done after it, so any call takes it back.
     pub fn answer(&self) -> Option<&str> {
         self.answer.as_ref().map(Raw::as_str)
     }
@@ -363,6 +366,7 @@ impl Gather {
                 if let Some(call) = &call {
                     self.taken.insert(call.clone(), self.calls);
                 }
+                self.answer = None;
                 if !self.asked {
                     self.rests = false;
                     self.works = true;
@@ -408,6 +412,9 @@ impl Gather {
                 self.answer = Some(words);
             }
             return;
+        }
+        if !silent {
+            self.answer = None;
         }
         self.asks = asks(words.as_str());
         self.asking = None;
@@ -493,7 +500,8 @@ impl Gather {
     /// A prompt. The first one is the goal, and the document that the session was launched with is what it
     /// goes on from, with the words that came with it. `sent` is what the log may know it by beside its text.
     fn prompt(&mut self, by: By, text: String, mut sent: Vec<String>, givers: &Givers<'_>) {
-        if text.trim() == self.question.trim() {
+        // Each question ends with its line, and the harness may keep it with other white space around it.
+        if (self.questions).contains(&reference(&format!("{}\n", text.trim()))) {
             self.asked = true;
             self.answer = None;
             return;

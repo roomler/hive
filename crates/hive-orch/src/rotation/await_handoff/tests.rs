@@ -16,12 +16,11 @@ fn pack() -> Sections {
 
 /// An answer of the agent with these sections.
 fn words(sections: &[Section]) -> Heard {
-    Heard::Words(
-        sections
-            .iter()
-            .map(|section| format!("## {}\nfrom the agent\n", section.heading()))
-            .collect(),
-    )
+    let text: String = sections
+        .iter()
+        .map(|section| format!("## {}\nfrom the agent\n", section.heading()))
+        .collect();
+    Heard::Words(Words::said(&text))
 }
 
 const WANTED: [For; 3] = [For::Person, For::Policy, For::Later];
@@ -92,8 +91,8 @@ fn a_handoff_with_gaps_is_filled_from_the_pack() {
 #[test]
 fn without_a_handoff_a_rotation_goes_on_with_a_pack() {
     for heard in [
-        Heard::Words("I cannot do that.".to_owned()),
-        Heard::Words(String::new()),
+        Heard::Words(Words::said("I cannot do that.")),
+        Heard::Words(Words::said("")),
         Heard::Ended(EndCause::Crashed {}),
         Heard::Ended(EndCause::Killed {}),
         Heard::Ended(EndCause::Lost {}),
