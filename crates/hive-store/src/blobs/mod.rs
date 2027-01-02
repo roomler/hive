@@ -140,6 +140,33 @@ pub(crate) fn folder_at(path: &Path) -> Option<Folder> {
     std::fs::canonicalize(path).ok()
 }
 
+/// The bodies whose files are under a folder of bodies, each with its size, for a store that lost their rows
+/// (`crate::sqlite::anew`). A name that makes no reference is none, and neither is a link or what a put left beside a place.
+pub(crate) fn bodies_under(root: &Path) -> std::io::Result<Vec<(BodyRef, u64)>> {
+    let firsts = match std::fs::read_dir(root.join(SCHEME)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        firsts => firsts?,
+    };
+    let mut bodies = Vec::new();
+    for first in firsts {
+        let first = first?;
+        if !first.file_type()?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(first.path())? {
+            let file = file?;
+            let [first, rest] = [first.file_name(), file.file_name()];
+            let digits = format!("{}{}", first.to_string_lossy(), rest.to_string_lossy());
+            if let Ok(body) = BodyRef::try_from(format!("{SCHEME}:{digits}"))
+                && file.file_type()?.is_file()
+            {
+                bodies.push((body, file.metadata()?.len()));
+            }
+        }
+    }
+    Ok(bodies)
+}
+
 /// Whether the store holds the body of a reference, with its sync ([`Files::put`]).
 pub(crate) type Kept<'a> = &'a dyn Fn(&BodyRef) -> Result<bool, BlobError>;
 

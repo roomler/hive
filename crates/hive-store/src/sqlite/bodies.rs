@@ -125,11 +125,7 @@ pub(super) fn unmark(connection: &Connection, files: &Files) {
 /// takes. And a folder that is there counts as one whose name is on the disk where no body waits, also one
 /// that a put made whose job was dropped before the stop: a later put in it syncs its own name alone.
 pub(super) fn hold(connection: &Connection, files: &mut Files) -> rusqlite::Result<()> {
-    let owed: Vec<String> = connection
-        .prepare("SELECT reference FROM bodies_owed")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for text in owed {
+    for text in owed(connection)? {
         let held = match BodyRef::try_from(text.clone()) {
             Ok(body) => files.held(&body),
             Err(_) => Ok(Held::Lost),
@@ -151,6 +147,13 @@ pub(super) fn hold(connection: &Connection, files: &mut Files) -> rusqlite::Resu
         connection.execute(UNMARK, [&text])?;
     }
     Ok(())
+}
+
+/// The references of the bodies that wait for their sync.
+pub(super) fn owed(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut owed = connection.prepare("SELECT reference FROM bodies_owed")?;
+    let owed = owed.query_map([], |row| row.get(0))?;
+    owed.collect()
 }
 
 /// The body of a reference: unknown where the store gave no such reference, removed where its row

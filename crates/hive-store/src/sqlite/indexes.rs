@@ -82,7 +82,7 @@ mod lost;
 mod unlike;
 
 pub use lost::{Accepted, Disagrees};
-pub(super) use lost::{Leaves, Told, told};
+pub(super) use lost::{Leaves, REMOVED, Told, told};
 
 /// An index of the events by which something is found that nothing else would find.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

@@ -110,7 +110,7 @@ pub fn backup(file: &Path, into: &Path) -> Result<Backup, NotCopied> {
 /// macOS it is made with the mode 0600, readable and writable by its owner alone from its making,
 /// whatever the umask; on Windows it takes the rights of the folder it is made in. This function
 /// holds what differs between the systems.
-fn made_for_its_owner(into: &Path) -> io::Result<std::fs::File> {
+pub(super) fn made_for_its_owner(into: &Path) -> io::Result<std::fs::File> {
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -671,15 +671,20 @@ fn reading(file: &Path) -> Result<Connection, StoreError> {
 ///   the store's own do: `synchronous` is FULL, and on macOS the drive flushes its cache too, from
 ///   the one place that names its flags (`super::flushed`), so that a loss of power after the
 ///   close loses no commit of that writer.
-fn checking(file: &Path) -> Result<Connection, StoreError> {
+pub(super) fn checking(file: &Path) -> Result<Connection, StoreError> {
+    opened(file, leaving(file))
+}
+
+/// How a connection to a file is opened that leaves the folder of the file as it found it ([`checking`]).
+pub(super) fn leaving(file: &Path) -> OpenFlags {
     let linked = std::fs::symlink_metadata(file).is_ok_and(|found| found.file_type().is_symlink());
     let mut journal = file.as_os_str().to_owned();
     journal.push("-wal");
     match std::fs::symlink_metadata(PathBuf::from(journal)) {
         Err(error) if !linked && error.kind() == io::ErrorKind::NotFound => {
-            opened(file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            OpenFlags::SQLITE_OPEN_READ_WRITE
         }
-        _ => reading(file),
+        _ => OpenFlags::SQLITE_OPEN_READ_ONLY,
     }
 }
 

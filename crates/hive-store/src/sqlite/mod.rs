@@ -36,8 +36,8 @@
 //! holds for a moment (below). The tries are counted, not timed, and their time is the
 //! scheduler's: under a millisecond on an idle processor and up to about a second under heavy
 //! load. So a call of the writer can wait that long on another program that holds the lock,
-//! before it is refused. The opening runs `quick_check` where the last writer did not stop
-//! cleanly ([`SqliteStore::close`]).
+//! before it is refused. Each opening reads the whole file and runs `quick_check`
+//! before it writes anything, and makes a new file of one that SQLite calls damaged (`anew`).
 //!
 //! No commit copies the journal into the file: a checkpointer of the store does that beside the
 //! writer, on a connection and a thread of its own, and syncs the file where SQLite does not, and
@@ -78,6 +78,7 @@ macro_rules! point {
     };
 }
 
+pub mod anew;
 pub mod backup;
 pub mod local;
 pub mod moving;
@@ -123,6 +124,7 @@ use hive_core::clock::Draw;
 use hive_core::event::{KindName, ReadEvent};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -305,6 +307,150 @@ pub struct Opened {
     /// The check that ran because the last writer did not stop cleanly, where it ran. The one problem that it may hold
     /// is that an index of the events has another number of entries than the table has rows ([`indexes`]).
     pub checked: Option<backup::Integrity>,
+    /// What the opening did to a file that SQLite calls damaged: it made a new one of what reads ([`anew`]).
+    pub renewed: Option<anew::Renewed>,
+    /// Why this opening made no new file of one that SQLite calls damaged, and goes on with the file as it is.
+    pub left: Option<Left>,
+}
+
+/// A damaged file that an opening left in its place.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Left {
+    /// What SQLite finds wrong with it.
+    pub problems: Vec<String>,
+    /// Why no new file was made.
+    pub why: String,
+    /// Whether that is a reason of the moment, as a disk without room, so that the next start tries again.
+    pub for_now: bool,
+}
+
+/// What an opening found of a store before it wrote anything into its file.
+struct Look {
+    found: Found,
+    /// The migrations that the file lacks.
+    missing: &'static [Migration],
+    /// The check after a stop that was not clean, and the indexes whose number of entries differs.
+    checked: Option<(backup::Integrity, Vec<Index>)>,
+}
+
+impl Look {
+    /// Looks at the file of a store, and gives nothing where there is none yet.
+    fn at(
+        file: &Path,
+        migrations: &'static [Migration],
+        whole: bool,
+    ) -> Result<Option<Self>, OpenError> {
+        match std::fs::metadata(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            _ => {}
+        }
+        // On Linux and on macOS the locks of SQLite go with the first handle on the file that this process closes. So the file is
+        // read before SQLite has it.
+        let through = whole.then(|| anew::pages::read_through(file));
+        let connection = looking(file).map_err(|error| opening(file, error))?;
+        let look = Self::on(&connection, file, migrations, through, false);
+        point!(AnewLooked);
+        look
+    }
+
+    /// The look on a connection that the caller has. After a clean stop it looks at the whole file only where the caller read
+    /// `through` it, and else at the last change of each table alone. The mark of a clean stop is missing while a daemon
+    /// `runs`, which makes it as it stops.
+    fn on(
+        connection: &Connection,
+        file: &Path,
+        migrations: &'static [Migration],
+        through: Option<io::Result<()>>,
+        runs: bool,
+    ) -> Result<Option<Self>, OpenError> {
+        let found = Found::of(connection).map_err(|error| opening(file, error))?;
+        if found.tables == 0 {
+            return Ok(None);
+        }
+        if found.application != schema::APPLICATION_ID {
+            return Err(OpenError::NotHive(file.to_owned()));
+        }
+        let Ok(version) = u32::try_from(found.version) else {
+            return Err(OpenError::NotHive(file.to_owned()));
+        };
+        let missing = schema::missing_of(migrations, version).map_err(OpenError::Schema)?;
+        let (_, clean) = store_row(connection, file)?;
+        let clean = clean || runs;
+        let checked = match through {
+            None if clean => {
+                torn(connection, file, version, false)?;
+                None
+            }
+            through => {
+                let does_read = through.is_none_or(|through| through.is_ok());
+                looked(connection, file, version, clean, does_read)?
+            }
+        };
+        Ok(Some(Self {
+            found,
+            missing,
+            checked,
+        }))
+    }
+}
+
+/// Asks a file that is to become a store for whatever an opening asks of one, and gives what the look at it found. After that
+/// no opening meets anything in its rows for the first time. The migrations that it lacks run, and its events are read again
+/// where another build read them last, as the opening does both, and all of that is undone.
+fn would_open(file: &Path, migrations: &'static [Migration]) -> Result<Look, OpenError> {
+    let none = || OpenError::NotHive(file.to_owned());
+    let look = Look::at(file, migrations, true)?.ok_or_else(none)?;
+    let failed = |error| opening(file, error);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(file, flags).map_err(failed)?;
+    // A stop leaves no journal of this beside the file, which SQLite would take for that of the next one of the name.
+    connection
+        .execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA foreign_keys = ON; BEGIN IMMEDIATE")
+        .map_err(failed)?;
+    read::last(&connection).map_err(OpenError::Store)?;
+    migrate(&connection, look.missing)?;
+    if !is_read_as(&connection, kinds()).map_err(OpenError::Store)? {
+        let means = reread::Means::here();
+        reread_of(&connection, &connection, kinds(), read_held, means).map_err(failed)?;
+    }
+    connection.execute(OPENED, []).map_err(failed)?;
+    bodies::owed(&connection).map_err(failed)?;
+    damaged::older(&connection).map_err(failed)?;
+    connection.execute_batch("ROLLBACK").map_err(failed)?;
+    connection.close().map_err(|(_, error)| failed(error))?;
+    Ok(look)
+}
+
+/// Takes the mark of a clean stop from a store that is opened.
+const OPENED: &str = "UPDATE store SET clean = 0 WHERE one = 1";
+
+/// A connection for a look at a file that may be damaged. It writes nothing, and a journal that a stop left stays beside the
+/// file as it is, also at the close (`backup::leaving`): the two are the damaged store together. It may write all the same, as SQLite
+/// asks the rules of the schema (`CHECK`) only on such a connection.
+fn looking(file: &Path) -> rusqlite::Result<Connection> {
+    let leaves = backup::leaving(file) == OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut connection = Connection::open_with_flags(file, flags)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, leaves)?;
+    checkpoint::tries_again(&mut connection)?;
+    connection.execute_batch("PRAGMA query_only = ON")?;
+    Ok(connection)
+}
+
+/// The connection that writes, set up as the store needs it.
+fn writing(file: &Path, care: Care) -> Result<Connection, OpenError> {
+    let failed = |error| opening(file, error);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut connection = Connection::open_with_flags(file, flags).map_err(failed)?;
+    // rusqlite waits five seconds for a lock by default, which would be a wait for real time:
+    // the writer takes again at once a lock that another connection holds for a moment
+    // (`checkpoint`), and a lock held for longer refuses the call after a bounded number of
+    // tries.
+    checkpoint::tries_again(&mut connection).map_err(failed)?;
+    set_up(&connection, file, care.synced)?;
+    Ok(connection)
 }
 
 /// What an opening does for the place and the disk, beside what it does for the file. Every build
@@ -316,6 +462,9 @@ struct Care {
     judged: bool,
     /// Whether the commits and the files of the bodies are synced to the disk.
     synced: bool,
+    /// Whether the file is looked at whole also where its last writer stopped cleanly, and a new one is made of one
+    /// that SQLite calls damaged ([`anew`]). Without it the opening refuses what it finds.
+    renews: bool,
 }
 
 impl Care {
@@ -324,6 +473,7 @@ impl Care {
     const ALL: Self = Self {
         judged: true,
         synced: true,
+        renews: true,
     };
 }
 
@@ -415,13 +565,14 @@ impl std::error::Error for OpenError {}
 impl SqliteStore {
     /// Opens the store of a home, `<home>/hive.db` and `<home>/blobs/`, and makes it where it is
     /// missing, with an id of its own from `made`. The opening judges the place of the folder
-    /// ([`local::judge`]), refuses a file of another program or of a newer Hive, checks a file
-    /// whose last writer did not stop cleanly and refuses it where it is damaged ([`Opened::checked`] names the one
-    /// exception), runs the migrations that the file lacks after a
-    /// copy of it, and reads the held events again where the build that read them last read
-    /// other kinds.
+    /// ([`local::judge`]), refuses a file of another program or of a newer Hive, looks at the whole file, runs
+    /// the migrations that the file lacks after a copy of it, and reads the held events again where the build
+    /// that read them last read other kinds.
     ///
-    /// It refuses a file before it writes to it, so a file that it refuses is left as it was.
+    /// It makes a new file of what reads of one that SQLite calls damaged, and keeps the old one beside it
+    /// ([`anew`], [`Opened::renewed`]). That a count of an index differs is no such damage ([`Opened::checked`]).
+    /// Where the disk does not give the file, where another program holds it, or where no new one can be made,
+    /// the opening refuses it. It does so before it writes to it, so a file that it refuses is left as it was.
     ///
     /// `pause` is what the store does between two tries of a move onto a name that another
     /// program holds ([`moving`]): of the copy before a migration, and of every put of the store's
@@ -433,13 +584,28 @@ impl SqliteStore {
         roots: &Roots,
         pause: moving::Pause,
     ) -> Result<Opened, OpenError> {
-        Self::open_with(home, made, roots, pause, schema::MIGRATIONS, Care::ALL)
+        Self::open_telling(home, made, roots, pause, &|| ())
+    }
+
+    /// [`SqliteStore::open`], which runs `renews` once it begins to make a new file of a damaged one: that takes
+    /// minutes where the store is large.
+    pub fn open_telling(
+        home: &Path,
+        made: Draw,
+        roots: &Roots,
+        pause: moving::Pause,
+        renews: &dyn Fn(),
+    ) -> Result<Opened, OpenError> {
+        let care = Care::ALL;
+        Self::opened(home, made, roots, pause, schema::MIGRATIONS, care, renews)
     }
 
     /// [`SqliteStore::open`] for a test that holds what the store keeps, and neither the place nor
     /// the disk: it judges no place and syncs nothing, from the first statement on the file, so a
-    /// commit and a put wait for no disk. Only a test build has it. The tests of the place and of
-    /// the sync, the kill rounds and every test of an opening open as the daemon does.
+    /// commit and a put wait for no disk. It makes no new file of a damaged one either: it takes one that was
+    /// closed cleanly as it is, so that a test sees what a store does whose file is damaged while it runs. Only a test
+    /// build has it. The tests of the place and of the sync, the kill rounds and every test of an opening open as
+    /// the daemon does.
     #[cfg(test)]
     pub(crate) fn open_for_a_test(home: &Path, made: Draw) -> Result<Opened, OpenError> {
         Self::open_with(
@@ -451,12 +617,13 @@ impl SqliteStore {
             Care {
                 judged: false,
                 synced: false,
+                renews: false,
             },
         )
     }
 
-    /// [`SqliteStore::open`] with a list of migrations, which a test gives, and the care of the
-    /// opening ([`Care`]).
+    /// [`SqliteStore::open`] with a list of migrations and the care of the opening ([`Care`]), as a test gives them.
+    #[cfg(test)]
     fn open_with(
         home: &Path,
         made: Draw,
@@ -464,6 +631,18 @@ impl SqliteStore {
         pause: moving::Pause,
         migrations: &'static [Migration],
         care: Care,
+    ) -> Result<Opened, OpenError> {
+        Self::opened(home, made, roots, pause, migrations, care, &|| ())
+    }
+
+    fn opened(
+        home: &Path,
+        made: Draw,
+        roots: &Roots,
+        pause: moving::Pause,
+        migrations: &'static [Migration],
+        care: Care,
+        renews: &dyn Fn(),
     ) -> Result<Opened, OpenError> {
         std::fs::create_dir_all(home).map_err(OpenError::Io)?;
         if care.judged {
@@ -476,44 +655,79 @@ impl SqliteStore {
         // The lock comes before anything of the store is read or written.
         let lock = writer_lock(home, &file)?;
         let failed = |error| opening(&file, error);
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut connection = Connection::open_with_flags(&file, flags).map_err(failed)?;
-        // rusqlite waits five seconds for a lock by default, which would be a wait for real time:
-        // the writer takes again at once a lock that another connection holds for a moment
-        // (`checkpoint`), and a lock held for longer refuses the call after a bounded number of
-        // tries.
-        checkpoint::tries_again(&mut connection).map_err(failed)?;
-        // Nothing is written before the file is judged, so a file that is refused stays as it was.
-        let found = Found::of(&connection).map_err(failed)?;
-        let new = found.tables == 0;
-        let missing = if new {
-            migrations
-        } else {
-            if found.application != schema::APPLICATION_ID {
-                return Err(OpenError::NotHive(file));
+        // The id of a new store, which says when this is.
+        let id = StoreId::new(made);
+        anew::goes_back(home, &file, &pause).map_err(OpenError::Io)?;
+        // Nothing is written before the file was looked at, so a file that is refused stays as it was.
+        let look = || Look::at(&file, migrations, care.renews);
+        let looked = match look() {
+            // What SQLite calls damaged is looked at once more, on a new connection.
+            Err(OpenError::Damaged { .. }) if care.renews => {
+                point!(AnewSeen);
+                match look() {
+                    Err(OpenError::Damaged { problems, .. }) => Err(problems),
+                    again => Ok(again?),
+                }
             }
-            let Ok(version) = u32::try_from(found.version) else {
-                return Err(OpenError::NotHive(file));
-            };
-            schema::missing_of(migrations, version).map_err(OpenError::Schema)?
+            first => Ok(first?),
         };
-        set_up(&connection, &file, care.synced)?;
-        let checked = match new {
-            true => None,
-            false => {
-                let (_, clean) = store_row(&connection, &file)?;
-                torn(&connection, &file, found.version_number(), !clean)?;
-                match clean {
-                    true => None,
-                    false => Some(check(&connection, &file)?),
+        let (looked, renewed, left) = match looked {
+            Ok(looked) => {
+                anew::sweeps(home);
+                (looked, None, None)
+            }
+            Err(problems) => {
+                point!(AnewAgain);
+                let made = || {
+                    if let Some(refusal) = anew::Refusal::kept(&file, &problems, false) {
+                        return Err(refusal);
+                    }
+                    renews();
+                    let of = anew::Of {
+                        home,
+                        file: &file,
+                        at: anew::made_at(id),
+                        migrations,
+                        pause: &pause,
+                        synced: care.synced,
+                    };
+                    anew::made(&of, problems.clone())
+                };
+                match made() {
+                    // The new file was looked at before it took the name: nothing is found in it for the first time from here on.
+                    Ok((renewed, look)) => (Some(look), Some(renewed), None),
+                    // The opening does with the file what it does without a new one.
+                    Err(refusal) => {
+                        let why = refusal.why.clone();
+                        if let Err(error) = anew::gives_back(home, &file, &pause) {
+                            let why = format!("{why}. And its names cannot be put back: {error}");
+                            return Err(not_anew(&file, problems, why));
+                        }
+                        match Look::at(&file, migrations, false) {
+                            Ok(look) => {
+                                anew::goes_on(&file, &problems, &refusal);
+                                let for_now = !refusal.is_of_the_file;
+                                let left = Left {
+                                    problems,
+                                    why,
+                                    for_now,
+                                };
+                                (look, None, Some(left))
+                            }
+                            Err(_) => return Err(not_anew(&file, problems, why)),
+                        }
+                    }
                 }
             }
         };
+        let connection = writing(&file, care)?;
+        let new = looked.is_none();
+        let (found, missing, checked) = match looked {
+            None => (None, migrations, None),
+            Some(look) => (Some(look.found), look.missing, look.checked),
+        };
         let (checked, differ) = checked.unzip();
         let migrated = if new {
-            let id = StoreId::new(made);
             immediate(&connection, &file, |connection| {
                 connection
                     .pragma_update(None, "application_id", schema::APPLICATION_ID)
@@ -532,7 +746,7 @@ impl SqliteStore {
             match missing.last() {
                 None => None,
                 Some(last) => {
-                    let from = found.version_number();
+                    let from = found.map_or(0, |found| found.version_number());
                     let state = read::last(&connection).map_err(OpenError::Store)?;
                     let copy = copy_name(home, from, state.0);
                     if !holds(&copy, state) {
@@ -554,9 +768,7 @@ impl SqliteStore {
         };
         let reread = immediate(&connection, &file, |connection| {
             let reread = reread(connection, &file).map_err(OpenError::Store)?;
-            connection
-                .execute("UPDATE store SET clean = 0 WHERE one = 1", [])
-                .map_err(failed)?;
+            connection.execute(OPENED, []).map_err(failed)?;
             point!(Reread);
             Ok(reread)
         })?;
@@ -580,7 +792,10 @@ impl SqliteStore {
             // fails is owed, so that the close leaves the store marked as not stopped cleanly and
             // the next opening sweeps again. The opening goes on: a file that is left over is
             // waste and no damage.
-            if bodies::sweep(&connection, &mut blobs).is_err() {
+            //
+            // The opening that made the file of a damaged one sweeps nothing: one changed bit in the row of a body calls it
+            // removed, and its file would go. What is left over then goes at the opening after the next such stop.
+            if renewed.is_none() && bodies::sweep(&connection, &mut blobs).is_err() {
                 blobs.owe_sweep();
             }
         }
@@ -621,6 +836,8 @@ impl SqliteStore {
             migrated,
             reread,
             checked,
+            renewed,
+            left,
         })
     }
 
@@ -1617,6 +1834,114 @@ fn store_row(connection: &Connection, file: &Path) -> Result<(StoreId, bool), Op
     }
 }
 
+/// The look of every opening at a file before it writes anything into it: the last change of each table (`torn`), and
+/// SQLite's check of every page and row. It gives what the check of a store found whose last writer did not stop cleanly.
+///
+/// SQLite walks each tree from its end, which is slow where the system does not hold the file, and the read of the caller from
+/// its start to its end (`anew::pages::read_through`) makes it hold it: over a million events the check takes 2 s after it and
+/// up to 20 s without it. A start reads the whole log in any case.
+///
+/// After a clean stop only damage refuses the file. Where the disk does not give a part of it (`does_read`), or the check does
+/// not run, the opening goes on: what it reads next says so where it needs that part. An index with another number of entries
+/// than its table has rows is judged by the read of the whole log (`indexes`).
+fn looked(
+    connection: &Connection,
+    file: &Path,
+    schema: u32,
+    clean: bool,
+    does_read: bool,
+) -> Result<Option<(backup::Integrity, Vec<Index>)>, OpenError> {
+    torn(connection, file, schema, !clean)?;
+    if !clean {
+        return check(connection, file).map(Some);
+    }
+    if does_read && let Err(damaged @ OpenError::Damaged { .. }) = check(connection, file) {
+        return Err(damaged);
+    }
+    Ok(None)
+}
+
+/// What the next start of a daemon does with its database ([`next_start`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NextStart {
+    /// It takes the file as it is. SQLite finds nothing wrong with it.
+    Takes,
+    /// SQLite calls the file damaged, as these lines say, and the start tries to make a new one of what still reads ([`anew`]).
+    MakesAnew(Vec<String>),
+    /// SQLite calls the file damaged, no new one is made of it, and the start goes on with it as it is.
+    GoesOn(Left),
+    /// It refuses the file and leaves it as it is.
+    Refuses {
+        /// What SQLite finds wrong with it, and nothing where that is not the reason.
+        problems: Vec<String>,
+        /// Why no new file is made of a damaged one, or what else stands in the way.
+        why: String,
+        /// Whether no new file is made for a reason of the moment, as a home that holds too many old ones, so that the start after
+        /// it is gone makes one.
+        for_now: bool,
+    },
+}
+
+/// What the next start does with a database file. Where a daemon `runs` over it, that is the start after it stopped cleanly.
+///
+/// It is the look of the opening, in one transaction of a connection that writes nothing, so it may run beside a daemon of
+/// another process. The process that calls it has the store not open itself: on Linux and on macOS that one would lose its
+/// locks ([`anew::pages`]). It says nothing of what a start does not look at, as an event whose text changed: [`backup::check`]
+/// finds that.
+pub fn next_start(file: &Path, runs: bool) -> NextStart {
+    let refuses = |problems, why: String| NextStart::Refuses {
+        problems,
+        why,
+        for_now: false,
+    };
+    if !file.is_file() {
+        let none = format!("there is no database at {}", file.display());
+        return refuses(Vec::new(), none);
+    }
+    // The file is read before SQLite has it, as in the opening ([`Look::at`]).
+    let look = |through: Option<io::Result<()>>| {
+        let connection = looking(file).and_then(|connection| {
+            connection.execute_batch("BEGIN")?;
+            Ok(connection)
+        });
+        let connection = connection.map_err(|error| opening(file, error))?;
+        Look::on(&connection, file, schema::MIGRATIONS, through, runs)
+    };
+    let problems = match look(Some(anew::pages::read_through(file))) {
+        Ok(Some(_)) => return NextStart::Takes,
+        Ok(None) => return refuses(Vec::new(), OpenError::NotHive(file.to_owned()).to_string()),
+        Err(OpenError::Damaged { problems, .. }) => problems,
+        Err(error) => return refuses(Vec::new(), error.to_string()),
+    };
+    match anew::hinders(file, &problems, runs) {
+        Ok(_) => NextStart::MakesAnew(problems),
+        Err(refusal) => {
+            let (why, for_now) = (refusal.why, !refusal.is_of_the_file);
+            match look(None) {
+                Ok(_) => NextStart::GoesOn(Left {
+                    problems,
+                    why,
+                    for_now,
+                }),
+                Err(_) => NextStart::Refuses {
+                    problems,
+                    why,
+                    for_now,
+                },
+            }
+        }
+    }
+}
+
+/// The refusal of a damaged file of which no new one is made, with the reason.
+fn not_anew(file: &Path, problems: Vec<String>, why: String) -> OpenError {
+    let why = format!("no new file is made of what reads of it: {why}");
+    OpenError::Damaged {
+        file: file.to_owned(),
+        problems: problems.into_iter().chain([why]).collect(),
+    }
+}
+
 /// `PRAGMA quick_check` on the connection, and the counts of the store, where the last writer did
 /// not stop cleanly. A file in which the check finds a problem is refused, but for one problem: an index of the
 /// events has another number of entries than the table has rows. A store that was closed cleanly opens with that as well.
@@ -1686,9 +2011,17 @@ fn torn(
     let indexes = Index::ALL.into_iter();
     let indexes = indexes.filter(|index| by_the_indexes && index.since() <= schema);
     let indexes = indexes.map(|index| (index.to_string(), format!("({})", index.entries())));
-    for (holds, of) in tables.into_iter().chain(indexes) {
+    let tables = tables.into_iter().map(|one| (one, false));
+    for ((holds, of), is_index) in tables.chain(indexes.map(|one| (one, true))) {
         let last = format!("SELECT max(change) FROM {of}");
         let last = connection.query_row(&last, [], |row| row.get::<_, Option<i64>>(0));
+        // SQLite takes garbage in an index for the length of an entry, and says that there is no memory for it. The check of the file
+        // says what is so then.
+        let has_no_memory =
+            |error: &rusqlite::Error| error.sqlite_error_code() == Some(ErrorCode::OutOfMemory);
+        if is_index && last.as_ref().is_err_and(has_no_memory) {
+            continue;
+        }
         let last = last.map_err(failed)?;
         if let Some(last) = last.filter(|last| *last > named) {
             return Err(OpenError::Damaged {
@@ -1794,12 +2127,7 @@ fn reread_by(
     read: impl Fn(String) -> Option<ReadEvent> + Sync,
     means: reread::Means,
 ) -> Result<Reread, StoreError> {
-    let held: Option<Vec<u8>> = connection
-        .query_row("SELECT kinds FROM store WHERE one = 1", [], |row| {
-            row.get(0)
-        })
-        .map_err(StoreError::new)?;
-    if held.as_deref() == Some(mark.as_slice()) {
+    if is_read_as(connection, mark)? {
         return Ok(Reread::default());
     }
     let log = reading(file)?;
@@ -1807,6 +2135,16 @@ fn reread_by(
         &log,
         reread_of(connection, &log, mark, read, means).map_err(StoreError::new),
     )
+}
+
+/// Whether a build of a mark read the events of a store last.
+fn is_read_as(connection: &Connection, mark: &[u8; 32]) -> Result<bool, StoreError> {
+    let held: Option<Vec<u8>> = connection
+        .query_row("SELECT kinds FROM store WHERE one = 1", [], |row| {
+            row.get(0)
+        })
+        .map_err(StoreError::new)?;
+    Ok(held.as_deref() == Some(mark.as_slice()))
 }
 
 /// [`reread_by`], which reads the log of `log`, a connection of its own, and writes on `connection`.
@@ -3631,49 +3969,6 @@ mod tests {
                 assert_eq!(version.expect("the version reads") as usize, known);
             }
         }
-    }
-
-    #[test]
-    fn a_damaged_file_is_refused_with_what_the_check_found() {
-        let home = home("store-damaged");
-        let store = open(&home, 1).store;
-        let page = number(&store.connection, "PRAGMA page_size");
-        let root = number(
-            &store.connection,
-            "SELECT rootpage FROM sqlite_schema WHERE name = 'differences'",
-        );
-        // An unclean stop, and then a page that the opening reads only in its check is damaged.
-        drop(store);
-        let file = file_of(&home);
-        let mut damaged = bytes(&file);
-        let at = usize::try_from((root - 1) * page).expect("the page is in the file");
-        damaged[at] = 0xFF;
-        std::fs::write(&file, &damaged).expect("the file is written");
-        match SqliteStore::open(
-            home.folder(),
-            made(1),
-            &Roots::default(),
-            moving::Pause::none(),
-        ) {
-            Err(error @ OpenError::Damaged { .. }) => {
-                let OpenError::Damaged {
-                    file: named,
-                    problems,
-                } = &error
-                else {
-                    unreachable!("matched above");
-                };
-                assert_eq!(named, &file);
-                assert!(
-                    !problems.is_empty() && problems.iter().all(|problem| problem != "ok"),
-                    "the problems are what the check found: {problems:?}"
-                );
-                let message = error.to_string();
-                assert!(message.contains("hive db backup"), "{message}");
-            }
-            other => panic!("a damaged file is refused, and the opening gave {other:?}"),
-        }
-        assert_eq!(bytes(&file), damaged, "the file is left as it was");
     }
 
     /// D1 and D21.3: the store that the daemon opens syncs each commit of its writer thread that a

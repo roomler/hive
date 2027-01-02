@@ -1,7 +1,9 @@
 //! A daemon over a store in whose file the texts of some rows of the log were overwritten, as a disk
-//! or another program would do it, and the head of one (`hive_store::sqlite::damaged`). The daemon starts and serves the
-//! whole log: each such row is an unread event at its place in it, with what the row says of its
-//! envelope, and every other event is the one that was appended. `hive db check` names the rows, and
+//! or another program would do it, and the head of one (`hive_store::sqlite::damaged`). SQLite
+//! calls the file damaged for that head, so the daemon makes a new one of what reads
+//! (`hive_store::sqlite::anew`), and serves the whole log: each such row is an unread event at its
+//! place in it, with what the row says of its envelope, and every other event is the one that was
+//! appended. `hive db check` names the rows, and
 //! `hive db backup` beside the daemon makes a copy that opens, and says how many do not read.
 //!
 //! The test writes the store before it starts the daemon in the home, and changes the bytes of its
@@ -17,6 +19,7 @@ use hive_api::contract::live::{EventItem, EventPage};
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Reader as _, Writer as _};
+use hive_store::sqlite::anew;
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::moving::Pause;
 use hive_store::sqlite::{FILE, SqliteStore};
@@ -197,7 +200,8 @@ fn a_daemon_over_damaged_rows_starts_and_serves_every_event_of_the_log() {
     let served = end.recv_timeout(WAIT);
     assert!(matches!(served, Ok(Ok(()))), "it ends well: {served:?}");
     serving.join().expect("the thread of the daemon ends");
-    // The events that the start wrote came after the damage, and the rows are as they were.
+    // The events that the start wrote came after the damage, and what was left of the rows is as it was. The one without its
+    // head has a row with what the indexes say of it.
     let (mut said, mut errors) = (Vec::new(), Vec::new());
     let code = super::run(
         home.folder(),
@@ -221,5 +225,7 @@ fn a_daemon_over_damaged_rows_starts_and_serves_every_event_of_the_log() {
     for (change, _) in DAMAGED {
         row(change, "its text is no ");
     }
-    row(HEADLESS, "a part of the file that held its head is lost");
+    row(HEADLESS, "its text is no JSON");
+    let kept = anew::kept(home.folder()).expect("the home reads");
+    assert_eq!(kept.iter().map(|kept| kept.lost).collect::<Vec<_>>(), [4]);
 }

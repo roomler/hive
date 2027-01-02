@@ -33,6 +33,7 @@ fn open_with(home: &Home, migrations: &'static [Migration]) -> Result<Opened, Op
         Care {
             judged: false,
             synced: false,
+            renews: false,
         },
     )
 }
