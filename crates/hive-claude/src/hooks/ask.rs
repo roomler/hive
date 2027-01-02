@@ -95,7 +95,7 @@ pub(super) fn subject(
             input: serde_json::from_slice(bytes).ok()?,
         },
         Payload::Worker if common.agent_type.as_deref() == Some("") => return None,
-        Payload::Worker | Payload::Stopped => Subject::Lifecycle,
+        Payload::Worker | Payload::Stopped { .. } => Subject::Lifecycle,
         _ => return None,
     })
 }

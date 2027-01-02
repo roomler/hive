@@ -51,6 +51,7 @@ use hive_claude::hooks::not_read;
 use hive_claude::hooks::point::HookPoint;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::turn::{BackgroundKind, GoesOn};
 use hive_core::event::{Data, Event, Keying, Source};
 use hive_core::id::{
     AgentId, ExternalId, NodeId, ProfileKey, RANDOM_BYTES, ReportedName, SessionId, TurnId,
@@ -1579,6 +1580,20 @@ fn read_hooks_into(fixture: &str, taken: &Taken, tally: &mut Tally) {
                 }
                 Data::AgentFinished(finished) => {
                     assert_eq!(finished.outcome, AgentOutcome::Done, "{at}");
+                }
+                Data::TurnEnded(ended) => {
+                    let listed = |key: &str| input[key].as_array().map(|list| list.len() as u64);
+                    let listed = listed("background_tasks").zip(listed("session_crons"));
+                    let said = (ended.goes_on.as_ref()).map(|on| {
+                        let work = on.background.iter().map(|one| one.count.get()).sum();
+                        (work, on.timed_prompts.get())
+                    });
+                    assert_eq!(said, listed, "{at}: each piece of work counts once");
+                    assert_eq!(said.is_some(), point == "Stop", "{at}: each Stop says it");
+                    let known = |on: &GoesOn| {
+                        (on.background.iter()).all(|one| one.kind != BackgroundKind::Other)
+                    };
+                    assert!(ended.goes_on.as_ref().is_none_or(known), "{at}: the kinds");
                 }
                 _ => {}
             }

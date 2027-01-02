@@ -10,6 +10,7 @@ use hive_adapter::{
 };
 use hive_core::actor::Actor;
 use hive_core::clock::{Entropy, NoEntropy, SeededEntropy, SimulatedClock, draw};
+use hive_core::cost::Count;
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
     Data, Event, EventId, EventKey, Keying, KindName, ReportKey, Source, agent, model_request,
@@ -86,6 +87,8 @@ const READ: &[&str] = &[
     "is_interrupt",
     "error",
     "reason",
+    "background_tasks",
+    "session_crons",
 ];
 
 /// The fields of every input, of the session of the tests.
@@ -988,6 +991,15 @@ fn every_payload_shape_maps_to_its_events() {
         ),
         (
             stop(),
+            vec![(
+                turn::Ended::of(TurnEndCause::Finished {})
+                    .with(turn::GoesOn::counted([], Count::ZERO))
+                    .into(),
+                Id::Made,
+            )],
+        ),
+        (
+            without(stop(), &["session_crons"]),
             vec![(turn_ended(TurnEndCause::Finished {}), Id::Made)],
         ),
         (
@@ -3044,8 +3056,6 @@ fn unknown_keys() -> BoxedStrategy<Vec<(String, Value)>> {
             "stop_hook_active",
             "last_assistant_message",
             "agent_transcript_path",
-            "background_tasks",
-            "session_crons",
             "seconds_since_last_response",
             "context_tokens",
             "prompt_cache_likely_expired",
