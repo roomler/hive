@@ -27,7 +27,7 @@ const RULES: &str = "the module doc of crates/hive/src/daemon/defined/tried.rs";
 const TILL: &str = "019af463-8f9b-7005-8203-040506070809";
 
 /// What looks before a launch, and has the folder that the command left.
-struct Left(Folder);
+pub(super) struct Left(pub(super) Folder);
 
 impl Looks for Left {
     fn looks(&self, workspace: WorkspaceId, _: Option<Tier>, files: Option<OtherFiles>) -> Looked {

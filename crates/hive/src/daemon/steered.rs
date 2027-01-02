@@ -28,6 +28,34 @@
 //! it runs gives a right in it. The command that turns steer on starts the daemon again (`cli/steer`). A
 //! log that does not read leaves steer off.
 //!
+//! # What a turn off waits for
+//!
+//! For nobody. It is said in a moment ([`Withdrawn`]), under the lock of the hub alone, and no lock is held for it
+//! over any work. Each job of the writer by steer looks at it as it begins, and a last time right where it acts
+//! ([`LastLook`]). So a job that runs as the person turns steer off is one of two:
+//!
+//! - **It has not acted yet**: it looks the disk over, asks the router for a place, or waits for either. It is not let
+//!   to the log, whatever it has done so far. A command, as a launch, a prompt, a stop or an answer of the person, is
+//!   answered `422 command_refused` with the word that steer was turned off, and what was held for a launch is given
+//!   back. A standing rule answers nothing, and an answer that was to be handed to its session stays with those that
+//!   did not arrive.
+//! - **It acted**: its events are at the log, where they stand before the turn off, as one thread writes both. It goes
+//!   on to its end and is answered as ever.
+//!
+//! What is recorded is not done yet. The part that launches the sessions asks once more right before it starts one,
+//! hands it a prompt or an answer (`launched/part.rs`). So the person finds a launch that was under way in one of
+//! three places: it was refused, with nothing of it in the log; it stands in the log with what became of it, that
+//! the daemon let no launch begin any more; or its session runs, and the answer to the turn off names it among those
+//! that run on (How it is turned). Between the last look of a part and its act lies a moment, in which it does not see
+//! a turn off: a process that starts, or a line that is written, in the same moment may still go out.
+//!
+//! The turn itself is a job of the writer, which comes after the one that runs. So its request waits for that, and for
+//! the projections to take it, no longer than the serving says (`listen.rs`, `Bounds::steer`): a job that hangs holds
+//! up the log and not the person, who reads then that steer is off in this daemon and that the log does not hold it
+//! yet ([`OFF_NOT_WRITTEN`]). The job stays in its line and writes the turn once it comes to it. Where the turn is
+//! written and the projections are late alone, the answer says so much, and that the launched sessions are not known. To
+//! ask how steer stands waits as long and no longer.
+//!
 //! This is a guard and no wall. The log is a file of the home as well, and a process of the person's user
 //! that writes a store of SQLite can put a turn into it, which the next start reads.
 //!
@@ -68,10 +96,13 @@
 //! the whole log was read. So a start that found steer on reads the setting once more then, and can only turn it
 //! off by that.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
@@ -92,6 +123,89 @@ use super::unseen::Unended;
 /// What the daemon answers to a turn off that holds in it and that its log does not hold: its next start reads
 /// the turn before. The command knows a daemon that says it (`cli/steer/switch.rs`).
 pub const OFF_NOT_WRITTEN: &str = "Steer is off in this daemon, and the log does not hold the turn: after a restart of the daemon steer is on again, where it was on. Turn it off once more to have it written.";
+
+/// Whether the person turned steer off since the daemon started. It is said once and never taken back, and it is no
+/// lock: whoever asks has the answer at once, and nobody waits for who asked (the module doc, What a turn off waits
+/// for).
+#[derive(Clone, Default, Debug)]
+pub struct Withdrawn(Arc<AtomicBool>);
+
+impl Withdrawn {
+    /// The person turned it off.
+    pub fn says(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether they did.
+    pub fn holds(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// That a job by steer was not let to the log, since the person turned steer off before it acted.
+#[derive(Debug)]
+pub struct WentOff;
+
+impl WentOff {
+    /// Whether that is the `error` of a job.
+    pub fn is(error: &StoreError) -> bool {
+        use std::error::Error as _;
+        error.source().is_some_and(|why| why.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for WentOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("steer was turned off before the job acted")
+    }
+}
+
+impl std::error::Error for WentOff {}
+
+/// The looks of one job of the writer at the setting, where it is one by steer. What acted goes on to its end, so the
+/// first write that it is let to is the last that asks.
+#[derive(Debug)]
+pub struct LastLook {
+    withdrawn: Option<Withdrawn>,
+    acted: Cell<bool>,
+    refused: Cell<bool>,
+}
+
+impl LastLook {
+    /// That of a job by steer, which ends with `withdrawn`, or of any other job, which goes on whatever the person
+    /// turned.
+    pub fn of(withdrawn: Option<Withdrawn>) -> Self {
+        Self {
+            withdrawn,
+            acted: Cell::new(false),
+            refused: Cell::new(false),
+        }
+    }
+
+    /// Whether the job finds steer turned off, before it acted.
+    pub fn finds_it_off(&self) -> bool {
+        !self.acted.get() && self.withdrawn.as_ref().is_some_and(Withdrawn::holds)
+    }
+
+    /// Lets the job act.
+    ///
+    /// # Errors
+    ///
+    /// Where the person turned steer off before it acted.
+    pub fn acts(&self) -> Result<(), StoreError> {
+        if self.finds_it_off() {
+            self.refused.set(true);
+            return Err(StoreError::new(WentOff));
+        }
+        self.acted.set(true);
+        Ok(())
+    }
+
+    /// Whether it was not let to act, whatever the job made of that.
+    pub fn refused(&self) -> bool {
+        self.refused.get()
+    }
+}
 
 /// The events that one look at the log takes at once.
 const PAGE: NonZeroUsize = NonZeroUsize::new(64).expect("a page holds an event");

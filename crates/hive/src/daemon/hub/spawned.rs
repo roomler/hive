@@ -57,8 +57,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::sync::MutexGuard;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{MutexGuard, PoisonError};
 
 use hive_adapter::HarnessVersion;
 use hive_api::contract::query::Day;
@@ -178,7 +178,7 @@ impl Placing {
         projects: &[Project],
         stands: &Stands,
     ) -> MutexGuard<'_, Lines> {
-        let mut held = lock(&self.held);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let trees = world.projects.iter().map(|(_, tree)| tree.as_slice());
         if trees.len() == 0 {
             held.learn(core::iter::once(projects), stands);

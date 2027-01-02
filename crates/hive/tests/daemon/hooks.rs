@@ -129,6 +129,7 @@ const LONG: Bounds = Bounds {
     write: NEVER,
     spool: NEVER,
     ruled: NEVER,
+    steer: NEVER,
     search: NEVER,
 };
 

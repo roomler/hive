@@ -755,6 +755,59 @@ fn work_that_acts_is_judged_right_before_it_acts_and_not_after() {
     }
 }
 
+/// A stand whose route hangs on the setting steer.
+struct BySteer(Stand);
+
+impl Serve for BySteer {
+    fn resources(&self) -> &'static [Resource] {
+        self.0.resources()
+    }
+
+    fn stands(&self, steer: bool) -> bool {
+        steer
+    }
+
+    fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
+        self.0.answer(asking, serving)
+    }
+}
+
+/// The person turns steer off beside a command by steer whose work acts. Right before its act it is refused, and
+/// nothing was done. Right after it, it is recorded: what was done holds, and the log says so.
+#[test]
+fn work_by_steer_that_acted_is_recorded_though_steer_went_off_after_its_act() {
+    for off_before in [true, false] {
+        let replies = Replies::default();
+        let stand = BySteer(Stand {
+            replies: Arc::clone(&replies),
+            the_persons: false,
+        });
+        let daemon = Daemon::start_with(Bounds::DAEMON, Box::new(stand), replies);
+        lock(&daemon.hub).steers();
+        let (reply, [before, after], acted) = acting(1);
+        let asks = daemon.sends(&named_as(1), "", reply);
+        before.runs("the work before its act");
+        let turns_off = || {
+            let (status, body) = daemon.ask("POST", paths::STEER_OFF, "", "");
+            assert_eq!(status, 200, "a turn off waits for no work: {body}");
+        };
+        if off_before {
+            turns_off();
+            before.ends();
+        } else {
+            before.ends();
+            after.runs("the work after its act");
+            turns_off();
+            after.ends();
+        }
+        let (gave, body) = answered(&asks);
+        assert_eq!(gave == 202, !off_before, "{gave}: {body}");
+        assert_eq!(acted.load(Ordering::SeqCst), !off_before);
+        assert_eq!(daemon.holds(1), !off_before);
+        daemon.stops();
+    }
+}
+
 /// While as much work runs as may run at once, a hook, a command and a read are answered: the work
 /// holds neither the lock of the hub nor the thread of the writer.
 #[test]

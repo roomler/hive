@@ -20,6 +20,13 @@
 //!    takes, the twins and the answers and the watch of the harnesses, each of which a job takes for
 //!    a moment and waits for nothing under it. The scheduler too, which only who has the turn takes.
 //!
+//! Whoever waits for one of them has none that comes after it, and a job of the writer holds nothing but the first
+//! across its work. A debug build holds both where a lock is taken (`order.rs`), so a test that comes by a place
+//! that breaks the order is red for it. Whether the person turned steer off is no lock at all (`steered.rs`, What a
+//! turn off waits for). It was one of the small ones, and a job by steer held it across its work: the job waited for
+//! the turn, and a turn off that had the turn and the hub waited for the job, so the daemon stood still for good. So
+//! it did where a part asked for it under the hub while a catch up that had the turn came for the hub.
+//!
 //! - **A job of the writer** takes the turn and then the projections, and never the hub ([`Apart`]).
 //! - **A call on the hub** that needs the projections looks, under the lock of the hub, whether the
 //!   turn is free. Where a job has it, the call lets the hub go, waits for the turn, and takes the hub
@@ -47,12 +54,13 @@
 use core::ops::{ControlFlow, Deref, DerefMut};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, Thread};
 
 use hive_store::contract::Store;
 use hive_store::log::follow::Followers;
 
+use super::order::{Locked, Mark, Rank, comes_to};
 use super::{Hub, lock};
 
 /// The turn at the projections of a hub (the module doc).
@@ -83,12 +91,23 @@ struct Line {
 }
 
 /// The turn at the projections, which goes to the next in the line with this.
-struct Has<'a>(&'a Turn);
+pub(super) struct Has<'a> {
+    turn: &'a Turn,
+    _mark: Option<Mark>,
+}
+
+impl<'a> Has<'a> {
+    fn of(turn: &'a Turn) -> Self {
+        // A hub that writes its store itself has nobody beside it who waits for the turn.
+        let _mark = turn.has_jobs_apart().then(|| Mark::at(Rank::Turn));
+        Self { turn, _mark }
+    }
+}
 
 impl Drop for Has<'_> {
     fn drop(&mut self) {
         let next = {
-            let mut line = lock(&self.0.line);
+            let mut line = lock(&self.turn.line);
             line.now += 1;
             line.waits.pop_front()
         };
@@ -110,7 +129,7 @@ impl Turn {
     }
 
     /// The turn of a job, once it is free, or none where the job runs inside a call on the hub.
-    fn of_a_job(&self) -> Option<Has<'_>> {
+    pub(super) fn of_a_job(&self) -> Option<Has<'_>> {
         self.has_jobs_apart().then(|| self.wait())
     }
 
@@ -121,11 +140,12 @@ impl Turn {
             return None;
         }
         line.next += 1;
-        Some(Has(self))
+        Some(Has::of(self))
     }
 
     /// The turn, once everyone who asked before has had it.
     fn wait(&self) -> Has<'_> {
+        comes_to(Rank::Turn);
         let mut line = lock(&self.line);
         let drawn = line.next;
         line.next += 1;
@@ -140,7 +160,7 @@ impl Turn {
             let _ = self.woken.fetch_add(1, Ordering::SeqCst);
             line = lock(&self.line);
         }
-        Has(self)
+        Has::of(self)
     }
 }
 
@@ -169,6 +189,7 @@ impl Apart {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
+        let projections = Locked::by(|| projections);
         Some(Held {
             projections,
             _turn: turn,
@@ -187,7 +208,7 @@ impl Apart {
 
 /// The projections under their lock, with the turn at them, which goes after them.
 pub(super) struct Held<'a> {
-    projections: MutexGuard<'a, Followers>,
+    projections: Locked<'a, Followers>,
     _turn: Option<Has<'a>>,
 }
 
@@ -231,9 +252,9 @@ pub fn with_the_turn<S: Store, T>(
 /// turn, it lets the hub go, waits for the turn, and takes the hub again.
 fn with_its_turn<'h, 't, S: Store>(
     hub: &'h Mutex<Hub<S>>,
-    held: MutexGuard<'h, Hub<S>>,
+    held: Locked<'h, Hub<S>>,
     turn: &'t Turn,
-) -> (MutexGuard<'h, Hub<S>>, Has<'t>) {
+) -> (Locked<'h, Hub<S>>, Has<'t>) {
     let (mut held, taken) = match turn.free() {
         Some(taken) => (held, taken),
         None => {

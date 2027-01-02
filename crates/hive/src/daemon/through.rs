@@ -84,6 +84,7 @@ use super::picture::{EndsWith, NotRead, Picture, Reported, Unread};
 use super::placing::came::Came;
 use super::ruled::{self, LaunchesNow};
 use super::stamp::Stamp;
+use super::steered::LastLook;
 use super::unsearched::At;
 use super::waits::Waits;
 use crate::sanitizer::guards::{SeenBefore, subject_of};
@@ -1413,12 +1414,21 @@ impl Resolve for JobDoor {
 pub struct Appends<'a> {
     writer: &'a mut dyn Writer,
     door: &'a dyn Door,
+    /// The last look of the job at the setting steer, where it is one by steer.
+    last: Option<&'a LastLook>,
 }
 
 impl<'a> Appends<'a> {
     /// The writer behind `door`.
     pub(crate) fn new(writer: &'a mut dyn Writer, door: &'a dyn Door) -> Self {
-        Self { writer, door }
+        let last = None;
+        Self { writer, door, last }
+    }
+
+    /// The same for a job that looks at the setting steer a last time by `last`, right before it writes.
+    pub(crate) fn after(self, last: &'a LastLook) -> Self {
+        let last = Some(last);
+        Self { last, ..self }
     }
 
     /// Appends `texts` as [`Writer::append`] appends a batch, and says of each what became of it,
@@ -1427,7 +1437,8 @@ impl<'a> Appends<'a> {
     ///
     /// # Errors
     ///
-    /// Why the store does not take the batch.
+    /// Why the store does not take the batch, or that the person turned steer off before a job by steer came to
+    /// its first one.
     pub fn append(&mut self, texts: Vec<String>) -> Result<Vec<Appended>, StoreError> {
         let mut also = Vec::new();
         let texts: Vec<String> = texts
@@ -1444,6 +1455,7 @@ impl<'a> Appends<'a> {
             batch.push(serde_json::to_string(&event).map_err(StoreError::new)?);
         }
         batch.extend(texts);
+        self.last.map_or(Ok(()), LastLook::acts)?;
         let mut appended = self.writer.append(batch)?;
         Ok(appended.split_off(own))
     }
@@ -1452,7 +1464,8 @@ impl<'a> Appends<'a> {
     ///
     /// The name is stored as it is given, since it holds no text of a person or of a harness: the one
     /// job that claims here, that of a launch, makes it of letters of two ids that the daemon drew. The
-    /// name of a run that an input names is the ingest's to claim.
+    /// name of a run that an input names is the ingest's to claim. It is no act: a job that is not let to the log
+    /// after it takes it back.
     ///
     /// # Errors
     ///
