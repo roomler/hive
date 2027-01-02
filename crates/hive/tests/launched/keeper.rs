@@ -22,6 +22,7 @@ use hive::sanitizer::allowed::AllowKey;
 use hive::sanitizer::keeping::Sought;
 use hive::sanitizer::{Closed, Guarded, HomeSanitizer, Mark};
 use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_core::clock::Clock;
 use hive_core::handle::Handle;
 use hive_core::id::ExternalId;
 use hive_core::time::Timestamp;
@@ -109,6 +110,14 @@ fn keeper() {
 
 /// Runs the function of the keeper on the standard input of this process, and exits with its code.
 pub(crate) fn keeps() -> ! {
+    keeps_over(
+        keeper::standard_input().expect("the spec of the session comes on it"),
+        Arc::new(SystemClock),
+    )
+}
+
+/// The same over `input` and by `clock`.
+pub(crate) fn keeps_over(input: impl std::io::Read, clock: Arc<dyn Clock>) -> ! {
     std::thread::spawn(|| {
         let (_held, wait) = mpsc::channel::<()>();
         let _ = wait.recv_timeout(HELPER_MOST);
@@ -127,12 +136,7 @@ pub(crate) fn keeps() -> ! {
     } else {
         keeper::HELLO_WAIT
     };
-    let code = keeper::run(
-        keeper::standard_input().expect("the spec of the session comes on it"),
-        Arc::new(SystemClock),
-        bounds,
-        hello,
-    );
+    let code = keeper::run(input, clock, bounds, hello);
     std::process::exit(i32::from(code != ExitCode::SUCCESS));
 }
 
