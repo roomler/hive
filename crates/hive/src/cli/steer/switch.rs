@@ -25,12 +25,13 @@
 //! reaches it, and a call of it that asks waits. The command names those that have no end, and says how they are reached
 //! again or ended by hand. Where the daemon does not know which of them run, or does not say it, the command says that
 //! ([`Said::unknown`], [`RUNS_UNSAID`]), also where the log does not hold the turn yet. `--json` prints the same of
-//! them and of what may still arrive. The word `--yes` let the turn go beside them before. It is taken still, for the
+//! them and of what may still arrive. Beside sessions that may run it says what was handed over before and goes in all the
+//! same ([`GOES_IN`]). The word `--yes` let the turn go beside them before. It is taken still, for the
 //! scripts that give it, and changes nothing.
 //!
 //! Where the daemon does not take a turn, as while it starts, or does not say that it did, the command says
-//! beside the daemon's words how steer stands then, on or off, and what to do. Where nobody says it, the person
-//! reads that it is not known.
+//! beside the daemon's words how steer stands then, on or off, what may still arrive, and what to do. Where nobody says
+//! it, the person reads that it is not known.
 
 use std::io;
 use std::path::Path;
@@ -51,7 +52,6 @@ use crate::cli::words::Call;
 use crate::daemon::command;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
 use crate::daemon::sources::SystemEntropy;
-use crate::daemon::steered::OFF_NOT_WRITTEN;
 
 /// What steer does and does not, as the person reads it before the yes.
 const SAYS: [&str; 8] = [
@@ -85,6 +85,16 @@ const ON_LATER: &str = "Steer is on from the next start of the daemon. hive stee
 
 /// What they read where this daemon holds it off, and its log does not say so.
 const ON_AGAIN: &str = "Steer is off in the daemon that runs, and on again from its next start. Run hive steer off again to have it off for good.";
+
+/// What they read where the daemon did not say that it took the turn, and says then that it holds steer off for good.
+const OFF_NOW: &str = "Steer is off all the same, in the daemon that runs and from its next start.";
+
+/// What they read beside sessions that may run: what went out before the turn is not called back.
+pub const GOES_IN: &str = "What was handed over before still goes in: a prompt or an answer that the process which keeps a session has by now, and a stop or an interrupt that you gave.";
+
+/// How a daemon of any build begins where it holds steer off and its log does not say so (`OFF_NOT_WRITTEN` of
+/// `daemon/steered.rs`). What follows may be other words in another build, and what may still arrive stands behind them.
+const OFF_IN_IT: &str = "Steer is off in this daemon";
 
 /// What they read where no daemon of the home was found.
 pub const NO_DAEMON: &str = "Steer was not turned off: no daemon took it, and the next one holds it as it was. Run hive daemon start, and then hive steer off again. Where steer was on, what waits for a session goes in at that start.";
@@ -227,8 +237,10 @@ struct Unsaid {
     code: Code,
     /// Whether the daemon is of an older build, which has no such setting and so holds it nowhere.
     is_older: bool,
-    /// Whether it said that it holds steer off, and that its log does not say so ([`OFF_NOT_WRITTEN`]).
+    /// Whether it said that it holds steer off, and that its log does not say so ([`OFF_IN_IT`]).
     is_off_now: bool,
+    /// The words of the daemon, where it gave any.
+    words: String,
 }
 
 /// Ends a turn that the daemon did not take with the code of `unsaid`, after the daemon's own words. The
@@ -247,8 +259,18 @@ fn not_taken(call: &mut Call<'_, '_>, daemon: &dyn Switch, on: bool, unsaid: &Un
     }
     let stands = looked(daemon);
     match &stands {
-        Some(stands) if !stands.holds => leaves(call, stands),
-        None if unsaid.is_off_now => _ = said(call, code, RUNS_UNSAID),
+        Some(stands) if !stands.holds => {
+            leaves(call, stands);
+            // Its first words may have said it already.
+            let out = stands.still_out.as_deref();
+            if let Some(out) = out.filter(|out| !unsaid.words.contains(out)) {
+                said(call, code, out);
+            }
+        }
+        None if unsaid.is_off_now => {
+            said(call, code, RUNS_UNSAID);
+            said(call, code, GOES_IN);
+        }
         _ => {}
     }
     match stands {
@@ -257,7 +279,7 @@ fn not_taken(call: &mut Call<'_, '_>, daemon: &dyn Switch, on: bool, unsaid: &Un
         None => said(call, code, NOT_KNOWN),
         Some(stands) if stands.holds => said(call, code, STILL_ON),
         Some(stands) if stands.next => said(call, code, ON_AGAIN),
-        Some(_) => code,
+        Some(_) => said(call, code, OFF_NOW),
     }
 }
 
@@ -286,6 +308,7 @@ fn asked(
         code,
         is_older: false,
         is_off_now: false,
+        words: String::new(),
     };
     let answered = match daemon.ask(method, path) {
         Ok(answered) => answered,
@@ -297,7 +320,7 @@ fn asked(
         return Ok(stands);
     }
     Err(match serde_json::from_slice::<Problem>(&answered.body) {
-        Ok(_) if answered.status == 404 => Unsaid {
+        Ok(problem) if answered.status == 404 => Unsaid {
             code: said(
                 call,
                 Code::Version,
@@ -305,12 +328,13 @@ fn asked(
             ),
             is_older: true,
             is_off_now: false,
+            words: problem.message,
         },
         Ok(problem) => {
-            // What may still arrive in a session follows it, where something may.
-            let is_off_now = problem.message.starts_with(OFF_NOT_WRITTEN);
+            let words = problem.message.clone();
             Unsaid {
-                is_off_now,
+                is_off_now: words.starts_with(OFF_IN_IT),
+                words,
                 ..unsaid(call.fault(&refused(answered.status, problem)))
             }
         }
@@ -399,12 +423,17 @@ fn off_now(stands: &Said) -> String {
     }
 }
 
-/// Says what steer off leaves behind: the launched sessions that may run, and that the daemon does not know what it
-/// holds, where that is so. That holds up no turn to off, which is to go through whatever else fails.
+/// Says what steer off leaves behind: the launched sessions that may run, that the daemon does not know what it holds,
+/// where that is so, and for both what still goes in. That holds up no turn to off, which is to go through whatever else
+/// fails.
 fn leaves(call: &mut Call<'_, '_>, stands: &Said) {
     names_left(call, stands);
-    if let Some(unknown) = stands.unknown() {
+    let unknown = stands.unknown();
+    if let Some(unknown) = unknown {
         said(call, Code::Done, unknown);
+    }
+    if unknown.is_some() || !stands.launched.is_empty() {
+        said(call, Code::Done, GOES_IN);
     }
 }
 
