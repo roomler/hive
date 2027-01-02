@@ -232,7 +232,8 @@
 //! messages, of which it serves nothing either, by 451. The two events of the question of a session
 //! raised the two bounds by 245 and 80. The two of the lost events, of which the mock serves nothing either,
 //! raise the count by 150, and the first bound by 57 more, by which the margin had shrunk. The two commands of
-//! a rotation and the read beside them, of which it serves nothing, raised the first by 227.
+//! a rotation and the read beside them, of which it serves nothing, raised the first by 227, and the caps, of which
+//! it serves nothing either, by 75.
 //!
 //! # The place of an ended stream
 //!
@@ -287,6 +288,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use hive_api::contract::budgets::BudgetAccepted;
+use hive_api::contract::caps::CapPage;
 use hive_api::contract::command::{Accepted, COMMAND};
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
@@ -333,7 +335,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 12_950;
+pub const RUN_CONNECTIONS_MOST: u64 = 13_025;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -3086,6 +3088,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "proposals.sets" => through::<UnusedSets>(&body),
         "proposals.get" => through::<One<ProposalWhole>>(&body),
         "rotations.get" => through::<One<RotationView>>(&body),
+        "caps.list" => through::<CapPage>(&body),
         "transcripts.live" => {
             let frames = body
                 .as_array()
@@ -3438,6 +3441,8 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             "rotations.get",
             get(format!("/v1/rotations/{}", agent("editor-1"))),
         ),
+        // The caps, which the mock does not serve either.
+        ("caps.list", get("/v1/caps".to_owned())),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
         ("secrets.list", get("/v1/secrets".to_owned())),
@@ -4012,7 +4017,8 @@ mod tests {
                 "messages",
                 "unknown-events",
                 "proposals",
-                "rotations"
+                "rotations",
+                "caps"
             ]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
@@ -4043,7 +4049,8 @@ mod tests {
                 "messages",
                 "unknown-events",
                 "proposals",
-                "rotations"
+                "rotations",
+                "caps"
             ])
         );
         for (route, param) in [
@@ -4087,6 +4094,7 @@ mod tests {
             asked.unserved,
             BTreeSet::from([
                 "account-order",
+                "caps",
                 "kept-tasks",
                 "messages",
                 "project-moves",
@@ -4808,13 +4816,14 @@ mod tests {
                         | Resource::UnknownEvents
                         | Resource::Proposals
                         | Resource::Rotations
+                        | Resource::Caps
                 )
             })
             .map(|route| route.id)
             .collect();
         assert_eq!(
             left, left_out,
-            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks, unknown-events, proposals and rotations, which it leaves out: the commands that need steer are refused before that, as steer is off"
+            "the examples that the mock answers 501 not_built are those of secrets, transcripts, budgets, titles, project-moves, templates, account-order, kept-tasks, unknown-events, proposals, rotations and caps, which it leaves out: the commands that need steer are refused before that, as steer is off"
         );
     }
 
