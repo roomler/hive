@@ -33,9 +33,10 @@ const MIXED: [Spot; 6] = [
 ];
 
 /// What stands at the start of a play: how many sessions the lead has, of which its second is the
-/// one that it shares, whether the worker works in one of its own, and whether the lead started it:
-/// a worker that it did not start is of a group of its own; and whether the late events of the
-/// worker are of its run alone, so that they do not say that its session went on.
+/// one that it shares, or none for a drawn log, in which any agent may have several; whether the
+/// worker works in one of its own; whether the lead started it, since a worker that it did not start
+/// is of a group of its own; and whether the late events of the worker are of its run alone, so that
+/// they do not say that its session went on.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Shape {
     pub(super) sessions: u8,
@@ -391,7 +392,12 @@ pub(super) fn answers(
                     tree.end(agent),
                     tree.host(agent).map(|host| host.id),
                 );
-                if shape.sessions == 1 || agent != agent_id(1) {
+                let whole = match shape.sessions {
+                    0 => false,
+                    1 => true,
+                    _ => agent != agent_id(1),
+                };
+                if whole {
                     let split = time.agent(&spine, agent, at);
                     let uses = time.uses(&spine, agent, at);
                     said = format!("{said} {split:?} {uses:?}");
@@ -418,7 +424,7 @@ pub(super) fn answers(
 
 /// A daemon that folds, with the answers that it wrote of each folded group, beside one that never
 /// folds.
-struct Both {
+pub(super) struct Both {
     shape: Shape,
     folds: Daemon,
     never: Daemon,
@@ -427,7 +433,7 @@ struct Both {
 }
 
 impl Both {
-    fn new(shape: Shape) -> Self {
+    pub(super) fn new(shape: Shape) -> Self {
         Self {
             shape,
             folds: daemon(true),
@@ -438,7 +444,7 @@ impl Both {
     }
 
     /// Takes what the log holds that it has not taken, through the hub or the net alone.
-    fn take(&mut self, log: &Log, hub: bool, note: &str) {
+    pub(super) fn take(&mut self, log: &Log, hub: bool, note: &str) {
         for daemon in [&mut self.folds, &mut self.never] {
             give(daemon, &log.texts[self.taken..], hub);
         }
@@ -450,7 +456,7 @@ impl Both {
     }
 
     /// Folds what ended a day before `day`, and gives how many groups folded.
-    fn fold(&mut self, day: u64, note: &str) -> usize {
+    pub(super) fn fold(&mut self, day: u64, note: &str) -> usize {
         let (at, shape) = (time(day * DAY), self.shape);
         let rows = &mut self.rows;
         let folds = (self.folds.followers)
