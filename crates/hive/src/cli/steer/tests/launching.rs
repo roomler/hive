@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use super::super::brought::{LINES, SET_UP_FIRST, no_session_on};
 use super::super::launch::{
     self, ANOTHER_BUILD, Here, MAY_STAND, NOT_ASKED, NOT_ASKED_OF_BOTH, NOT_ASKED_OF_EVENTS,
-    NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID, NOT_STARTED, TEXT_MOST,
+    NOT_LAUNCHED, NOT_LOOKED, NOT_READ, NOT_SAID, NOT_SHOWN, NOT_STARTED, TEXT_MOST,
 };
 use super::super::session::Daemon;
 use super::{EVENT, Ran, SESSION, Stub, Then, fake, nothing, problem};
@@ -866,6 +866,20 @@ impl At {
         assert_eq!(format!("{code:?}"), done, "{errors}");
     }
 
+    /// The accounts of the list on which no session can start, each with why, where these settings of the administrator
+    /// and this policy of the user stand above those of each profile.
+    fn without_a_session(
+        &self,
+        managed: &[PathBuf],
+        policy: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let ids = read_ids(&self.hive()).expect("the ids").expect("ids");
+        let person = Some(self.home.folder().join("person"));
+        let files = OfFiles::read(&self.hive(), ids, &FilesOnDisk, person);
+        let policy = || Ok(policy.map(str::to_owned));
+        no_session_on(&files, &files.snapshot(), managed, &policy)
+    }
+
     /// The yeses that the home keeps.
     fn said(&self) -> String {
         std::fs::read_to_string(self.hive().join(said::FILE)).unwrap_or_default()
@@ -1266,6 +1280,83 @@ fn a_daemon_that_finds_another_list_is_told_from_one_that_refuses() {
     }
 }
 
+/// While the accounts file does not load, a daemon that read a list before goes on by it, and this command knows no list. So
+/// it refuses nothing, also where nobody set the default profile up: it says so, and the daemon decides. Where that one
+/// asks for a yes the command says why it could not show what the yes is for.
+#[test]
+fn a_launch_is_left_to_the_daemon_while_the_accounts_file_does_not_load() {
+    for is_set_up in [false, true] {
+        let at = At::not_set_up("steer-launch-no-list");
+        if is_set_up {
+            at.set_up(".claude");
+        }
+        at.write("hive/accounts.toml", "nonsense = = 1\n");
+        let shop = at.folder("shop");
+        for words in WAYS {
+            let stub = takes();
+            let ran = at.launch(&stub, &shop, words, b"yes\n");
+            let sent = stub.commands.borrow().len();
+            assert_eq!((ran.code, sent), (Code::Done, 1), "{}", ran.errors);
+            let says = "accounts.toml does not load now, so this command does not know on which";
+            assert_eq!(ran.errors.matches(says).count(), 1, "{}", ran.errors);
+            assert!(!ran.errors.contains("setup"), "{}", ran.errors);
+            let asked = "the one that the daemon takes: the accounts file does not load now";
+            let is_asked = ran.errors.contains("Type yes");
+            assert_eq!(ran.errors.contains(asked), is_asked, "{}", ran.errors);
+        }
+        let mut problem = super::problem("command_refused");
+        problem.message = format!("The folder brings things {NO_YES}.");
+        let refuses = || Commanded::Refused(problem.clone());
+        let ran = at.launch(&By(takes(), &refuses), &shop, WAYS[0], b"yes\n");
+        assert_eq!(ran.code, Code::Failed, "{}", ran.errors);
+        assert!(ran.errors.contains(NOT_SHOWN), "{}", ran.errors);
+        assert!(!ran.errors.contains(ANOTHER_BUILD), "{}", ran.errors);
+    }
+}
+
+/// Of an account that pays by a key the setup of its profile is said before the key, as the daemon asks for the key only
+/// where the profile was set up. So it is for the default profile too, at which the command looks all the same.
+#[test]
+fn a_key_is_asked_for_once_the_profile_is_set_up() {
+    let at = At::not_set_up("steer-launch-key-last");
+    at.folder("person/.claude");
+    let keyless = account(3, "paid", "api", ".claude").replace("key = ", "# key = ");
+    at.write("hive/accounts.toml", &keyless);
+    for (is_set_up, says) in [
+        (false, "Hive did not set up this profile"),
+        (
+            true,
+            "it pays by an API key, and the accounts file names none",
+        ),
+    ] {
+        if is_set_up {
+            at.set_up(".claude");
+        }
+        let why = at.without_a_session(&[], None);
+        assert_eq!(why.len(), 1);
+        assert!(why[0].1.starts_with(says), "{says}");
+        assert_eq!(why[0].1.contains("API key"), is_set_up, "{says}");
+    }
+}
+
+/// The settings of the administrator and the policy of the user bind a session on each profile, so an account on which
+/// they let none start is named as one whose own settings do.
+#[test]
+fn an_account_is_named_where_the_settings_above_its_profile_let_no_launch_start() {
+    let at = At::new("steer-launch-from-above");
+    let list = account(1, "home", "subscription", ".claude");
+    at.write("hive/accounts.toml", &list);
+    assert_eq!(at.without_a_session(&[], None), []);
+    at.write("managed.json", REFUSES);
+    let managed = [at.home.folder().join("managed.json")];
+    for (managed, policy) in [(&managed[..], None), (&[], Some(REFUSES))] {
+        let why = at.without_a_session(managed, policy);
+        assert_eq!(why.len(), 1);
+        assert_eq!(why[0].0, "home");
+        assert!(why[0].1.contains("disableAllHooks"));
+    }
+}
+
 /// An account of the accounts file with one profile, of the kind `kind`.
 fn account(n: u8, name: &str, kind: &str, profile: &str) -> String {
     let key = match kind {
@@ -1409,6 +1500,10 @@ fn an_account_that_pays_by_a_key_gets_no_launch_where_hive_could_not_count() {
                 "{}",
                 ran.errors
             );
+            // A profile would not help here, so nobody is sent to the setup.
+            let none = "So no account of your list is left on which Hive may start a session here.";
+            assert_eq!(ran.errors.contains(none), !goes, "{}", ran.errors);
+            assert!(!ran.errors.contains("hive setup claude"), "{}", ran.errors);
             assert!(!ran.errors.contains("works all the same"), "{}", ran.errors);
             if let Some(asks) = ran.errors.find("Type yes") {
                 let said = ran.errors.find(says);
@@ -1681,10 +1776,7 @@ fn the_launch_and_the_list_of_the_accounts_say_the_same_of_each_account() {
         ("own", account(2, "own", "subscription", ".claude"), ""),
     ] {
         at.write("hive/accounts.toml", &(spare.clone() + &entry));
-        let ids = read_ids(&at.hive()).expect("the ids").expect("a home");
-        let person = Some(at.home.folder().join("person"));
-        let files = OfFiles::read(&at.hive(), ids, &FilesOnDisk, person);
-        let listed = no_session_on(&files, &files.snapshot(), &[], &|| Ok(None));
+        let listed = at.without_a_session(&[], None);
         let why = match &listed[..] {
             [] => "",
             [(of, why)] if of == name => why,

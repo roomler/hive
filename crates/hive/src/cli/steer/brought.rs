@@ -3,8 +3,12 @@
 //!
 //! The command does not know on which account the daemon places the session, so it looks at each profile on
 //! which it may run: the one of each account of the accounts file that has a login of its own, and the default one
-//! where no account is listed or where one of the list names it. A profile with several names is one entry with all of them. The command looks by the function by which the
-//! daemon does (`said::look`), so one folder has one print.
+//! where no account is listed or where one of the list names it. A profile with several names is one entry with all of
+//! them. The command looks by the function by which the daemon does (`said::look`), so one folder has one print.
+//!
+//! **Where the accounts file does not load** the command knows no list, and a daemon that loaded one before goes on by it
+//! (`crate::accounts::launch`). So the command refuses nothing then: it says so, shows what the default profile brings
+//! where that one may run, and leaves the launch to the daemon, which asks for the yes of the profile that it takes.
 //!
 //! **What refuses a start.** The same function refuses the settings with which no launch may start, and gives
 //! the file and the name of what stands in it, and no value. So does the daemon where `hive setup` did not set
@@ -75,8 +79,8 @@ pub const LINES: usize = 50;
 /// The last line of a list: what the yes is for, and what nobody looked at.
 const LOOKED: &str = "Your yes counts for these too, and Hive asks again once one of them changes. It does not look at the text of a script or a module that one of them names, at the inside of an installed plugin, or at the servers that you added for yourself, which claude mcp list shows.\n";
 
-/// What the command says of the default profile without a list of accounts where the home keeps no record of its setup, in the words of the
-/// daemon (`daemon/launching/first.rs`).
+/// What the command says of the default profile without a list of accounts where the home keeps no record of its setup, in
+/// the words of the daemon (`daemon/launching/first.rs`).
 pub(super) const SET_UP_FIRST: &str = "Hive did not set up the profile of Claude Code on which this session would run, so nothing would report it: run hive setup claude first, with --config-dir where it is not the default profile.";
 
 /// What is said of the profile of an account that the home keeps no record of.
@@ -90,6 +94,8 @@ pub(super) struct Brought {
     refused: Vec<No>,
     /// Whether the accounts file lists an account, so that the list decides where a launch runs.
     lists: bool,
+    /// The accounts file where it does not load, so that only the daemon knows whether a list decides.
+    unread: Option<String>,
     /// Whether none of them names the default profile.
     lacks_the_default: bool,
     /// The accounts of the list on which no session can start here.
@@ -284,6 +290,7 @@ impl Brought {
             let policy = (here.policy)();
             said::look(files.home(), profile, workspace, &here.managed, policy)
         });
+        let of_accounts = files.of_accounts();
         let on = sorted.on.into_iter().map(|(profile, names, brings)| On {
             profile,
             names,
@@ -295,7 +302,8 @@ impl Brought {
             on: on.collect(),
             refused: sorted.refused,
             lists: sorted.lists,
-            lacks_the_default: files.of_accounts().lacks_the_default(),
+            unread: of_accounts.unread().map(str::to_owned),
+            lacks_the_default: of_accounts.lacks_the_default(),
             passed: sorted.passed,
         }
     }
@@ -315,12 +323,21 @@ impl Brought {
     ///
     /// Without a list of accounts it places each launch on the default profile. With one it goes by the order of the
     /// person (`crate::accounts::launch`), and which account that gives only the daemon knows. So a launch ends here
-    /// where no profile is left on which it may run, and where none of those that are left reads.
+    /// where no profile is left on which it may run, and where none of those that are left reads. Where the accounts file
+    /// does not load, nothing here says on which one it may run.
     pub(super) fn starts_nowhere(&self) -> Option<Nowhere> {
+        if self.is_left_to_the_daemon() {
+            return None;
+        }
         if self.on.is_empty() {
             return (self.lists || !self.refused.is_empty()).then_some(Nowhere::Refused);
         }
         (self.on.iter().all(On::is_unread)).then_some(Nowhere::Unread)
+    }
+
+    /// Whether the accounts file does not load, so that the daemon alone knows on which profile a launch runs.
+    pub(super) fn is_left_to_the_daemon(&self) -> bool {
+        self.unread.is_some()
     }
 
     /// The profiles of the listed accounts on which the launch may run, by their names, or `None` where no account is
@@ -354,9 +371,18 @@ impl Brought {
     }
 
     /// The lines of the profiles on which no launch may start, in the words of the daemon: that Hive did not set
-    /// the profile up, and the file and the name of what refuses in the settings.
+    /// the profile up, and the file and the name of what refuses in the settings. Where the accounts file does not load they
+    /// say that alone.
     pub(super) fn refusals(&self) -> String {
         let mut words = String::new();
+        if let Some(file) = &self.unread {
+            let _ = writeln!(
+                words,
+                "The accounts file {} does not load now, so this command does not know on which profile the session would run. A Hive that loaded a list before goes on by that one, and else it starts nothing. The command hive check says what is wrong with the file.",
+                printable(file)
+            );
+            return words;
+        }
         for one in &self.passed {
             let (account, why) = (printable(&one.account), &one.why.words);
             let _ = writeln!(
@@ -432,7 +458,8 @@ impl Brought {
 }
 
 /// The folder of the profile on which a session of the account `listed` runs here, or why none can start on it. The
-/// `default` profile is looked at all the same where nothing set it up, and what refuses is said of it.
+/// `default` profile is looked at all the same where nothing set it up, and what refuses is said of it. A key is asked for
+/// only where the profile was set up, as the daemon asks for it.
 fn profile_of(
     files: &OfFiles,
     of: &OfFile,
@@ -454,12 +481,13 @@ fn profile_of(
         return Err(NoSession::of_the_account(&why));
     }
     let folder = PathBuf::from(folder.as_str());
-    if !keeps(files.home(), &folder) && default != Some(&folder) {
+    let is_set_up = keeps(files.home(), &folder);
+    if !is_set_up && default != Some(&folder) {
         return Err(NoSession::of_the_profile(format!(
             "Hive did not set up its profile in {shown}, so nothing would report the session: run hive setup claude with that --config-dir first"
         )));
     }
-    if listed.account.kind == AccountKind::Api {
+    if is_set_up && listed.account.kind == AccountKind::Api {
         let uncounted = || Some(format!("pays by an API key. {}", uncounted(&folder)?));
         if let Some(why) = no_key(files, listed).or_else(uncounted) {
             return Err(NoSession::of_the_account(&why));

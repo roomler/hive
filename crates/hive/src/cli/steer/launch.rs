@@ -140,6 +140,9 @@ pub const NOT_STARTED: &str = "Nothing was launched: Hive starts no session here
 /// What the command says where the daemon looks for a yes that this command did not find wanting.
 pub const ANOTHER_BUILD: &str = "You said yes to all that this command found in the folder and the profile, and the daemon found another list. Something changed in this moment, or the daemon is of another build than this command. Launch again, and where that says the same, stop the daemon with hive daemon stop and start it again.";
 
+/// The same where the accounts file does not load, so that the command could not show what the profile brings.
+pub const NOT_SHOWN: &str = "The daemon takes a profile of the list that it loaded before, and while the accounts file does not load this command cannot show you what that profile and the folder bring. Mend the file, and launch again.";
+
 /// What a refusal says where no project file that the daemon read declares the folder (`daemon/placing/launch.rs`).
 const NO_FILE: &str = "no project file";
 
@@ -343,7 +346,12 @@ pub fn launch(call: &mut Call<'_, '_>, daemon: &dyn Daemon, here: &Here<'_>) -> 
         return follow(call, &look, session, of_files, here.pause);
     }
     if finds_no_yes {
-        return said(call, ANOTHER_BUILD, code);
+        let words = if brought.is_left_to_the_daemon() {
+            NOT_SHOWN
+        } else {
+            ANOTHER_BUILD
+        };
+        return said(call, words, code);
     }
     if not_looked {
         return said(call, NOT_LOOKED, code);
@@ -700,8 +708,13 @@ fn given(at: &Where, tier: Option<Tier>) -> Result<Given, String> {
 }
 
 /// The profile on whose login the session runs, whatever the shell names: the default one where no account is listed,
-/// and else that of the account which the order gives as the daemon places the launch (`daemon/launching/first.rs`).
+/// and else that of the account which the order gives as the daemon places the launch (`daemon/launching/first.rs`). Where
+/// the accounts file does not load only the daemon knows which.
 fn profile(here: &Here<'_>, brought: &Brought) -> String {
+    if brought.is_left_to_the_daemon() {
+        return "the one that the daemon takes: the accounts file does not load now, so only a list that it loaded before says which"
+            .to_owned();
+    }
     if let Some(names) = brought.of_the_list() {
         return format!(
             "that of the first account in your order that takes a session then, of: {names}"
