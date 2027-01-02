@@ -576,7 +576,7 @@ use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped, says};
 use super::memory::GivesBack;
 use super::parts::{self, Part, Stands, With};
-use super::paths::Own;
+use super::paths::{Own, STEER_OFF};
 use super::picture::{self, EndsWith, Person, Picture, Reported};
 use super::placing::accepted::{Losses, MakesAnew};
 use super::placing::desk::Desk;
@@ -639,6 +639,10 @@ pub struct Bounds {
     /// comes: the queue, the ask, the commit and the wait for the sync together (`ruled.rs`, The
     /// time of an answer).
     pub ruled: Duration,
+    /// The most that a turn of steer off and the question how it stands wait for the log and the projections
+    /// (`steered.rs`, What a turn off waits for). A commit takes a small part of it, also on a disk that other
+    /// programs keep busy.
+    pub steer: Duration,
     /// How long the search of what was written while the sanitizer was closed waits before it looks again
     /// whether there is something to search (`unsearched.rs`).
     pub search: Duration,
@@ -663,6 +667,7 @@ impl Bounds {
         write: Duration::from_millis(hive_api::contract::live::CUT_OFF_MS),
         spool: Duration::from_secs(10),
         ruled: Duration::from_millis(10),
+        steer: Duration::from_secs(3),
         search: CLOSE_EVERY,
         #[cfg(test)]
         unhurried: false,
@@ -4523,6 +4528,7 @@ async fn transport(
     let ruled = Ruling {
         clock,
         most: bounds.ruled,
+        steer: bounds.steer,
         doors: hub.lock().unwrap_or_else(PoisonError::into_inner).doors(),
     };
     let proof = Arc::new(proof);
@@ -4543,6 +4549,8 @@ async fn transport(
 struct Ruling {
     clock: Arc<dyn Clock>,
     most: Duration,
+    /// The most that a turn of steer off waits ([`Bounds::steer`]).
+    steer: Duration,
     /// What has the sanitizer of the home make its matcher, and read an input, before a request that
     /// brings a text takes the lock of the hub (`through.rs`).
     doors: Doors,
@@ -5287,6 +5295,36 @@ where
     Some(read_within(move |so_far| reading.read(so_far), deadline).await)
 }
 
+/// The answer to a turn of steer off, or to the question how it stands, whose job `waiting` waits for: once the
+/// projections caught up with it, or after `most` with what is known by then (`steered.rs`, What a turn off waits
+/// for). The catch up goes on after that.
+async fn answered_soon<S>(
+    hub: Arc<Mutex<Hub<S>>>,
+    waiting: Waiting,
+    most: Deadline,
+) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let turns_off = waiting.turns_off();
+    let known: Arc<OnceLock<Option<steered::Stands>>> = Arc::default();
+    let (says, after) = (Arc::clone(&known), Arc::clone(&hub));
+    let whole = tokio::spawn(async move {
+        let kept = waiting.kept().await;
+        let _ = says.set(kept.steer());
+        on_the_hub_with(&after, kept, Hub::answer_kept).await
+    });
+    tokio::select! {
+        biased;
+        answer = whole => answer.ok().flatten(),
+        () = most => {
+            let stands = known.get().copied().flatten();
+            on_the_hub_alone(&hub, move |hub| hub.steer_is_late(stands, turns_off)).await
+        }
+    }
+}
+
 /// What `reads` gives on a thread that may block, or what it has by `deadline`.
 async fn read_within(
     reads: impl FnOnce(&SoFar) -> Laid + Send + 'static,
@@ -5351,6 +5389,11 @@ where
         sender,
         accepted,
     };
+    // A turn of steer off waits for room in the queue as well, so that the log has it behind the job that runs.
+    let turns_off = posted.owned.path == STEER_OFF;
+    if turns_off {
+        within = Some(Deadline::after(ruled.steer));
+    }
     let mut ready = Ready::default();
     // How long the request waits for commands that are the same as its own, however many it finds.
     let mut behind = None;
@@ -5374,6 +5417,12 @@ where
                 Err(wanted) => return Err(Again::Rows(wanted)),
             };
             match served {
+                Served::Waits(waiting) if waiting.is_soon() => {
+                    let most = budget.unwrap_or_else(|| Deadline::after(ruled.steer));
+                    Ok(Handed::Answering(
+                        spawning.spawn(answered_soon(after, waiting, most)),
+                    ))
+                }
                 Served::Waits(waiting) => {
                     let hook = (posted, waiting);
                     Ok(Handed::Answering(spawning.spawn(answered_after(
@@ -5399,7 +5448,9 @@ where
                     ))
                 }
                 // The jobs of the hooks handed ahead of this one may hold the room of the queue.
-                Served::Whole(answer) if answer.status == 503 && handing.is_some() => {
+                Served::Whole(answer)
+                    if answer.status == 503 && (handing.is_some() || turns_off) =>
+                {
                     Err(Again::Room(Box::new((handing, budget, answer))))
                 }
                 served => {
@@ -5493,6 +5544,11 @@ where
     {
         return Some(refused);
     }
+    let named = if passed.load(Ordering::Acquire) {
+        named.that_acted()
+    } else {
+        named
+    };
     let command = Command::worked(gave, conflict);
     let handed = on_the_hub(&hub, move |hub| hub.command_of(named, command, None)).await?;
     let answer = match handed {
@@ -5553,7 +5609,10 @@ fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead>
         let came = doors.looks(body);
         return Some(doors.read_posted(harness, body).since(came));
     }
-    doors.ready();
+    // The turn of steer off brings none, and waits for no vault.
+    if asking.path != STEER_OFF {
+        doors.ready();
+    }
     None
 }
 
@@ -5633,20 +5692,26 @@ where
     F: Future<Output = holder::Told>,
     T: Send + 'static,
 {
+    // The turn of steer off waits for nobody who has the projections (`Hub::harnesses`).
+    let needs = owned.path != STEER_OFF;
     for _ in 0..ASKS_MOST {
         let (asking, given, of_nobody) = (Arc::clone(owned), body.to_vec(), judge.clone());
-        let asked = on_the_hub(hub, move |hub| {
-            let headers = asking.headers();
-            let asked = Asked {
-                method: &asking.method,
-                path: &asking.path,
-                headers: &headers,
-            };
-            match hub.asks_whose(&asked, &given) {
-                Some(harnesses) => Ok((harnesses, hub.asks_for_a_name(&asked))),
-                None => Err(of_nobody(hub, &asked, &given, None)),
-            }
-        });
+        let asked = on_the_hub_where(
+            hub,
+            move |_| needs,
+            move |hub| {
+                let headers = asking.headers();
+                let asked = Asked {
+                    method: &asking.method,
+                    path: &asking.path,
+                    headers: &headers,
+                };
+                match hub.asks_whose(&asked, &given) {
+                    Some(harnesses) => Ok((harnesses, hub.asks_for_a_name(&asked))),
+                    None => Err(of_nobody(hub, &asked, &given, None)),
+                }
+            },
+        );
         let (harnesses, for_a_name) = match asked.await {
             Some(Ok(asked)) => asked,
             Some(Err(judged)) => return Ok(judged),
@@ -5655,16 +5720,20 @@ where
         let against = harnesses.clone();
         let told = asks(harnesses, for_a_name).await;
         let (judging, given, judge) = (Arc::clone(owned), body.to_vec(), judge.clone());
-        let judged = on_the_hub(hub, move |hub| {
-            let headers = judging.headers();
-            let asked = Asked {
-                method: &judging.method,
-                path: &judging.path,
-                headers: &headers,
-            };
-            // A harness was named that the system was not asked about: what it said is old.
-            (!hub.named_since(&asked, &against)).then(|| judge(hub, &asked, &given, Some(told)))
-        });
+        let judged = on_the_hub_where(
+            hub,
+            move |_| needs,
+            move |hub| {
+                let headers = judging.headers();
+                let asked = Asked {
+                    method: &judging.method,
+                    path: &judging.path,
+                    headers: &headers,
+                };
+                // A harness was named that the system was not asked about: what it said is old.
+                (!hub.named_since(&asked, &against)).then(|| judge(hub, &asked, &given, Some(told)))
+            },
+        );
         match judged.await {
             Some(Some(judged)) => return Ok(judged),
             Some(None) => {}
@@ -7043,6 +7112,7 @@ mod tests {
     mod reindexed;
     mod scans;
     mod shut;
+    mod steer_off;
     mod turned;
     mod unread;
     mod waited;
@@ -7132,7 +7202,7 @@ mod tests {
     }
 
     /// The first request after a start that can bring a text finds the values known, and so does the one that asks whether the
-    /// sanitizer is closed. Any other that only reads does not wait for them.
+    /// sanitizer is closed. Any other that only reads does not wait for them, nor does the turn of steer off.
     #[test]
     fn a_request_that_can_bring_a_text_waits_for_the_values() {
         use crate::sanitizer::tests::{VALUE, guarding};
@@ -7153,6 +7223,7 @@ mod tests {
         assert_eq!(asked("POST", "/api/v1/runs"), (false, true));
         assert_eq!(asked("GET", "/v1/installation"), (false, true));
         assert_eq!(asked("GET", "/v1/runs"), (false, false));
+        assert_eq!(asked("POST", STEER_OFF), (false, false));
     }
 
     /// A daemon started in a home of a test, on a simulated clock and seeded randomness. What it
@@ -10134,6 +10205,7 @@ mod tests {
         Ruling {
             clock: Arc::new(SimulatedClock::new(at)),
             most: NEVER,
+            steer: NEVER,
             doors: doors(None),
         }
     }
@@ -10351,6 +10423,7 @@ mod tests {
             let ruled = Ruling {
                 clock,
                 most: NEVER,
+                steer: NEVER,
                 doors: lock(&started.hub).doors(),
             };
             let (status, body) = ruled_answer(&runtime, &started, &before, ruled, end)
@@ -15709,6 +15782,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                steer: NEVER,
                 search: NEVER,
                 unhurried: false,
             },
@@ -17147,6 +17221,7 @@ mod tests {
                 write: NEVER,
                 spool: NEVER,
                 ruled: NEVER,
+                steer: NEVER,
                 search: NEVER,
                 unhurried: false,
             },

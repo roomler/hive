@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use super::super::super::asked::WITHIN;
 use super::super::super::follow::Followed;
+use super::super::super::order::as_another;
 use super::super::super::spawned::Sums;
 use super::super::super::turn::{with_the_turn, with_the_turn_kept};
 use super::super::super::{
@@ -311,14 +312,16 @@ fn the_sums_of_a_hub_that_starts_hold_what_folded() {
 }
 
 /// Closes the runs of `hub` that are due, and has its writer search the groups that ended past the
-/// hold, so that the next step of the fold takes them.
+/// hold, so that the next step of the fold takes them. It waits for the writer with the hub, which nobody else asks
+/// for.
 pub(super) fn searched(hub: &mut Hub<SqliteStore>) {
     if let Some(waiting) = hub.close_runs() {
-        let kept = waiting.kept_now();
+        let kept = as_another(|| waiting.kept_now());
         hub.closed(kept);
     }
     let search = hub.find_ended().expect("no round stands");
-    assert!(search.kept_now().0.is_ok(), "the search ends");
+    let kept = as_another(|| search.kept_now());
+    assert!(kept.0.is_ok(), "the search ends");
 }
 
 /// The first and the last part of a step hold the hub, and what they take of the heap and give back
@@ -551,7 +554,7 @@ pub(super) fn comes(
 ) {
     let mut hub = lock(hub);
     let fold = hub.fold.as_mut().expect("the hub folds");
-    fold.between = Some(Arc::new(between));
+    fold.between = Some(Arc::new(move |place| as_another(|| between(place))));
 }
 
 /// What comes while a step of the fold works.
@@ -1688,7 +1691,6 @@ fn play(
     place: Place,
 ) {
     let hub = beside.hub.upgrade().expect("the hub stands");
-    let mut hooks = lock(hooks);
     for (_, comes) in comes.iter().filter(|(at, _)| *at == place) {
         if *comes == Comes::ARead {
             let (hub, runs) = (Arc::clone(&hub), runs.to_vec());
@@ -1698,7 +1700,7 @@ fn play(
             }));
             continue;
         }
-        let hook = hooks.next().expect("a hook for each that comes");
+        let hook = (lock(hooks).next()).expect("a hook for each that comes");
         let (answers, keeps) = handed(&hub, &hook.0, &hook.1);
         // The job of a hook of a folded session waits for the projections, and so for the step. No hook
         // of another session waits with it.

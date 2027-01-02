@@ -56,7 +56,7 @@ struct Gate {
 
 impl Gate {
     fn wait(&self) {
-        let is_open = lock(&self.is_open);
+        let is_open = self.is_open.lock().unwrap_or_else(PoisonError::into_inner);
         let opens = self.opens.wait_while(is_open, |is_open| !*is_open);
         drop(opens.unwrap_or_else(PoisonError::into_inner));
     }

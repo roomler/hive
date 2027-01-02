@@ -82,8 +82,8 @@
 //!   that second judgement refuses its command. Work that changes what holds by itself, as a file of the person,
 //!   would leave the change to a command that was refused. So it is given the judgement ([`Judges`],
 //!   [`Working::acting`]), asks for it as the last thing before the act, and does not act where it refuses. After
-//!   the act nobody is refused any more for whose the command is: its job records what was done. Work that
-//!   ends without that answer is judged after it, as any other is.
+//!   the act nobody is refused any more for whose the command is, nor since the person turned steer off after that
+//!   answer: its job records what was done. Work that ends without that answer is judged after it, as any other is.
 //! - **Its job goes to the writer** as that of any command does, under the id by which it was judged. What
 //!   the work refuses is kept under that id too. Work that panicked, that did not run, or whose job is
 //!   not kept leaves nothing under it.

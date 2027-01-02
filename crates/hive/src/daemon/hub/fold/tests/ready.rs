@@ -1367,7 +1367,8 @@ fn the_costs_of_a_folded_session_are_read_once_wherever_its_rows_stand() {
 
     for (stored, waits) in [(true, false), (false, true), (true, true)] {
         let kept = Kept::default();
-        let (fold, _) = fold_over(&kept);
+        // It makes a hub of its own, and this one holds the projections of another.
+        let (fold, _) = crate::daemon::hub::order::as_another(|| fold_over(&kept));
         if stored {
             let taken = lock(&kept.0).fold(&groups);
             taken.expect("the store takes the rows");

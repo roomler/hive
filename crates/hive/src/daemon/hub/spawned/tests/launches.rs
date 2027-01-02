@@ -29,6 +29,7 @@ use crate::daemon::placing::world::{
     UNFILED, account_id, agent_id, at, declares, held, link_to_folder, run_id, session_id, unlink,
 };
 use crate::daemon::served::{Command, Decided as Done, Deciding, Reply, Sent, Serving};
+use crate::daemon::steered::Withdrawn;
 use crate::enforce::launch::Left;
 
 mod into_a_checkout;
@@ -45,6 +46,8 @@ struct Launching {
     looked: Arc<Mutex<Option<Looked>>>,
     /// Gets a word from each job that recorded a launch.
     steps: Arc<Mutex<Vec<&'static str>>>,
+    /// What the person turns off once the next job has its place, and before it writes.
+    turns: Arc<Mutex<Option<Withdrawn>>>,
 }
 
 impl Serve for Launching {
@@ -75,10 +78,13 @@ impl Serve for Launching {
         };
         let later = *lock(&self.later);
         let (read, looked) = (Arc::clone(&self.read), Arc::clone(&self.looked));
-        let steps = Arc::clone(&self.steps);
+        let (steps, turns) = (Arc::clone(&self.steps), Arc::clone(&self.turns));
         let job = move |deciding: &mut dyn Deciding| {
             *lock(&looked) = deciding.looked().cloned();
             let became = deciding.places(&asked)?;
+            if let Some(steer) = lock(&turns).take() {
+                steer.says();
+            }
             let unasked = became.unasked.clone().unwrap_or_default();
             *lock(&read) = Some((unasked, became.left.clone()));
             let decided = written(deciding, became, (&asked, &actor), later)?;
@@ -195,6 +201,7 @@ struct Hive {
     read: Arc<Mutex<Option<(String, Left)>>>,
     looked: Arc<Mutex<Option<Looked>>>,
     steps: Arc<Mutex<Vec<&'static str>>>,
+    turns: Arc<Mutex<Option<Withdrawn>>>,
     /// What the body of a launch names beside its project, its run and its brief.
     names: Value,
     /// How many commands were sent.
@@ -208,7 +215,7 @@ impl Hive {
     fn over(home: Homely, level: Option<Level>) -> Self {
         let mut played = played(home, level);
         let (later, read, looked) = (Arc::default(), Arc::default(), Arc::default());
-        let steps = Arc::default();
+        let (steps, turns) = (Arc::default(), Arc::default());
         played.hubbed.hub.steers();
         played.hubbed.hub.steered_by(Box::new(Launching {
             next: Arc::new(AtomicUsize::new(1)),
@@ -216,6 +223,7 @@ impl Hive {
             read: Arc::clone(&read),
             looked: Arc::clone(&looked),
             steps: Arc::clone(&steps),
+            turns: Arc::clone(&turns),
         }));
         Self {
             played,
@@ -223,9 +231,15 @@ impl Hive {
             read,
             looked,
             steps,
+            turns,
             names: json!({}),
             commands: 0,
         }
+    }
+
+    /// The person turns steer off once the job of the next launch has its place, right before it writes.
+    fn turns_off_in_the_job(&self) {
+        *lock(&self.turns) = Some(self.played.hubbed.hub.withdrawn.clone());
     }
 
     /// The person launches a session into the project 2, in the run `run` or in one of its own.
@@ -1850,6 +1864,37 @@ fn what_is_held_for_a_launch_is_given_back_where_its_job_refuses_it() {
         assert_eq!(status, 202, "{RULES}: {text}");
         assert_eq!((hive.held(), hive.launched().len()), (1, 1), "{RULES}");
     }
+}
+
+/// The person turns steer off once the job of a launch has its place and before its record goes to the log. Nothing is
+/// left of it: no event, no price on the desk, and the file of the commands says that nothing was done, so the same
+/// command goes once steer is on again.
+#[test]
+fn a_launch_that_a_turn_off_stops_right_before_its_record_leaves_nothing() {
+    let mut hive = Hive::over(for_one_session("launch-off"), Some(Level::Enforce));
+    // The commands of a test are made at the first hour of its world.
+    for _ in 0..61 {
+        hive.waits_a_minute();
+    }
+    let (home, now) = (hive.played.home.home.folder(), hive.played.clock.now());
+    let (once, _) = Once::open(home, now, || Acted::Never);
+    hive.played.hubbed.hub.once = Some(Arc::new(once));
+    let before = hive.played.events().len();
+    hive.turns_off_in_the_job();
+    let (status, text) = hive.launches(None);
+    let is_said = status == 422 && text.contains("Steer was turned off");
+    assert!(is_said, "{RULES}: {status} {text}");
+    assert!(
+        lock(&hive.turns).is_none(),
+        "the premise: the job had its place"
+    );
+    assert!(lock(&hive.steps).is_empty(), "the job recorded a launch");
+    assert_eq!((hive.held(), hive.launched()), (0, Vec::new()), "{RULES}");
+    assert_eq!(hive.played.events().len(), before, "{RULES}");
+    hive.played.hubbed.hub.steers();
+    let (status, text) = hive.sends(hive.commands, None, None);
+    assert_eq!(status, 202, "{RULES}: {text}");
+    assert_eq!((hive.held(), hive.launched().len()), (1, 1), "{RULES}");
 }
 
 /// The file of the commands (`once.rs`) says of a launch that was not appended that nothing was done, so the same

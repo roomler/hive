@@ -29,6 +29,7 @@ use crate::daemon::parts::Serve;
 use crate::daemon::paths::{STEER, STEER_OFF, STEER_ON};
 use crate::daemon::ruled::Launches;
 use crate::daemon::served::{Command, Reply, Serving};
+use crate::daemon::steered::Withdrawn;
 
 /// The refusal of `POST path` from a sender that is `whose`.
 fn refused(hubbed: &Hubbed, path: &str, whose: Whose) -> Option<(u16, String)> {
@@ -506,8 +507,8 @@ pub(super) struct Queue {
 }
 
 thread_local! {
-    /// The lock that a turn off takes, and whether a job of the test held it at its last look at the log.
-    static TAKEN: RefCell<(Option<Arc<Mutex<bool>>>, bool)> = const { RefCell::new((None, false)) };
+    /// What the person turns off as a job of the test looks at the log next, so as it runs and before it writes.
+    static TURNS: RefCell<Option<Withdrawn>> = const { RefCell::new(None) };
 }
 
 impl Queue {
@@ -565,9 +566,9 @@ impl Keeper for Queue {
     }
 
     fn own_view(writer: &MemoryStore, read: &mut dyn FnMut(&dyn Reader)) {
-        TAKEN.with_borrow_mut(|(lock, held)| {
-            *held = lock.as_ref().is_some_and(|lock| lock.try_lock().is_err());
-        });
+        if let Some(steer) = TURNS.take() {
+            steer.says();
+        }
         read(&writer.reader());
     }
 }
@@ -678,13 +679,27 @@ fn a_turn_off_whose_job_is_dropped_says_so_over_the_socket_as_well() {
     assert!(!hubbed.hub.door().steer);
 }
 
+/// When the person turns steer off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turns {
+    Never,
+    /// While the job waits for the writer.
+    Before,
+    /// While the job runs, before it writes.
+    Within,
+}
+
 /// An answer whose job waits for the writer as the person turns steer off is not written, by a standing
-/// rule that was read as due and by the person, also where the queue takes no job for the turn. One whose
-/// job writes holds the lock of the turn, which then waits for it.
+/// rule that was read as due and by the person, also where the queue takes no job for the turn. Neither is one
+/// whose job runs then and has not written yet, and nothing stays of that job under the id of its command.
 #[test]
 fn after_a_turn_off_no_job_that_waits_answers_anything() {
-    for (by_a_rule, off) in [(true, false), (true, true), (false, false), (false, true)] {
-        let case = format!("by a rule: {by_a_rule}, off: {off}");
+    let cases = [Turns::Never, Turns::Before, Turns::Within];
+    for (by_a_rule, turns) in cases.iter().flat_map(|one| [(true, *one), (false, *one)]) {
+        let (case, off) = (
+            format!("by a rule: {by_a_rule}, off: {turns:?}"),
+            turns != Turns::Never,
+        );
         let (mut hubbed, clock) = hubbed(true, None);
         let home = Home::new("steer-off-waits").expect("a home of the test");
         hubbed.hub.home = Some(home.folder().to_owned());
@@ -693,8 +708,6 @@ fn after_a_turn_off_no_job_that_waits_answers_anything() {
         let (raised, item) = recommending(&hubbed, &clock, None, None);
         (hubbed.hub.grow(launched(raised))).expect("the log grows");
         let queue = Queue::under(&mut hubbed);
-        let lock = Arc::clone(&hubbed.hub.withdrawn);
-        TAKEN.set((Some(lock), false));
         let waiting = if by_a_rule {
             clock.advance(ms(31 * 60_000));
             hubbed.hub.fall_due().expect("the rule is due")
@@ -702,7 +715,10 @@ fn after_a_turn_off_no_job_that_waits_answers_anything() {
             let path = format!("/v1/inbox/{item}/answer");
             posts(&mut hubbed, &path, 1).expect("a command is a job of the writer")
         };
-        if off {
+        if turns == Turns::Within {
+            TURNS.set(Some(hubbed.hub.withdrawn.clone()));
+        }
+        if turns == Turns::Before {
             queue.full.store(true, Ordering::SeqCst);
             let token = hubbed.token.clone();
             let answer = hubbed.ask("POST", STEER_OFF, &token, &[], b"");
@@ -715,8 +731,7 @@ fn after_a_turn_off_no_job_that_waits_answers_anything() {
         queue.run();
         let answered = of_kind(&hubbed, "needs_you.answered").len();
         assert_eq!(answered, usize::from(!off), "{case}");
-        let held = TAKEN.with_borrow(|(_, held)| *held);
-        assert!(off || held, "{case}: a turn off waits for the write");
+        assert!(TURNS.take().is_none(), "{case}: the job looked at the log");
         if !by_a_rule {
             let answer = hubbed.hub.answer_kept(waiting.kept_now());
             let words = String::from_utf8_lossy(&answer.body).into_owned();
@@ -731,7 +746,6 @@ fn after_a_turn_off_no_job_that_waits_answers_anything() {
                 "{case}: {words}"
             );
         }
-        TAKEN.take();
     }
 }
 

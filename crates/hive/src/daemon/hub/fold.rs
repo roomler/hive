@@ -154,6 +154,7 @@ use self::before::Before;
 use self::line::{Asks, Cell, Gives, Line, Look, Reads};
 pub(super) use self::ready::{Call, RowsOfCall};
 pub use self::ready::{Ready, Wanted, lend};
+use super::order::Locked;
 use super::turn::{Apart, with_the_turn_kept};
 use super::{
     Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, Writes, lock, projected,
@@ -635,7 +636,7 @@ impl Counts {
     }
 
     /// Where the job keeps what it changed.
-    pub(super) fn keys(&self) -> MutexGuard<'_, Keys> {
+    pub(super) fn keys(&self) -> Locked<'_, Keys> {
         lock(&self.keys)
     }
 

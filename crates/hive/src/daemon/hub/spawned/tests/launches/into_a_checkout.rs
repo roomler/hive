@@ -263,7 +263,7 @@ impl Daemon {
     /// All that the daemon has of its files and of what holds work, as text.
     fn has(&self) -> String {
         let placing = self.hive.played.hubbed.hub.placing.as_ref();
-        let held = format!("{:?}", lock(&placing.expect("it places work").held));
+        let held = format!("{:?}", *lock(&placing.expect("it places work").held));
         let defined = self.watching.defined();
         let files: Vec<_> = (1..7)
             .map(|n| self.folders(n).into_iter().map(|one| one.folder))
@@ -633,15 +633,17 @@ fn a_launch_that_is_not_in_the_log_leaves_no_checkout() {
     });
     let folder = folder_of(&daemon.at("till"));
     let before = daemon.has();
-    for kept in [true, false] {
-        if kept {
-            *lock(&daemon.hive.later) = Some("the person said no");
-        } else {
-            daemon.hive.played.appends_fail.store(1, Ordering::SeqCst);
+    for (why, status) in [("refused", 422), ("steer", 422), ("not appended", 500)] {
+        match why {
+            "refused" => *lock(&daemon.hive.later) = Some("the person said no"),
+            "steer" => daemon.hive.turns_off_in_the_job(),
+            _ => daemon.hive.played.appends_fail.store(1, Ordering::SeqCst),
         }
         let refused = daemon.launches_in(&folder, 3);
-        let status = if kept { 422 } else { 500 };
-        assert!(refused.status >= status, "{RULES}: {}", refused.text);
+        assert!(refused.status >= status, "{why}: {RULES}: {}", refused.text);
+        let by_steer = refused.text.contains("Steer was turned off");
+        assert_eq!(by_steer, why == "steer", "{RULES}: {}", refused.text);
+        daemon.hive.played.hubbed.hub.steers();
         assert!(!daemon.checkouts.takes().contains(&"taken up"), "{RULES}");
         assert_eq!(daemon.has(), before, "{RULES}");
         *lock(&daemon.hive.later) = None;
@@ -667,7 +669,8 @@ impl Keeper for Cuts {
         J: FnOnce(&mut ReadsFail) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
-        let mut store = lock(&self.store);
+        // The thread of a keeper has nothing as its job begins.
+        let mut store = (self.store.lock()).unwrap_or_else(PoisonError::into_inner);
         if self.cuts.load(Ordering::SeqCst) {
             let mut copy = ReadsFail {
                 store: store.store.copy(),

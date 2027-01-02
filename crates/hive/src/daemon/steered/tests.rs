@@ -425,3 +425,26 @@ fn after_a_turn_that_breaks_its_kind_steer_is_off() {
         assert_eq!(read(&store, &here).off, Some(Why::Unread), "{to}");
     }
 }
+
+/// A job by steer is let to the log until steer goes off, and one that was let to it once goes on to its end. Whatever a job
+/// makes of a no, it says that it had one. A job that does not hang on steer is never told no.
+#[test]
+fn a_job_that_acted_goes_on_to_its_end_and_no_other_acts_after_a_turn_off() {
+    for (acts_before, by_steer) in [(true, true), (false, true), (false, false)] {
+        let steer = Withdrawn::default();
+        let last = LastLook::of(by_steer.then(|| steer.clone()));
+        assert!(!last.finds_it_off());
+        assert!(!acts_before || last.acts().is_ok());
+        steer.says();
+        let goes_on = acts_before || !by_steer;
+        let case = format!("acted {acts_before}, by steer {by_steer}");
+        assert_eq!(last.finds_it_off(), !goes_on, "{case}");
+        for let_to_it in [last.acts(), last.acts()] {
+            assert_eq!(let_to_it.is_ok(), goes_on, "{case}");
+            let is_said = let_to_it.err().is_none_or(|error| WentOff::is(&error));
+            assert!(is_said, "{case}: why it is not");
+        }
+        assert_eq!(last.refused(), !goes_on, "{case}");
+    }
+    assert!(!WentOff::is(&StoreError::new("the disk is full")));
+}
