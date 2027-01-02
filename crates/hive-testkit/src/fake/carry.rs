@@ -159,8 +159,9 @@ impl Wire {
 
     /// Runs a command that waits as the hook of a harness does, as one of the commands that end with
     /// their session, within `wait_ms` milliseconds or the wait of every hook where it is `None`. A
-    /// command that fails or does not answer in time gives no answer, and the harness goes on.
-    pub fn hook(&self, argv: &[OsString], input: &[u8], wait_ms: Option<u64>) -> Option<Vec<u8>> {
+    /// command that fails or does not answer in time gives no answer, and the harness goes on. One
+    /// that did not start is given as one that ended with 1.
+    pub fn hook(&self, argv: &[OsString], input: &[u8], wait_ms: Option<u64>) -> Ran {
         let wait = wait_ms.map_or_else(|| self.wait(), |wait| Duration::from_millis(wait.max(1)));
         self.commands.run(argv, input, wait).unwrap_or_else(|error| {
             // A message, let go where it cannot be written, as below.
@@ -170,7 +171,10 @@ impl Wire {
                 )
                 .as_bytes(),
             );
-            None
+            Ran {
+                answer: None,
+                exit: Some(1),
+            }
         })
     }
 
@@ -205,7 +209,8 @@ impl Carry for Wire {
                 let Some(argv) = argv else {
                     return Ok(None);
                 };
-                self.commands.run(argv, &emitted.bytes, wait)
+                let ran = self.commands.run(argv, &emitted.bytes, wait);
+                ran.map(|ran| ran.answer)
             }
             Surface::Stream => {
                 let mut out = io::stdout().lock();
@@ -283,7 +288,18 @@ pub fn ask(address: &str, path: &str, body: &[u8], wait: Duration) -> io::Result
 /// `None` where it did not end its output within `wait`: it is then killed. Its standard error is
 /// not read.
 pub fn command(argv: &[String], input: &[u8], wait: Duration) -> io::Result<Option<Vec<u8>>> {
-    Commands::default().run(argv, input, wait)
+    let ran = Commands::default().run(argv, input, wait)?;
+    Ok(ran.answer)
+}
+
+/// How a command ended.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Ran {
+    /// What it wrote on its standard output, or `None` where it did not end within its wait, or its
+    /// session ended first.
+    pub answer: Option<Vec<u8>>,
+    /// Its exit code, where it ended by itself and has one.
+    pub exit: Option<i32>,
 }
 
 /// How often a carrier looks whether a command that gave its answer ended. The wait for that end
@@ -325,14 +341,14 @@ impl Commands {
         }
     }
 
-    /// Runs a command as [`command`] says, as one of these commands: it starts none once they
-    /// ended, and gives no answer where they were ended while it ran.
+    /// Runs a command as [`command`] says, as one of these commands, and gives its exit code too: it
+    /// starts none once they ended, and gives no answer where they were ended while it ran.
     fn run<Word: AsRef<OsStr>>(
         &self,
         argv: &[Word],
         input: &[u8],
         wait: Duration,
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<Ran> {
         let Some((program, args)) = argv.split_first() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -347,7 +363,7 @@ impl Commands {
             // nothing, or after it and ends this command.
             let mut state = self.state();
             if state.ended {
-                return Ok(None);
+                return Ok(Ran::default());
             }
             let mut child = Command::new(program)
                 .args(args)
@@ -376,7 +392,7 @@ impl Commands {
         let Ok(out) = received.recv_timeout(deadline.left()) else {
             // No answer within the wait: the command is killed, and the harness goes on.
             self.kill();
-            return Ok(None);
+            return Ok(Ran::default());
         };
         // The answer came, and the harness waits for the end of the command within what is left
         // of the wait. The command stays where the end of the session finds it meanwhile.
@@ -385,12 +401,14 @@ impl Commands {
             let mut state = self.state();
             let Some(child) = state.running.as_mut() else {
                 // The session ended, and ended the command with it.
-                return Some(Ok(None));
+                return Some(Ok(Ran::default()));
             };
             match child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
                     state.running = None;
-                    Some(Ok(out.take()))
+                    let answer = out.take();
+                    let exit = status.code();
+                    Some(Ok(Ran { answer, exit }))
                 }
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -406,7 +424,7 @@ impl Commands {
                 // It closed its output and ran on past the wait: it is killed as a command that
                 // gave no answer in time is, and the harness goes on.
                 self.kill();
-                Ok(None)
+                Ok(Ran::default())
             }
         }
     }
@@ -462,10 +480,10 @@ mod tests {
     fn a_command_that_runs_on_after_its_output_ended_is_killed_within_the_wait() {
         let wait = Duration::from_secs(1);
         let argv = ["/bin/sh", "-c", "exec >&-; exec sleep 60"].map(str::to_owned);
-        let given = command(&argv, b"", wait);
+        let given = Commands::default().run(&argv, b"", wait);
         assert!(
-            matches!(given, Ok(None)),
-            "the command that closed its output and slept for a minute gave {given:?}, where it was to be killed after the wait of {wait:?} and give no answer: look at Commands::run in crates/hive-testkit/src/fake/carry.rs"
+            given.as_ref().is_ok_and(|ran| *ran == Ran::default()),
+            "the command that closed its output and slept for a minute gave {given:?}, where it was to be killed after the wait of {wait:?} and give no answer and no exit code: look at Commands::run in crates/hive-testkit/src/fake/carry.rs"
         );
     }
 
@@ -568,14 +586,14 @@ public static class ClosesItsOutput
         let program = closes_its_output(scratch.path());
         let closed = scratch.path().join("closed");
         let argv = [program.display().to_string(), closed.display().to_string()];
-        let given = command(&argv, b"", wait);
+        let given = Commands::default().run(&argv, b"", wait);
         assert!(
             closed.is_file(),
             "the program did not close its standard output within the wait of {wait:?}, and the command gave {given:?}: look at CLOSES_ITS_OUTPUT in crates/hive-testkit/src/fake/carry.rs"
         );
         assert!(
-            matches!(given, Ok(None)),
-            "the command that closed its output and slept for a minute gave {given:?}, where it was to be killed after the wait of {wait:?} and give no answer: look at Commands::run in crates/hive-testkit/src/fake/carry.rs"
+            given.as_ref().is_ok_and(|ran| *ran == Ran::default()),
+            "the command that closed its output and slept for a minute gave {given:?}, where it was to be killed after the wait of {wait:?} and give no answer and no exit code: look at Commands::run in crates/hive-testkit/src/fake/carry.rs"
         );
     }
 }

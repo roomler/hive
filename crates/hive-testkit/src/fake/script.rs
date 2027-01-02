@@ -10,6 +10,7 @@
 //! does not know.
 
 use core::fmt;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +141,25 @@ pub enum Step {
         #[serde(default)]
         new_session: bool,
     },
+    /// A hook for which the session does not wait begins at this point, or ends with the exit code that `exit` names.
+    /// The session goes on meanwhile, so the end of its turn can stand between the two, and one that no later step
+    /// ends still runs as its process ends. Nothing is started for it and nobody is asked. Claude Code says it on its
+    /// stream, where it says hooks, and the native dialect writes it as it writes every step. A script whose hook
+    /// begins twice under one id, or ends where it does not run, is none ([`Script::read`]).
+    Hook {
+        /// The harness's own id of this run of the hook, the same at both steps.
+        id: String,
+        /// The name of the hook: its point, and behind a colon the tool where it is a hook of a tool call.
+        point: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<i32>,
+    },
+    /// What the tool call of this id left running in the background is over. What the session does then, as the turn
+    /// that it begins by itself, is a step of its own. Of a call that left nothing running it says nothing.
+    Over { id: String },
+    /// The harness says what its session does, also where it said the same before. Without this step it says it where
+    /// it changes, and that it is idle behind the end of a turn.
+    State(State),
     /// The process ends, with this exit code. The steps after it, where there are any, are played
     /// by the process that takes the session up again.
     End { exit: i32 },
@@ -179,6 +199,18 @@ pub enum Decision {
     Allow,
     /// The call may not run.
     Deny,
+}
+
+/// What a session does, as Claude Code says it on its stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Nothing of the turn runs.
+    Idle,
+    /// It works.
+    Running,
+    /// It waits for an answer of the person.
+    RequiresAction,
 }
 
 /// What a session waits for from outside.
@@ -246,13 +278,40 @@ impl Script {
             serde_json::from_slice(text).map_err(|error| NotScript::Form(error.to_string()))?;
         match version.script {
             Some(serde_json::Value::Number(number)) if number.as_u64() == Some(SCRIPT.into()) => {
-                serde_json::from_slice(text).map_err(|error| NotScript::Form(error.to_string()))
+                let script: Self = serde_json::from_slice(text)
+                    .map_err(|error| NotScript::Form(error.to_string()))?;
+                script.hooks_pair().map_err(NotScript::Form)?;
+                Ok(script)
             }
             Some(serde_json::Value::Number(number)) => Err(NotScript::Version {
                 found: number.as_u64(),
             }),
             Some(_) | None => Err(NotScript::Version { found: None }),
         }
+    }
+
+    /// Holds each [`Step::Hook`] to one begin and at most one end behind it, in one process.
+    fn hooks_pair(&self) -> Result<(), String> {
+        let mut began = BTreeSet::new();
+        let mut run = BTreeSet::new();
+        for timed in &self.steps {
+            let (id, wrong) = match &timed.step {
+                Step::Hook { id, exit: None, .. } => {
+                    run.insert(id);
+                    (id, (!began.insert(id)).then_some("begins twice"))
+                }
+                Step::Hook { id, .. } => (id, (!run.remove(id)).then_some("ends and does not run")),
+                Step::End { .. } => {
+                    run.clear();
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(wrong) = wrong {
+                return Err(format!("the hook `{id}` {wrong}"));
+            }
+        }
+        Ok(())
     }
 
     /// The text of the script, one JSON object without a line feed, as [`Script::read`] reads it
@@ -407,6 +466,85 @@ pub(crate) mod example {
 mod tests {
     use super::example::every_step;
     use super::*;
+
+    /// The state is the harness's own word.
+    #[test]
+    fn the_steps_of_a_state_and_of_an_end_in_the_background_read_as_they_are_written() {
+        for (text, step) in [
+            (r#"{"state":"idle"}"#, Step::State(State::Idle)),
+            (
+                r#"{"state":"requires_action"}"#,
+                Step::State(State::RequiresAction),
+            ),
+            (
+                r#"{"over":{"id":"call-1"}}"#,
+                Step::Over {
+                    id: "call-1".into(),
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&step).expect("a text"), text);
+            assert_eq!(serde_json::from_str::<Step>(text).expect("a step"), step);
+        }
+    }
+
+    /// A hook begins once and ends at most once behind that, in the process in which it began.
+    #[test]
+    fn a_script_whose_hooks_do_not_pair_is_none() {
+        let hook = |id: &str, exit| Step::Hook {
+            id: id.into(),
+            point: "Stop".into(),
+            exit,
+        };
+        let (begins, ends) = (|| hook("h1", None), || hook("h1", Some(0)));
+        let end = || Step::End { exit: 0 };
+        for (steps, why) in [
+            (vec![begins(), ends(), hook("h2", None)], None),
+            (vec![begins(), begins()], Some("begins twice")),
+            (vec![begins(), ends(), begins()], Some("begins twice")),
+            (vec![ends()], Some("ends and does not run")),
+            (
+                vec![begins(), ends(), ends()],
+                Some("ends and does not run"),
+            ),
+            (
+                vec![begins(), hook("h2", Some(0))],
+                Some("ends and does not run"),
+            ),
+            (vec![begins(), end(), ends()], Some("ends and does not run")),
+        ] {
+            let script = example::script(steps.into_iter().map(|step| (0, step)).collect());
+            let read = Script::read(script.text().as_bytes());
+            let wrong = match &read {
+                Err(NotScript::Form(wrong)) => Some(wrong.as_str()),
+                _ => None,
+            };
+            assert!(
+                match why {
+                    Some(why) => wrong.is_some_and(|wrong| wrong.contains(why)),
+                    None => read == Ok(script),
+                },
+                "{read:?}, and not {why:?}"
+            );
+        }
+    }
+
+    /// A hook for which the session does not wait begins where its step names no exit code, and ends where it does.
+    #[test]
+    fn a_hook_without_an_exit_code_is_one_that_begins() {
+        for (text, exit) in [
+            (r#"{"hook":{"id":"h1","point":"Stop"}}"#, None),
+            (r#"{"hook":{"id":"h1","point":"Stop","exit":2}}"#, Some(2)),
+        ] {
+            let step = Step::Hook {
+                id: "h1".into(),
+                point: "Stop".into(),
+                exit,
+            };
+            assert_eq!(serde_json::to_string(&step).expect("a text"), text);
+            assert_eq!(serde_json::from_str::<Step>(text).expect("a step"), step);
+        }
+    }
 
     /// A script is written as one JSON object and read back as the same script, every step and
     /// every end of a tool call in it.

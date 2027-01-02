@@ -42,6 +42,12 @@
 //! paths, the scratch folder, the id of a prompt and the effort are invented. A sub-agent ends
 //! with its last message, and with no task in the background and no schedule of its session.
 //!
+//! **The id of a prompt is the harness's own.** Claude Code names each turn by an id that it makes, and never by the
+//! `uuid` under which its standard input gave it the prompt. So each turn of a script has an id of its own here, no
+//! hook has one that came on the input, and no line of the stream names it. A prompt that comes while a turn runs
+//! joins that turn and has its id. What a session does behind a turn has the id of that turn, and what it does before
+//! any has that of the first. A worker does not know which turn of its parent started it, and names the first.
+//!
 //! # The replies that it reads
 //!
 //! A hook's answer is read as Claude Code reads the reply of a hook that waits, in the forms of the
@@ -92,7 +98,7 @@ use serde_json::{Map, Value, json};
 use super::dialect::{Dialect, Moment, Said, Started, Verdict};
 use super::engine::{Came, Emitted, Surface, Surfaces};
 use super::native::Native;
-use super::script::{Script, Step};
+use super::script::{Awaited, Script, Step};
 
 /// The verdict of the reply of a hook, as the module doc lists the forms that Claude Code reads.
 fn verdict_of(reply: &Map<String, Value>) -> Verdict {
@@ -154,16 +160,48 @@ fn common(script: &Script, session: &str, point: &str) -> Map<String, Value> {
     input
 }
 
-/// The fields of a hook that fires inside a turn of a session of this id: the id of its prompt,
-/// and of the sub-agent where the script plays one.
-fn in_turn(script: &Script, session: &str, point: &str) -> Map<String, Value> {
+/// The fields of a hook that fires inside the turn `nth` of a session of this id: the id of its
+/// prompt, and of the sub-agent where the script plays one.
+fn in_turn(script: &Script, session: &str, point: &str, nth: usize) -> Map<String, Value> {
     let mut input = common(script, session, point);
-    input.insert("prompt_id".into(), json!(format!("{session}.prompt")));
+    let prompt = if nth <= 1 {
+        format!("{session}.prompt")
+    } else {
+        format!("{session}.prompt-{nth}")
+    };
+    input.insert("prompt_id".into(), json!(prompt));
     if script.parent.is_some() {
         input.insert("agent_id".into(), json!(script.session));
         input.insert("agent_type".into(), json!(script.session));
     }
     input
+}
+
+/// How many turns the session has begun as it says the step of this count. For a worker it is the one turn of its
+/// parent that it names.
+fn turns(script: &Script, count: u64) -> usize {
+    if script.parent.is_some() {
+        1
+    } else {
+        begun(script, count).len()
+    }
+}
+
+/// The counts of the prompts that began a turn, up to the step of this count. One that comes while a turn runs begins
+/// none.
+fn begun(script: &Script, count: u64) -> Vec<u64> {
+    let (mut begun, mut open) = (Vec::new(), false);
+    for (at, timed) in (0..=count).zip(&script.steps) {
+        match timed.step {
+            Step::Prompt { .. } | Step::Await(Awaited::FollowUp) if !open => {
+                begun.push(at);
+                open = true;
+            }
+            Step::Stop | Step::Await(Awaited::Interrupt) | Step::End { .. } => open = false,
+            _ => {}
+        }
+    }
+    begun
 }
 
 /// The dialect `0` of Claude Code in a session whose start names hooks with `--settings`: it asks the
@@ -185,7 +223,12 @@ impl Dialect for Asking {
             } = said.step
         {
             let session = said.script.parent.as_ref().unwrap_or(&said.script.session);
-            let mut asked = in_turn(said.script, session, "PreToolUse");
+            let mut asked = in_turn(
+                said.script,
+                session,
+                "PreToolUse",
+                turns(said.script, said.count),
+            );
             asked.insert("permission_mode".into(), json!("default"));
             asked.insert("tool_name".into(), json!(name));
             asked.insert("tool_input".into(), stream::input_of(input));
@@ -220,8 +263,13 @@ impl Dialect for Asking {
     }
 }
 
-/// The input of the hook that a step of a script fires, where it fires one.
+/// The input of the hook that a step of a script fires, where it fires one, in the first turn of its session.
 pub fn input_of(script: &Script, step: &Step) -> Option<Value> {
+    input_in(script, step, 1)
+}
+
+/// The same in the turn `nth` of the session.
+fn input_in(script: &Script, step: &Step, nth: usize) -> Option<Value> {
     let input = match (step, script.parent.as_deref()) {
         (Step::Start { resumed_from }, None) => {
             let mut input = common(script, &script.session, "SessionStart");
@@ -234,9 +282,9 @@ pub fn input_of(script: &Script, step: &Step) -> Option<Value> {
             input.insert("model".into(), json!(script.model));
             input
         }
-        (Step::Start { .. }, Some(parent)) => in_turn(script, parent, "SubagentStart"),
+        (Step::Start { .. }, Some(parent)) => in_turn(script, parent, "SubagentStart", nth),
         (Step::Stop, Some(parent)) => {
-            let mut input = in_turn(script, parent, "SubagentStop");
+            let mut input = in_turn(script, parent, "SubagentStop", nth);
             input.insert("permission_mode".into(), json!("default"));
             input.insert("effort".into(), json!("medium"));
             input.insert("stop_hook_active".into(), json!(false));
@@ -253,7 +301,7 @@ pub fn input_of(script: &Script, step: &Step) -> Option<Value> {
             input
         }
         (Step::End { .. }, None) => {
-            let mut input = in_turn(script, &script.session, "SessionEnd");
+            let mut input = in_turn(script, &script.session, "SessionEnd", nth);
             input.insert("reason".into(), json!("prompt_input_exit"));
             input
         }
@@ -271,7 +319,7 @@ impl Dialect for Claude {
         if said.moment != Moment::After {
             return Vec::new();
         }
-        let Some(input) = input_of(said.script, said.step) else {
+        let Some(input) = input_in(said.script, said.step, turns(said.script, said.count)) else {
             return Vec::new();
         };
         let bytes = input.to_string().into_bytes();
@@ -332,6 +380,10 @@ impl Dialect for Claude {
                     started.replay = true;
                     continue;
                 }
+                "--include-hook-events" => {
+                    started.hook_events = true;
+                    continue;
+                }
                 word if !word.starts_with('-') && started.prompt.is_none() => {
                     started.prompt = Some(word.to_owned());
                     continue;
@@ -384,7 +436,6 @@ mod tests {
     use super::*;
     use crate::fake::engine::{Engine, Next};
     use crate::fake::native;
-    use crate::fake::script::Awaited;
     use crate::fake::script::example::script;
 
     /// Every surface.

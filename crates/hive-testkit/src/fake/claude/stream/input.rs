@@ -56,6 +56,26 @@ pub const INTERRUPT: &str = "interrupt";
 /// asks a question.
 pub type Open = Mutex<BTreeMap<String, Option<String>>>;
 
+/// A prompt that came under an id.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Prompt {
+    /// Its text.
+    pub text: String,
+    /// The `uuid` of its line.
+    pub id: String,
+}
+
+/// The prompt of a line `user` that names a `uuid`, or `None`.
+pub fn under_an_id(line: &[u8]) -> Option<Prompt> {
+    let object = object(line)?;
+    let id = object.get("uuid")?.as_str()?.to_owned();
+    let text = (object.get("type")? == "user").then(|| prompt(&object))?;
+    Some(Prompt {
+        text: text.ok()?,
+        id,
+    })
+}
+
 /// What the session takes of one line on its standard input, or `None`. A line that [`refuses`]
 /// refuses is taken as nothing. An answer that it takes closes the request that it answers in
 /// `open`.

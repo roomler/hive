@@ -448,19 +448,19 @@ impl Engine {
         Next::Say(emitted)
     }
 
+    /// The time of the step with this count, in milliseconds of Unix time.
+    pub fn time_of(&self, count: u64) -> i64 {
+        let step = usize::try_from(count).ok();
+        let timed = step.and_then(|at| self.script.steps.get(at));
+        let after = timed.map_or(0, |timed| timed.at_ms);
+        (self.script.start_ms).saturating_add(i64::try_from(after).unwrap_or(i64::MAX))
+    }
+
     /// What the dialect says of a step at the place `at`, at a moment.
     fn say(&self, step: &Step, moment: Moment) -> Vec<Emitted> {
-        let after = self
-            .script
-            .steps
-            .get(self.at)
-            .map_or(0, |timed| timed.at_ms);
         let said = Said {
             script: &self.script,
-            at_ms: self
-                .script
-                .start_ms
-                .saturating_add(i64::try_from(after).unwrap_or(i64::MAX)),
+            at_ms: self.time_of(Self::count_of(self.at)),
             count: Self::count_of(self.at),
             turn: self.turn,
             moment,

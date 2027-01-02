@@ -87,6 +87,8 @@ pub struct Started {
     /// Whether each prompt, and each answer to a request of the session, comes back on the stream of output:
     /// `--replay-user-messages`.
     pub replay: bool,
+    /// Whether the stream of output says each hook as it begins and as it ends: `--include-hook-events`.
+    pub hook_events: bool,
     /// The tool that answers a call that asks, where a flag named one.
     pub prompt_tool: Option<String>,
     /// The mode of the permissions, where a flag named one.

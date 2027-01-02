@@ -117,7 +117,7 @@ use std::thread;
 use std::time::Duration;
 
 use hive_testkit::fake::args::{self, Role, Vars};
-use hive_testkit::fake::carry::{self, Carry, Commands, Wire};
+use hive_testkit::fake::carry::{self, Carry, Commands, Ran, Wire};
 use hive_testkit::fake::claude::settings::{Settings, Shells, Waited};
 use hive_testkit::fake::claude::stream::KeySource;
 use hive_testkit::fake::claude::{self, Claude};
@@ -213,6 +213,8 @@ fn dialect(vars: &Vars) -> Result<Box<dyn Dialect>, String> {
 /// start.
 struct Given {
     settings: Settings,
+    /// Whether the session says on its stream that a hook began and how it ended.
+    says: bool,
     project: String,
     shells: Shells,
 }
@@ -238,6 +240,7 @@ fn given(started: &Started) -> Result<Option<Given>, String> {
         .map_err(|error| format!("the folder of the session could not be read: {error}"))?;
     Ok(Some(Given {
         settings,
+        says: started.hook_events,
         project: folder.display().to_string(),
         shells: Shells::find(),
     }))
@@ -353,8 +356,10 @@ fn session(flags: &[String]) -> i32 {
     // standard input is read in the same dialect.
     let (dialect, reader): (Box<dyn Dialect>, Box<dyn Dialect>) =
         if dialect.harness() == claude::HARNESS && claude::stream::speaks(&started) {
-            let key = KeySource::of(std::env::var_os(claude::stream::KEY).as_deref());
-            let stream = claude::stream::Stream::new(started, key);
+            let key = KeySource::of(vars.os(claude::stream::KEY).as_deref());
+            let states = vars.os(claude::stream::STATES);
+            let stream = claude::stream::Stream::new(started, key)
+                .telling(claude::stream::tells_states(states.as_deref()));
             let reader = stream.reader();
             (Box::new(stream), Box::new(reader))
         } else {
@@ -939,8 +944,26 @@ impl Session<'_> {
                                     return Some(refused(FAILED, &why));
                                 }
                             };
-                            for (argv, wait_ms) in commands {
-                                if let Some(answer) = self.wire.hook(&argv, &one.bytes, wait_ms)
+                            let at_ms = self.engine.time_of(before);
+                            for (nth, (argv, wait_ms)) in (0..).zip(commands) {
+                                let of = (&one.bytes[..], before, nth, at_ms);
+                                let says = given.says;
+                                let line = |ran: Option<&Ran>| {
+                                    (says.then(|| claude::stream::of_a_hook(of, ran))).flatten()
+                                };
+                                let began =
+                                    line(None).map_or(Ok(None), |line| self.wire.carry(&line));
+                                let ran = self.wire.hook(&argv, &one.bytes, wait_ms);
+                                let ended = line(Some(&ran))
+                                    .map_or(Ok(None), |line| self.wire.carry(&line));
+                                if let Err(error) = began.and(ended) {
+                                    self.running.unwritten();
+                                    let why = format!(
+                                        "the lines of a hook could not be written: {error}"
+                                    );
+                                    return Some(refused(FAILED, &why));
+                                }
+                                if let Some(answer) = ran.answer
                                     && one.answered
                                 {
                                     self.engine.answered(one.surface, &answer);

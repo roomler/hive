@@ -28,6 +28,48 @@
 //! | the end of a turn | `result` `success`: the time of the turn, its requests, the sum of their usage and the denials of the turn |
 //! | the end of a turn, where the process has spent what `--max-budget-usd` gives it | `result` `error_max_budget_usd`, an error with no answer, and so at the end of each later turn |
 //!
+//! # What goes on in the session
+//!
+//! Claude Code 2.1.354 says it where it is asked to, and so does this stream. Without the flag and without the
+//! variable none of these lines stands on it:
+//!
+//! | Where | Line |
+//! |---|---|
+//! | under [`STATES`], at a prompt and at whatever the turn does after it waited | `system` `session_state_changed` with `running`, before what the step says |
+//! | under [`STATES`], once the session asked on the stream | `session_state_changed` with `requires_action` |
+//! | under [`STATES`], at the end of a turn and at an interrupt, where no worker runs in the background | `session_state_changed` with `idle`, behind the `result` |
+//! | under [`STATES`], a step [`Step::State`] | `session_state_changed` with the state that it names |
+//! | under [`STATES`], at a prompt that came on the standard input under a `uuid` | `command_lifecycle` with `started` and that id, behind the `running` |
+//! | under [`STATES`], a tool call whose input has `run_in_background` | `system` `background_tasks_changed` with the whole set of what runs there, past the end of the turn too: a worker for a call of `Agent`, and else a command |
+//! | under [`STATES`], a step [`Step::Over`] | `background_tasks_changed` with the set that is left |
+//! | with `--include-hook-events`, each command that a hook of `--settings` runs ([`of_a_hook`]) | `system` `hook_started`, and `hook_response` with its exit code once it ended |
+//! | with `--include-hook-events`, a hook for which the session does not wait ([`Step::Hook`]) | the same two, each at its own step |
+//!
+//! **The place of `idle` is no rule of the harness.** By its page a state can come more than once, and the `idle`
+//! of a turn before its `result` as well as behind it. This stream has a state where it changes, and `idle` last. A
+//! script plays the rest with the step: an `idle` before the end of the turn, which then has none of its own, or a
+//! state once more. At the end of a turn the harness writes no `idle` beside a worker in the background, and one beside
+//! a command.
+//!
+//! **A hook has its lines where a command ran for it.** At a prompt, behind a tool call and at the end of a turn of the
+//! session no command of `--settings` runs here, so a script that needs a hook there names it with the step. Two
+//! commands at one point run one behind the other, and none stops anything by its exit code. At the points of
+//! [`UNSAID`] the harness never writes that a hook began.
+//!
+//! A live session wrote `running`, `idle`, the set and the two lines of a hook. Known from the pages of the harness
+//! alone are `requires_action`, an `idle` before the `result`, a state that comes again and the outcome `cancelled`,
+//! which a hook has here that did not end in time. What an interrupt leads to is a guess. The harness writes the set
+//! and the prompt that it takes up without the variable too, and the hooks of `SessionStart` without the flag. Here
+//! they need them, so that a stream that asks for nothing stays as it was.
+//!
+//! By its page the harness holds `idle` back beside a workflow as beside a worker, and says it at the end of every turn
+//! under `CLAUDE_CODE_BG_TASKS_REPORT_RUNNING=0`. Here no set holds a workflow, and that variable is not read.
+//!
+//! No line here stands for what else the harness writes: that a prompt is queued and completed, the prompts of its own,
+//! as those of an alarm, `task_started`, `task_updated` and `task_notification` beside the set, `hook_progress`, and
+//! `init` again at each turn. It writes the line of a tool call before those of the hook that is asked about the call, and
+//! here it stands behind them.
+//!
 //! What a process spends is counted from its own start, at one invented price ([`TOKEN_MICROS`]) and by the
 //! output of its requests alone. The script is played as it stands, whatever was spent: the end of a turn alone
 //! says it, where the real harness starts no request more.
@@ -42,15 +84,17 @@
 
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::cost::Money;
+use hive_core::time::Timestamp;
 use serde_json::{Map, Value, json};
 
 use super::{Claude, HARNESS};
+use crate::fake::carry::Ran;
 use crate::fake::dialect::{Dialect, Moment, Said, Started, Verdict};
 use crate::fake::engine::{Came, Emitted, Surface, Surfaces};
-use crate::fake::script::{Decision, Script, Step, ToolEnd, Usage};
+use crate::fake::script::{Awaited, Decision, Script, State, Step, ToolEnd, Usage};
 
 pub mod input;
 
@@ -60,6 +104,7 @@ pub const FLAGS: &[&str] = &[
     "--output-format",
     "--verbose",
     "--replay-user-messages",
+    "--include-hook-events",
     "--permission-prompt-tool",
     "--permission-mode",
     "--effort",
@@ -88,6 +133,20 @@ pub const MODES: &[&str] = &[
 /// What a token of the output of a request costs, in micro-dollars: an invented price, the same for every model.
 pub const TOKEN_MICROS: u64 = 10;
 
+/// The points at which the harness never says that a hook began, and says that one ended only where it ran in the
+/// background.
+pub const UNSAID: &[&str] = &["Notification", "SessionEnd", "PreCompact", "PostCompact"];
+
+/// The tool whose call starts a worker.
+const WORKER_TOOL: &str = "Agent";
+
+/// The variable under which the session says what it does, each time that it changes.
+pub const STATES: &str = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS";
+
+/// What every hook is said to have written, on both of its outputs: invented, so that whoever keeps the stream can
+/// be held to keep none of it.
+pub const HOOK_WROTE: &str = "What the hook wrote.";
+
 /// The variable that holds the key of an API account.
 pub const KEY: &str = "ANTHROPIC_API_KEY";
 
@@ -107,10 +166,10 @@ pub fn speaks(started: &Started) -> bool {
 
 /// Holds the flags of the stream to the rules that Claude Code holds them to: each form is the
 /// stream, the stream of input needs the stream of output, the stream of output needs `-p` and
-/// `--verbose`, a replay needs both streams, the prompt tool is the standard input and needs the
-/// stream of input, a mode is one of [`MODES`], the most to spend is a number of dollars above nothing in a
-/// session with `-p`, the roles are a JSON object of roles each with a
-/// description and a prompt, and the role taken is one of them.
+/// `--verbose`, a replay needs both streams, the hooks are said on the stream of output alone, the
+/// prompt tool is the standard input and needs the stream of input, a mode is one of [`MODES`], the
+/// most to spend is a number of dollars above nothing in a session with `-p`, the roles are a JSON
+/// object of roles each with a description and a prompt, and the role taken is one of them.
 pub fn check(started: &Started) -> Result<(), String> {
     for (flag, form) in [
         ("--input-format", &started.input_format),
@@ -138,6 +197,9 @@ pub fn check(started: &Started) -> Result<(), String> {
              stream-json`"
                 .into(),
         );
+    }
+    if started.hook_events && !output {
+        return Err("`--include-hook-events` needs `--output-format stream-json`".into());
     }
     if let Some(tool) = &started.prompt_tool {
         if tool != PROMPT_TOOL {
@@ -240,6 +302,37 @@ impl KeySource {
     }
 }
 
+/// Whether the value of [`STATES`] has the session say what it does: the page of the harness names `1` alone.
+pub fn tells_states(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+impl State {
+    /// The state in the harness's own spelling.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::RequiresAction => "requires_action",
+        }
+    }
+}
+
+/// What the process said last of what goes on in its session.
+#[derive(Debug, Default)]
+struct GoesOn {
+    state: Option<State>,
+    /// What runs in the background, by the ids of the calls that began it, each with the tool of its call.
+    background: Vec<(String, String)>,
+}
+
+impl GoesOn {
+    /// Whether a worker runs in the background.
+    fn has_a_worker(&self) -> bool {
+        self.background.iter().any(|(_, tool)| tool == WORKER_TOOL)
+    }
+}
+
 /// The dialect of Claude Code that writes the stream: one process of a headless session.
 #[derive(Debug)]
 pub struct Stream {
@@ -252,6 +345,11 @@ pub struct Stream {
     /// The requests that the process wrote and that no answer has come to yet, shared with the
     /// dialect that reads its standard input ([`Stream::reader`]).
     open: Arc<input::Open>,
+    /// The prompts that came under an id and that the session did not take up yet, shared in the same way.
+    came: Arc<Mutex<Vec<input::Prompt>>>,
+    /// Whether the process says what its session does ([`STATES`]).
+    tells: bool,
+    goes_on: Mutex<GoesOn>,
 }
 
 impl Stream {
@@ -263,7 +361,16 @@ impl Stream {
             initialised: AtomicBool::new(false),
             spent: AtomicU64::new(0),
             open: Arc::default(),
+            came: Arc::default(),
+            tells: false,
+            goes_on: Mutex::default(),
         }
+    }
+
+    /// The same stream, which says what the session does where `tells` says so ([`tells_states`]).
+    #[must_use]
+    pub fn telling(self, tells: bool) -> Self {
+        Self { tells, ..self }
     }
 
     /// The dialect that reads the standard input of this process: it knows the requests that this
@@ -276,6 +383,132 @@ impl Stream {
             initialised: AtomicBool::new(false),
             spent: AtomicU64::new(0),
             open: Arc::clone(&self.open),
+            came: Arc::clone(&self.came),
+            tells: self.tells,
+            goes_on: Mutex::default(),
+        }
+    }
+
+    /// What the process said last of what goes on in its session.
+    fn goes_on(&self) -> MutexGuard<'_, GoesOn> {
+        self.goes_on.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The prompts that came under an id and that the session did not take up yet.
+    fn came(&self) -> MutexGuard<'_, Vec<input::Prompt>> {
+        self.came.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The line that says that the session takes up this prompt, where it came under an id and the process says it.
+    fn takes_up(&self, said: &Said<'_>, text: &str) -> Option<Value> {
+        let mut came = self.came();
+        let nth = came.iter().position(|prompt| prompt.text == text)?;
+        let prompt = came.remove(nth);
+        let line = json!({ "command_uuid": prompt.id, "state": "started" });
+        let named = ("command_lifecycle", None);
+        let mut line = of_session(
+            (&said.script.session, said.count, said.at_ms),
+            13,
+            named,
+            line,
+        );
+        // The one line of these that has no id of its own.
+        line.as_object_mut()?.remove("uuid");
+        self.tells.then_some(line)
+    }
+
+    /// The line that says that the session is in this state from now on, where the process says it and the state is
+    /// another one than before, or the step has it said again.
+    fn state(&self, said: &Said<'_>, state: State) -> Option<Value> {
+        let was = self.goes_on().state.replace(state);
+        let n = if state == State::Running { 10 } else { 11 };
+        let again = matches!(said.step, Step::State(_));
+        (self.tells && (again || was != Some(state))).then(|| {
+            system(
+                said,
+                n,
+                "session_state_changed",
+                json!({ "state": state.word() }),
+            )
+        })
+    }
+
+    /// The line that names the whole set of what runs in the background, after a change of it.
+    fn background(&self, said: &Said<'_>) -> Value {
+        let tasks: Vec<Value> = (self.goes_on().background.iter())
+            .map(|(id, tool)| {
+                let kind = if tool == WORKER_TOOL {
+                    "local_agent"
+                } else {
+                    "local_bash"
+                };
+                json!({
+                    "task_id": id,
+                    "run_id": id,
+                    "task_type": kind,
+                    "description": tool,
+                    "start_time": said.script.start_ms,
+                })
+            })
+            .collect();
+        system(
+            said,
+            12,
+            "background_tasks_changed",
+            json!({ "tasks": tasks }),
+        )
+    }
+
+    /// The lines that stand before those of the step: that the session works, and what the step says of the background,
+    /// of the state or of a hook.
+    fn begins(&self, said: &Said<'_>) -> Vec<Value> {
+        let mut lines = Vec::new();
+        let works = match said.step {
+            Step::Prompt { .. } => true,
+            Step::Request(_) | Step::Tool { .. } | Step::Decided { .. } => said.turn.is_some(),
+            _ => false,
+        };
+        if works {
+            lines.extend(self.state(said, State::Running));
+        }
+        match said.step {
+            Step::Prompt { text, .. } => lines.extend(self.takes_up(said, text)),
+            Step::Over { id } => {
+                let mut goes_on = self.goes_on();
+                let were = goes_on.background.len();
+                goes_on.background.retain(|(call, _)| call != id);
+                let changed = goes_on.background.len() < were;
+                drop(goes_on);
+                lines.extend(changed.then(|| self.background(said)));
+            }
+            Step::State(state) => lines.extend(self.state(said, *state)),
+            Step::Hook { id, point, exit } if self.started.hook_events => {
+                let at = (said.script.session.as_str(), said.count, said.at_ms);
+                let ran = exit.map(|exit| Ran {
+                    answer: Some(Vec::new()),
+                    exit: Some(exit),
+                });
+                if ran.is_some() || !UNSAID.contains(&point_of(point)) {
+                    lines.push(hook(at, 20, (id, point), ran.as_ref()));
+                }
+            }
+            _ => {}
+        }
+        lines
+    }
+
+    /// The line that stands behind those of the step, where the session waits for the person from then on or came to
+    /// rest.
+    fn rests(&self, said: &Said<'_>) -> Option<Value> {
+        let asks = self.started.prompt_tool.is_some();
+        match said.step {
+            Step::Permission { .. } | Step::Question { .. } if asks => {
+                self.state(said, State::RequiresAction)
+            }
+            Step::Stop | Step::Await(Awaited::Interrupt) if !self.goes_on().has_a_worker() => {
+                self.state(said, State::Idle)
+            }
+            _ => None,
         }
     }
 
@@ -335,6 +568,10 @@ impl Stream {
                 }]);
                 let message = message(script, said.count, None, content);
                 lines.push(line("assistant", 0, assistant(message)));
+                if self.tells && runs_on(input) && matches!(ends, ToolEnd::Result { .. }) {
+                    self.goes_on().background.push((id.clone(), name.clone()));
+                    lines.push(self.background(said));
+                }
                 let (text, error) = match ends {
                     ToolEnd::Result { text } => (text, false),
                     ToolEnd::Failure { text } | ToolEnd::Refused { text } => (text, true),
@@ -432,6 +669,93 @@ impl Stream {
     }
 }
 
+/// A line `system` of this subtype with these fields, in the keys that Claude Code 2.1.354 was seen to write.
+fn system(said: &Said<'_>, n: u64, subtype: &str, line: Value) -> Value {
+    let at = (said.script.session.as_str(), said.count, said.at_ms);
+    of_session(at, n, ("system", Some(subtype)), line)
+}
+
+/// The lines of the one step that a session says: the session, the count of the step and its time.
+type At<'a> = (&'a str, u64, i64);
+
+/// The line on the `nth` command that the hooks of `--settings` run for this input, at the step of this count and
+/// this time: that it began, or how it `ran`. `None` at a point of [`UNSAID`], in a worker, whose hooks the stream of
+/// its parent would say, and where the input does not read.
+pub fn of_a_hook(
+    (input, count, nth, at_ms): (&[u8], u64, u64, i64),
+    ran: Option<&Ran>,
+) -> Option<Emitted> {
+    let input: Value = serde_json::from_slice(input).ok()?;
+    let word = |key: &str| input.get(key).and_then(Value::as_str);
+    let (session, point) = (word("session_id")?, word("hook_event_name")?);
+    if UNSAID.contains(&point) || word("agent_id").is_some() {
+        return None;
+    }
+    let name = word("tool_name").map_or_else(|| point.to_owned(), |tool| format!("{point}:{tool}"));
+    let id = uuid(session, count, 40 + nth);
+    let line = hook((session, count, at_ms), 100 + 2 * nth, (&id, &name), ran);
+    Some(written(&line))
+}
+
+/// The line that says that the hook `id` of this name began, or how it `ran`.
+fn hook(at: At<'_>, n: u64, (id, name): (&str, &str), ran: Option<&Ran>) -> Value {
+    let mut fields = json!({ "hook_id": id, "hook_name": name, "hook_event": point_of(name) });
+    let Some(ran) = ran else {
+        return of_session(at, n, ("system", Some("hook_started")), fields);
+    };
+    let outcome = match (&ran.answer, ran.exit) {
+        (_, Some(0)) => "success",
+        (None, None) => "cancelled",
+        _ => "error",
+    };
+    for key in ["output", "stdout", "stderr"] {
+        fields[key] = json!(HOOK_WROTE);
+    }
+    fields["outcome"] = json!(outcome);
+    if let Some(exit) = ran.exit {
+        fields["exit_code"] = json!(exit);
+    }
+    of_session(at, n + 1, ("system", Some("hook_response")), fields)
+}
+
+/// The point of the hook of this name, which has the tool of its call behind a colon.
+fn point_of(name: &str) -> &str {
+    name.split(':').next().unwrap_or(name)
+}
+
+/// A line as it stands on the stream.
+fn written(line: &Value) -> Emitted {
+    Emitted {
+        surface: Surface::Stream,
+        bytes: format!("{line}\n").into_bytes(),
+        answered: false,
+    }
+}
+
+/// A line of this type, and of this subtype where it has one, with these fields and those that each line has that says
+/// what goes on.
+fn of_session(
+    (session, count, at_ms): At<'_>,
+    n: u64,
+    (kind, subtype): (&str, Option<&str>),
+    mut line: Value,
+) -> Value {
+    line["type"] = json!(kind);
+    if let Some(subtype) = subtype {
+        line["subtype"] = json!(subtype);
+    }
+    line["session_id"] = json!(session);
+    line["uuid"] = json!(uuid(session, count, n));
+    let written = Timestamp::from_unix_millis(at_ms).map(|at| at.to_string());
+    line["written_at"] = json!(written.unwrap_or_default());
+    line
+}
+
+/// Whether the input of a call has what it starts run on in the background.
+fn runs_on(input: &str) -> bool {
+    input_of(input)["run_in_background"] == json!(true)
+}
+
 /// The fields of a line `user` of this content.
 fn user(content: Value) -> Map<String, Value> {
     let mut fields = Map::new();
@@ -499,7 +823,8 @@ fn usage_of(usages: &[&Usage]) -> Value {
     })
 }
 
-/// The fields of the line `result` of the turn that this step ends.
+/// The fields of the line `result` of the turn that this step ends: of the whole turn, from the prompt that began it,
+/// also where another prompt joined it.
 fn result(said: &Said<'_>) -> Map<String, Value> {
     let steps = &said.script.steps;
     let at = |count: u64| {
@@ -508,7 +833,8 @@ fn result(said: &Said<'_>) -> Map<String, Value> {
             .and_then(|index| steps.get(index))
             .map_or(0, |timed| timed.at_ms)
     };
-    let from = said.turn.unwrap_or(said.count);
+    let begun = super::begun(said.script, said.count).last().copied();
+    let from = said.turn.and(begun).unwrap_or(said.count);
     let turn: Vec<&Step> = (from..=said.count)
         .filter_map(|count| usize::try_from(count).ok())
         .filter_map(|index| steps.get(index))
@@ -591,17 +917,16 @@ impl Dialect for Stream {
 
     fn says(&self, said: &Said<'_>, surfaces: &Surfaces) -> Vec<Emitted> {
         let mut emitted = Claude.says(said, surfaces);
-        if said.moment != Moment::After
+        if said.moment == Moment::Before
             || said.script.parent.is_some()
             || !surfaces.0.contains(&Surface::Stream)
         {
             return emitted;
         }
-        emitted.extend(self.lines(said).into_iter().map(|line| Emitted {
-            surface: Surface::Stream,
-            bytes: format!("{line}\n").into_bytes(),
-            answered: false,
-        }));
+        let mut lines = self.begins(said);
+        lines.extend(self.lines(said));
+        lines.extend(self.rests(said));
+        emitted.extend(lines.iter().map(written));
         emitted
     }
 
@@ -614,6 +939,7 @@ impl Dialect for Stream {
     }
 
     fn takes(&self, line: &[u8]) -> Option<Came> {
+        self.came().extend(input::under_an_id(line));
         input::takes(line, &self.open)
     }
 
