@@ -664,10 +664,23 @@ impl Client {
     /// [`Client::ask`], [`Unsure`] of another answer to the second send, and that of a system that
     /// gives no randomness.
     pub fn command(&self, target: &str, body: &[u8], wait: Duration) -> io::Result<Commanded> {
+        let whole = self.command_whole(target, body, wait);
+        whole.map(|(commanded, _)| commanded)
+    }
+
+    /// [`Client::command`], with the body of the answer as it came beside it: for a command whose `202`
+    /// says more than [`Accepted`], as the one of a budget, which names the other caps that hold the
+    /// work.
+    pub fn command_whole(
+        &self,
+        target: &str,
+        body: &[u8],
+        wait: Duration,
+    ) -> io::Result<(Commanded, Vec<u8>)> {
         self.command_by(&SystemClock, &SystemEntropy, target, body, wait)
     }
 
-    /// [`Client::command`], its deadline and its id drawn through `clock` and `entropy`.
+    /// [`Client::command_whole`], its deadline and its id drawn through `clock` and `entropy`.
     fn command_by(
         &self,
         clock: &dyn Clock,
@@ -675,7 +688,7 @@ impl Client {
         target: &str,
         body: &[u8],
         wait: Duration,
-    ) -> io::Result<Commanded> {
+    ) -> io::Result<(Commanded, Vec<u8>)> {
         let deadline = Deadline::after(clock, wait);
         let id = draw(clock, entropy).map_err(io::Error::other)?.uuid();
         let id = id.hyphenated().to_string();
@@ -694,6 +707,7 @@ impl Client {
             Err(error) if broke(&error) => (ask()?, true),
             answered => (answered?, false),
         };
+        let whole = answered.body.clone();
         let problem = || serde_json::from_slice::<Problem>(&answered.body).ok();
         let status = answered.status;
         let commanded = match status {
@@ -708,7 +722,7 @@ impl Client {
         if again && status != 202 {
             return Err(io::Error::other(Unsure { said: commanded }));
         }
-        Ok(commanded)
+        Ok((commanded, whole))
     }
 
     /// [`Client::ask`] within `deadline`, with the header [`COMMAND`] where `command` names an
@@ -2352,6 +2366,26 @@ mod tests {
         key: u8,
         answers: Vec<Option<u16>>,
     ) -> mpsc::Receiver<(String, String)> {
+        serve_bodies(listener, key, answers, |id, status| {
+            let body = if status == 202 {
+                format!(r#"{{"command":"{id}",{EVENT_AND_CURSOR}}}"#)
+            } else {
+                format!(
+                    r#"{{"error":"error_{status}","message":"No.","parameter":null,"cursor":null}}"#
+                )
+            };
+            (body.len(), body)
+        })
+    }
+
+    /// [`serve_commands`], where `says` makes of the id of a command and its status the length that the head of the
+    /// answer names, and the body that is sent.
+    fn serve_bodies(
+        listener: TcpListener,
+        key: u8,
+        answers: Vec<Option<u16>>,
+        says: impl Fn(&str, u16) -> (usize, String) + Send + 'static,
+    ) -> mpsc::Receiver<(String, String)> {
         let (heard, hears) = mpsc::channel();
         thread::spawn(move || {
             for status in answers {
@@ -2385,16 +2419,9 @@ mod tests {
                     .and_then(|nonce| Nonce::read(&nonce))
                     .map(|nonce| ProofKey::from_bytes([key; 32]).prove(&nonce))
                     .unwrap_or_default();
-                let body = if status == 202 {
-                    format!(r#"{{"command":"{id}",{EVENT_AND_CURSOR}}}"#)
-                } else {
-                    format!(
-                        r#"{{"error":"error_{status}","message":"No.","parameter":null,"cursor":null}}"#
-                    )
-                };
+                let (length, body) = says(&id, status);
                 let answer = format!(
-                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 );
                 let _ = stream.write_all(answer.as_bytes());
             }
@@ -2405,6 +2432,11 @@ mod tests {
     /// Sends one command of a test to a client of `port`, with the key of [`client`], its id drawn
     /// from `seed`.
     fn command(port: u16, seed: u64) -> io::Result<Commanded> {
+        whole(port, seed).map(|(commanded, _)| commanded)
+    }
+
+    /// [`command`], with the body of its answer.
+    fn whole(port: u16, seed: u64) -> io::Result<(Commanded, Vec<u8>)> {
         client(port).command_by(
             &SimulatedClock::new(at(0)),
             &SeededEntropy::new(seed),
@@ -2431,6 +2463,61 @@ mod tests {
             accepted.command, read,
             "the answer names the command that was sent"
         );
+    }
+
+    /// The type of an answer leaves out what it does not know, and the body holds it, byte for byte. So it is where there is
+    /// nothing more, and of a refusal.
+    #[test]
+    fn the_body_of_the_answer_comes_whole_beside_what_it_reads_as() {
+        for (seed, status, more) in [
+            (
+                13,
+                202,
+                r#","binds":[{"cap":40000000}],"later":"a \u00e9 b""#,
+            ),
+            (14, 202, ""),
+            (15, 422, ""),
+        ] {
+            let said = move |id: &str, status: u16| {
+                let body = match status {
+                    202 => format!(r#"{{"command":"{id}",{EVENT_AND_CURSOR}{more}}}"#),
+                    _ => r#"{"error":"command_refused","message":"No.","parameter":null,"cursor":null}"#
+                        .to_owned(),
+                };
+                (body.len(), body)
+            };
+            let (listener, port) = bound();
+            let hears = serve_bodies(listener, 8, vec![Some(status)], said);
+            let (commanded, body) = whole(port, seed).expect("the daemon answers");
+            let id = hears.recv_timeout(WAIT).expect("the command").0;
+            assert_eq!(String::from_utf8_lossy(&body), said(&id, status).1);
+            let reads = match status {
+                202 => matches!(commanded, Commanded::Accepted(_)),
+                _ => matches!(commanded, Commanded::Refused(_)),
+            };
+            assert!(reads, "{commanded:?}");
+        }
+    }
+
+    /// Nobody is handed a part of an answer: one that is cut off, and one past the bound of an answer, is an error.
+    #[test]
+    fn an_answer_to_a_command_that_is_not_whole_gives_no_body() {
+        let accepted = |id: &str| format!(r#"{{"command":"{id}",{EVENT_AND_CURSOR}}}"#);
+        let cut = move |id: &str, _: u16| {
+            let body = accepted(id);
+            (body.len() + 1, body)
+        };
+        let long = move |id: &str, _: u16| {
+            let most = usize::try_from(ANSWER_MOST).expect("a length");
+            let body = format!("{}{}", accepted(id), " ".repeat(most));
+            (body.len(), body)
+        };
+        let (listener, port) = bound();
+        let _hears = serve_bodies(listener, 8, vec![Some(202), Some(202)], cut);
+        whole(port, 16).expect_err("an answer that is cut off");
+        let (listener, port) = bound();
+        let _hears = serve_bodies(listener, 8, vec![Some(202), Some(202)], long);
+        whole(port, 17).expect_err("an answer past the bound");
     }
 
     #[test]
