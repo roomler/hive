@@ -35,8 +35,8 @@ use std::time::Duration;
 
 use hive_claude::launch::Refused;
 use hive_claude::launch::brings::{Asks, Brings, Found, brings};
-use hive_claude::launch::control::settings;
-use hive_claude::launch::profile::check;
+use hive_claude::launch::control::{settings, settings_of};
+use hive_claude::launch::profile::{Settings, check};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -122,13 +122,33 @@ pub fn look(
     managed: &[PathBuf],
     policy: io::Result<Option<String>>,
 ) -> Result<Brings, Refused> {
-    let mut settings = settings(profile, workspace)?;
-    settings.policy = policy.map_err(|error| Refused::PolicyUnread(error.to_string()))?;
-    let managed = managed.iter().filter_map(|file| std::fs::read(file).ok());
-    settings.managed = managed.collect();
-    check(&settings)?;
+    let settings = lets_start(settings(profile, workspace)?, managed, policy)?;
     let set_up = set_up(home, profile);
     Ok(brings(profile, workspace, &settings, set_up.as_deref()))
+}
+
+/// What the settings of `profile` refuse whatever the workspace is, by the rules of [`look`]. One of a workspace may
+/// refuse more.
+pub fn alone(
+    profile: &Path,
+    managed: &[PathBuf],
+    policy: io::Result<Option<String>>,
+) -> Result<(), Refused> {
+    lets_start(settings_of(profile)?, managed, policy).map(|_| ())
+}
+
+/// The settings `of` with those that the administrator manages and the policy of the user, where all of them let a launch
+/// start.
+fn lets_start(
+    mut of: Settings,
+    managed: &[PathBuf],
+    policy: io::Result<Option<String>>,
+) -> Result<Settings, Refused> {
+    of.policy = policy.map_err(|error| Refused::PolicyUnread(error.to_string()))?;
+    let managed = managed.iter().filter_map(|file| std::fs::read(file).ok());
+    of.managed = managed.collect();
+    check(&of)?;
+    Ok(of)
 }
 
 /// The settings file of the profile as Hive's setup left it, by the record that the home keeps of it.
@@ -610,6 +630,45 @@ mod tests {
         let ended = setup(&words, &cx, &mut Vec::new(), &mut errors);
         let errors = String::from_utf8_lossy(&errors);
         assert_eq!((ended, errors.as_ref()), (ExitCode::SUCCESS, ""));
+    }
+
+    /// What refuses each launch on a profile is known without a workspace, and is the refusal of a launch. What one
+    /// workspace refuses is not told of the profile.
+    #[test]
+    fn what_a_profile_refuses_by_itself_is_what_a_launch_is_refused_for() {
+        let (home, at) = home("said-alone");
+        let hive = home.folder().join("hive");
+        set_up_by_hive(&hive, &at.0);
+        let managed = home.folder().join("managed.json");
+        let both = || {
+            let managed = [managed.clone()];
+            let launch = look(&hive, &at.0, &at.1, &managed, Ok(None));
+            (launch.err(), alone(&at.0, &managed, Ok(None)).err())
+        };
+        assert_eq!(both(), (None, None));
+
+        let off = r#"{ "disableAllHooks": true }"#;
+        let of_workspace = at.1.join(".claude");
+        fs::create_dir_all(&of_workspace).expect("a folder of the workspace");
+        let of_workspace = of_workspace.join("settings.json");
+        fs::write(&of_workspace, off).expect("written");
+        let (launch, profile) = both();
+        assert!(launch.is_some() && profile.is_none(), "{launch:?}");
+        fs::write(&of_workspace, "{}").expect("written");
+
+        fs::write(&managed, off).expect("written");
+        let (launch, profile) = both();
+        assert!(launch.is_some() && launch == profile, "{profile:?}");
+        fs::write(&managed, "{}").expect("written");
+        let unread = || alone(&at.0, &[], Err(io::Error::other("away")));
+        assert!(unread().is_err(), "a policy that does not read");
+
+        let file = at.0.join("settings.json");
+        for settings in [off, "{}", "no settings"] {
+            fs::write(&file, settings).expect("written");
+            let (launch, profile) = both();
+            assert!(launch.is_some() && launch == profile, "{profile:?}");
+        }
     }
 
     /// The hooks of the profile that setup wrote are Hive's, by the record that the home keeps, and one that

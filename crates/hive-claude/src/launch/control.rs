@@ -1072,10 +1072,8 @@ impl ClaudeControl {
 /// ([`Refused::Unsure`]). A settings file of the checkout that leads elsewhere is refused as such
 /// ([`Refused::Away`]). The file of the profile is the person's own, and is opened as it stands.
 pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
-    let default = is_default(profile, std::env::home_dir().as_deref());
-    let served = of_profile(profile, SERVED, Where::Served)?;
+    let of = settings_of(profile)?;
     Ok(Settings {
-        profile: of_profile(profile, SETTINGS, Where::Profile)?,
         project: settings_file(workspace, PROJECT, Where::Project)?,
         local: settings_file(workspace, LOCAL, Where::Local)?,
         root_local: match repository_root(workspace) {
@@ -1085,10 +1083,18 @@ pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
             Err(NoRoot::Elsewhere) => return Err(Refused::Elsewhere),
             Err(NoRoot::Unsure) => return Err(Refused::Unsure),
         },
-        managed: Vec::new(),
-        served,
-        policy: None,
-        default,
+        ..of
+    })
+}
+
+/// The settings files of the profile `profile` alone, as [`settings`] reads them: what they refuse, they refuse in each
+/// workspace.
+pub fn settings_of(profile: &Path) -> Result<Settings, Refused> {
+    Ok(Settings {
+        served: of_profile(profile, SERVED, Where::Served)?,
+        profile: of_profile(profile, SETTINGS, Where::Profile)?,
+        default: is_default(profile, std::env::home_dir().as_deref()),
+        ..Settings::default()
     })
 }
 
