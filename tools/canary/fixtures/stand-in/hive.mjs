@@ -15,7 +15,8 @@
 // token of the daemon whose `api.json` names its port.
 //
 // The daemon serves on 127.0.0.1, on the port STAND_IN_HIVE_PORT where it is set, as Hive's keeps
-// its port across its starts. It writes `api.json` into HIVE_HOME once it serves, takes the logs
+// its port across its starts. It writes `api.json` into HIVE_HOME once it serves and can answer: what it
+// asks the system of itself, which on Windows takes as long as a PowerShell takes to start, it asks before. It takes the logs
 // of telemetry with its token, answers `GET /v1/cost` with the table of the file
 // STAND_IN_HIVE_COST, and at the end of its input removes `api.json` and ends. `import transcripts`
 // says that it listed the folder, and `import check` prints the census in the file
@@ -149,6 +150,7 @@ if (words.join(" ") === "daemon keep") {
   const served = path.join(home, "served");
   const again = fs.existsSync(served);
   if (process.env.STAND_IN_HIVE_STEER === "lost") fs.writeFileSync(served, "");
+  const starts = process.env.STAND_IN_HIVE_STEER ? [{ id: process.pid, start: startOf(process.pid) }] : [];
   const server = http.createServer((request, answer) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
@@ -178,7 +180,7 @@ if (words.join(" ") === "daemon keep") {
     const address = /** @type {import("node:net").AddressInfo} */ (server.address());
     fs.writeFileSync(`${file}.new`, JSON.stringify({ api: 1, port: address.port, token: TOKEN, proof: PROOF }));
     fs.renameSync(`${file}.new`, file);
-    log({ serves: true, pid: process.pid, first: (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)[0], updates: process.env.DISABLE_AUTOUPDATER !== "1", starts: process.env.STAND_IN_HIVE_STEER ? [{ id: process.pid, start: startOf(process.pid) }] : [] });
+    log({ serves: true, pid: process.pid, first: (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)[0], updates: process.env.DISABLE_AUTOUPDATER !== "1", starts });
     process.stdout.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     process.stderr.write(say(process.env.STAND_IN_HIVE_DAEMON_SAY));
     const later = process.env.STAND_IN_HIVE_DAEMON_LATER;

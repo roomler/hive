@@ -105,9 +105,9 @@ export const DAEMON_END = { asked: HIVE_LIMIT_MS, forced: 10_000 };
 /**
  * What a test gives the step of the session in place of how it ends a process by force, to stand
  * for a process that does not end even so, and of the bounds of the ends of the daemon and of the
- * session; a run of the workflow gives none of them.
+ * session, and `ask` for that of a question of the launched steps to the daemon; a run of the workflow gives none of them.
  * @typedef {{ force?: (child: import("node:child_process").ChildProcess) => void, daemon?: typeof DAEMON_END,
- *   session?: Partial<typeof import("./session.mjs").BOUNDS> }} Ends
+ *   session?: Partial<typeof import("./session.mjs").BOUNDS>, ask?: number }} Ends
  */
 
 /** The longest that one answer of Hive's cost may take, which the guard asks for every second. */
@@ -1032,7 +1032,7 @@ async function launchedOn(bench, release, day, env, io) {
   const name = Object.keys(plain).find((one) => one.toUpperCase() === "PATH") ?? "PATH";
   plain[name] = [path.join(bench.harness, "bin"), plain[name]].filter(Boolean).join(path.delimiter);
   const ask = async (/** @type {{ port: number, token: string }} */ daemon, /** @type {string} */ at) => {
-    const answer = await fetch(`http://127.0.0.1:${daemon.port}${at}`, { headers: { authorization: `Bearer ${daemon.token}`, accept: "application/json" }, signal: AbortSignal.timeout(COST_LIMIT_MS) });
+    const answer = await fetch(`http://127.0.0.1:${daemon.port}${at}`, { headers: { authorization: `Bearer ${daemon.token}`, accept: "application/json" }, signal: AbortSignal.timeout(io.ends?.ask ?? COST_LIMIT_MS) });
     return { status: answer.status, body: answer.ok ? await answer.json() : null };
   };
   const hived = (/** @type {string[]} */ words) => {
