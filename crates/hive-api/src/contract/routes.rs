@@ -43,6 +43,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 
 use super::account_order::{OrderBody, SkipBody};
 use super::budgets::{BudgetAccepted, BudgetBody};
+use super::caps::CapPage;
 use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
@@ -1204,6 +1205,19 @@ pub const ROUTES: &[Route] = &[
         summary: "What a rotation of one agent would do now, what a return to its session would do once that ended, what each would cost, and what it would be refused with. Nothing is done.",
     },
     Route {
+        id: "caps.list",
+        method: Method::Get,
+        path: "/v1/caps",
+        resource: Resource::Caps,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<CapPage>),
+        errors: LIST,
+        summary: "Every cap that stands on what a run, a project or an account may spend, whether a command set it or a file holds it, with what was spent of it, what is held of it and what the router has left for new work.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -1458,6 +1472,7 @@ mod tests {
             "/v1/proposals/{proposal}/decide",
         ),
         ("rotations.get", "GET", "/v1/rotations/{agent}"),
+        ("caps.list", "GET", "/v1/caps"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
